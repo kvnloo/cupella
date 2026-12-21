@@ -3380,7 +3380,7 @@ def _attach_design(run_obs: pd.DataFrame, design: pd.DataFrame | None) -> None:
         return
     dd = design.set_index("run_id") if "run_id" in design.columns else design.copy()
     dd.index = dd.index.astype(str)
-    if len(dd) > 0 and len(run_obs) > 0 and not run_obs.index.isin(dd.index).any():
+    if len(dd) > 0 and len(run_obs) > 0 and not (dd.index.get_indexer(run_obs.index) >= 0).any():
         raise ValueError(f"Design table contains no 'run_id' matching search runs: {list(run_obs.index)[:5]}")
     for col in dd.columns:
         run_obs[col] = dd[col].reindex(run_obs.index)
