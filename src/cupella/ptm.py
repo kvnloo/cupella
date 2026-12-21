@@ -103,7 +103,7 @@ def _extract_non_site_det_cuts(
 def estimate_godambe_beta_prior(
     isomer_records: list[dict[str, Any]],
 ) -> tuple[float, float]:
-    """Derive empirical-Bayes (beta_0, log_sd) via Godambe composite-likelihood sandwich on active non-site-det cuts."""
+    """Derive empirical-Bayes (beta_0, log_sd) via Godambe composite-likelihood sandwich on all in-range non-site-det cuts."""
     psm_cuts = [r["_godambe_cuts"] for r in isomer_records if "_godambe_cuts" in r]
     pbgs = [float(r["_godambe_pbg"]) for r in isomer_records if "_godambe_pbg" in r]
     if len(psm_cuts) < 10 or not pbgs:

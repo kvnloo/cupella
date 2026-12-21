@@ -50,7 +50,7 @@ def _write_synthetic_mgf(path: Path, n_spec: int, seed: int = 1, plant_seq: str 
 
 
 def test_version_and_api_contract() -> None:
-    assert cupella.__version__ == "0.3.2"
+    assert cupella.__version__ == "0.4.0"
     params = set(inspect.signature(cupella.search).parameters.keys())
     assert params == {"spectra", "fasta", "library", "modifications", "design", "fdr", "flr", "threads"}
 

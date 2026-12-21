@@ -142,6 +142,14 @@ struct DiaPeakHit {
     double  comp_frac_unshared = 0.0;
     double  comp_n_shared_stronger = 0.0;
     double  comp_score_gap = 20.0;
+    // Fragment log-ratio interference asymmetry & strictly T/D-blind same-apex alias crowding
+    double  rdev_max_exc = 0.0;
+    double  rdev_min_def = 0.0;
+    double  rdev_frac_exc2 = 0.0;
+    double  rdev_skew = 0.0;
+    double  sa_gap = 0.0;
+    double  sa_is_dom = 0.5;
+    double  sa_log_cnt = 0.0;
     // Internal local precursor index (used during strip NNLS, not exported as feature)
     int32_t local_pi = 0;
     // Per-fragment Gaussian-weighted integrated demux areas (up to 12 top transitions)
@@ -486,7 +494,7 @@ inline DiaRunIndex build_dia_run_index(
     return ridx;
 }
 
-static constexpr int64_t kDiaPackedNFeatCore = 101;
+static constexpr int64_t kDiaPackedNFeatCore = 108;
 
 struct PackedDiaHits {
     size_t n = 0;
@@ -547,6 +555,8 @@ inline void pack_dia_hit_row(
     row[c++] = sf(h.ms1_ppm_trace_std); row[c++] = sf(h.ms1_iso_m1_err); row[c++] = sf(h.ms1_m0_frac_scans); row[c++] = sf(h.ms1_m1_frac_scans); row[c++] = sf(h.coel_apex_spec_cos);
     row[c++] = sf(h.comp_n_unshared); row[c++] = sf(h.comp_frac_unshared); row[c++] = sf(h.comp_n_shared_stronger); row[c++] = sf(h.comp_score_gap);
     row[c++] = sf(h.frag_mass_ll); row[c++] = sf(h.all_frag_mass_ll); row[c++] = sf(h.frag_tight_frac);
+    row[c++] = sf(h.rdev_max_exc); row[c++] = sf(h.rdev_min_def); row[c++] = sf(h.rdev_frac_exc2); row[c++] = sf(h.rdev_skew);
+    row[c++] = sf(h.sa_gap); row[c++] = sf(h.sa_is_dom); row[c++] = sf(h.sa_log_cnt);
 }
 
 inline PackedDiaHits pack_dia_hits_vec(const std::vector<DiaPeakHit>& hits, double ms2_tol_ppm, double ms1_sig_ppm) {
@@ -1914,8 +1924,25 @@ inline std::vector<DiaPeakHit> score_dia_strip_cached(
                         }
                     }
                 }
+                double rdev_max_exc = 0.0, rdev_min_def = 0.0, rdev_frac_exc2 = 0.0, rdev_skew = 0.0;
                 if (tmp_vec.size() >= 2) {
-                    double m_lr = dia_detail::median_inplace(tmp_vec);
+                    std::sort(tmp_vec.begin(), tmp_vec.end());
+                    const size_t kk = tmp_vec.size();
+                    const double m_lr = (kk & 1U) ? tmp_vec[kk / 2] : 0.5 * (tmp_vec[kk / 2 - 1] + tmp_vec[kk / 2]);
+                    rdev_max_exc = std::min(10.0, tmp_vec.back() - m_lr);
+                    rdev_min_def = std::min(10.0, m_lr - tmp_vec.front());
+                    int n_exc2 = 0;
+                    for (double v : tmp_vec) { if (v - m_lr > 0.6931471805599453) ++n_exc2; }
+                    rdev_frac_exc2 = static_cast<double>(n_exc2) / static_cast<double>(kk);
+                    if (kk >= 3) {
+                        auto qat = [&](double q) -> double {
+                            const double pos = q * static_cast<double>(kk - 1);
+                            const size_t lo = static_cast<size_t>(pos);
+                            const size_t hi = std::min(kk - 1, lo + 1);
+                            return tmp_vec[lo] + (pos - static_cast<double>(lo)) * (tmp_vec[hi] - tmp_vec[lo]);
+                        };
+                        rdev_skew = std::clamp((qat(0.75) + qat(0.25)) - 2.0 * m_lr, -10.0, 10.0);
+                    }
                     for (double& v : tmp_vec) v = std::abs(v - m_lr);
                     lrmad = std::min(5.0, 1.4826 * dia_detail::median_inplace(tmp_vec));
                 }
@@ -2040,6 +2067,10 @@ inline std::vector<DiaPeakHit> score_dia_strip_cached(
                 h.xby_int_frac = x_ifrac;
                 h.lib_int_frac = lib_ifrac;
                 h.lib_log_ratio_mad = lrmad;
+                h.rdev_max_exc = rdev_max_exc;
+                h.rdev_min_def = rdev_min_def;
+                h.rdev_frac_exc2 = rdev_frac_exc2;
+                h.rdev_skew = rdev_skew;
                 h.frag_rt_disp = f_rt_disp;
                 h.ms1_ms2_rt_diff = ms1_rt_diff;
                 h.ms1_ms2_area_ratio = std::log1p(ms1_area / std::max(h.xic_area, 1.0));
@@ -2105,6 +2136,63 @@ inline std::vector<DiaPeakHit> score_dia_strip_cached(
         for (auto& rows : pages) {
             out.insert(out.end(), rows.begin(), rows.end());
             std::vector<DiaPeakHit>().swap(rows);
+        }
+    }
+
+    // Strictly T/D-blind, order-invariant same-apex alias crowding per 2-scan bucket (apex_scan_idx >> 1).
+    // Top-2 distinct-pair_id scores per bucket ensure exact score ties yield gap=0.0, is_dom=0.5 regardless of order.
+    if (prec_pair_id != nullptr && !out.empty()) {
+        int32_t max_b = -1;
+        for (const auto& h : out) {
+            if (h.apex_scan_idx >= 0) {
+                const int32_t b = h.apex_scan_idx >> 1;
+                if (b > max_b) max_b = b;
+            }
+        }
+        if (max_b >= 0 && max_b < (1 << 22)) {
+            const size_t nb = static_cast<size_t>(max_b) + 1;
+            std::vector<double> m1(nb, -1e30), m2(nb, -1e30);
+            std::vector<int32_t> p1(nb, -1), cnt(nb, 0);
+            const bool use_rt_sa = (prec_pred_rt != nullptr && rt_sigma > 0.05);
+            auto eff_sc = [&](const DiaPeakHit& h) -> double {
+                double s = h.rank_score;
+                if (use_rt_sa) {
+                    const double prt = static_cast<double>(prec_pred_rt[h.local_pi]);
+                    if (std::isfinite(prt)) {
+                        s -= 1.5 * std::min(std::abs(static_cast<double>(h.rt_apex) - prt) / rt_sigma, 12.0);
+                    }
+                }
+                return s;
+            };
+            for (const auto& h : out) {
+                if (h.apex_scan_idx < 0) continue;
+                const size_t b = static_cast<size_t>(h.apex_scan_idx >> 1);
+                cnt[b] += 1;
+                const double s = eff_sc(h);
+                const int32_t pp = prec_pair_id[h.local_pi];
+                if (p1[b] == -1 || s > m1[b]) {
+                    if (p1[b] != -1 && p1[b] != pp && m1[b] > m2[b]) m2[b] = m1[b];
+                    m1[b] = s;
+                    p1[b] = pp;
+                } else if (pp != p1[b] && s > m2[b]) {
+                    m2[b] = s;
+                }
+            }
+            for (auto& h : out) {
+                if (h.apex_scan_idx < 0) continue;
+                const size_t b = static_cast<size_t>(h.apex_scan_idx >> 1);
+                const double s = eff_sc(h);
+                const int32_t pp = prec_pair_id[h.local_pi];
+                const double omax = (pp == p1[b]) ? m2[b] : m1[b];
+                if (omax > -1e29) {
+                    h.sa_gap = std::clamp(s - omax, -20.0, 20.0);
+                    h.sa_is_dom = (s > omax) ? 1.0 : ((s < omax) ? 0.0 : 0.5);
+                } else {
+                    h.sa_gap = 0.0;
+                    h.sa_is_dom = 0.5;
+                }
+                h.sa_log_cnt = std::log1p(static_cast<double>(cnt[b]));
+            }
         }
     }
 

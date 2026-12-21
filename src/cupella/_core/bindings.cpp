@@ -303,9 +303,13 @@ static const char* kDiaPackedFeatNames[] = {
     "sec_n_demux", "sec_n_both", "sec_idf_dem", "sec_idf_w", "sec_coel_p", "sec_w_abs_ppm",
     "ms1_ppm_trace_std", "ms1_iso_m1_err", "ms1_m0_frac_scans", "ms1_m1_frac_scans", "coel_apex_spec_cos",
     "comp_n_unshared", "comp_frac_unshared", "comp_n_shared_stronger", "comp_score_gap",
-    "frag_mass_ll", "all_frag_mass_ll", "frag_tight_frac"
+    "frag_mass_ll", "all_frag_mass_ll", "frag_tight_frac",
+    "rdev_max_exc", "rdev_min_def", "rdev_frac_exc2", "rdev_skew",
+    "sa_gap", "sa_is_dom", "sa_log_cnt"
 };
-static constexpr py::ssize_t kDiaPackedNFeat = 101;
+static constexpr py::ssize_t kDiaPackedNFeat = 108;
+static_assert(sizeof(kDiaPackedFeatNames) / sizeof(kDiaPackedFeatNames[0]) == kDiaPackedNFeat, "feat count mismatch");
+static_assert(kDiaPackedNFeat == kDiaPackedNFeatCore, "core feat count mismatch");
 
 static py::dict dia_hits_to_packed_dict(const std::vector<DiaPeakHit>& hits, double ms2_tol_ppm, double ms1_sig_ppm) {
     const size_t n = hits.size();

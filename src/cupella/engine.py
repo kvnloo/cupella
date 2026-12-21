@@ -1073,7 +1073,7 @@ def _fit_dia_rt_model(
     valid_base = bool(sig_base < 0.45 * span)
     bm = MonotoneRTModel(xk, yk, sig_base, rt_min, rt_max, valid_base)
     if not valid_base or S is None or n < 120:
-        _th0 = float(np.percentile(np.abs(y - oof_base), 99.5)) if (valid_base and n >= 200) else 0.0
+        _th0 = min(float(np.percentile(np.abs(y - oof_base), 99.5)), 16.0 * sig_base) if (valid_base and n >= 200) else 0.0
         return _DiaRTModel(bm, sigma_rt=sig_base, valid=valid_base, tail_half_min=_th0)
 
     # Select Huber-Ridge penalty strictly via 3-fold OOF MAD; keep Ridge ONLY if it genuinely beats base!
@@ -1098,10 +1098,10 @@ def _fit_dia_rt_model(
             best_lam = lam
 
     if best_lam is None:
-        _th = float(np.percentile(np.abs(r_oof), 99.5)) if n >= 200 else 0.0
+        _th = min(float(np.percentile(np.abs(r_oof), 99.5)), 16.0 * sig_base) if n >= 200 else 0.0
         return _DiaRTModel(bm, sigma_rt=sig_base, valid=True, tail_half_min=_th)
     beta, bias = _fit_huber_ridge(Z_all, r_oof, best_lam, sig_base)
-    _th2 = float(np.percentile(np.abs(r_oof - (Z_all @ beta + bias)), 99.5)) if n >= 200 else 0.0
+    _th2 = min(float(np.percentile(np.abs(r_oof - (Z_all @ beta + bias)), 99.5)), 16.0 * best_sig) if n >= 200 else 0.0
     return _DiaRTModel(bm, mu_s=mu_s, inv_sd_s=inv_sd_s, beta=beta, bias=bias, sigma_rt=best_sig, valid=True, tail_half_min=_th2)
 
 
@@ -1215,7 +1215,50 @@ def _fast_collapse_and_fdr(
     return collapse_and_fdr(scores, is_target, pair_ids, entity_keys, m)
 
 
-def _extract_hgb_trees(clf: Any) -> tuple[Any, ...] | None:
+def _hgb_unique_base_cols(X_f32: np.ndarray) -> np.ndarray | None:
+    """Return sorted column indices keeping col 0 and removing exact-constant or exact-bitwise-duplicate
+    earlier columns across all rows of float32 X_f32 (returns None if all columns are retained).
+    Keeping col 0 preserves sklearn's root histogram sum; bitwise uint32 comparison keeps +/-0.0 distinct."""
+    n, d = X_f32.shape
+    if n < 2 or d < 2 or not X_f32.flags.c_contiguous or X_f32.dtype != np.float32:
+        return None
+    u = X_f32.view(np.uint32)
+    step = max(1, n // 4096)
+    us = u[::step]
+    s_hash: dict[bytes, list[int]] = {us[:, 0].tobytes(): [0]}
+    keep = [0]
+    for j in range(1, d):
+        sj = us[:, j]
+        if bool(np.all(sj == sj[0])) and bool(np.all(u[:, j] == u[0, j])):
+            continue
+        key = sj.tobytes()
+        is_dup = False
+        for i in s_hash.get(key, ()):
+            if np.array_equal(u[:, i], u[:, j]):
+                is_dup = True
+                break
+        if not is_dup:
+            s_hash.setdefault(key, []).append(j)
+            keep.append(j)
+    if len(keep) == d:
+        return None
+    return np.asarray(keep, dtype=np.intp)
+
+
+def _gather_hgb_xy(X_f32: np.ndarray, X_dyn: np.ndarray, idx: np.ndarray, kb: np.ndarray | None) -> np.ndarray:
+    """Gather selected rows of X_f32 (optionally projected to kb) and X_dyn in bounded 262k-row chunks."""
+    db = X_f32.shape[1] if kb is None else int(kb.size)
+    dd = X_dyn.shape[1]
+    out = np.empty((idx.size, db + dd), dtype=np.float32)
+    for cs in range(0, idx.size, 262144):
+        sl = idx[cs : cs + 262144]
+        out[cs : cs + sl.size, :db] = X_f32[sl] if kb is None else X_f32[sl][:, kb]
+    if dd > 0:
+        out[:, db:] = X_dyn[idx]
+    return out
+
+
+def _extract_hgb_trees(clf: Any, col_map: np.ndarray | None = None) -> tuple[Any, ...] | None:
     preds = getattr(clf, "_predictors", None)
     if not preds:
         return None
@@ -1235,7 +1278,7 @@ def _extract_hgb_trees(clf: Any) -> tuple[Any, ...] | None:
     baseline = float(np.ravel(clf._baseline_prediction)[0])
     return (
         tree_off,
-        np.ascontiguousarray(all_nd["feature_idx"], dtype=np.int32),
+        np.ascontiguousarray(np.where(all_nd["feature_idx"] >= 0, col_map[np.maximum(all_nd["feature_idx"], 0)], all_nd["feature_idx"]) if col_map is not None else all_nd["feature_idx"], dtype=np.int32),
         np.ascontiguousarray(all_nd["num_threshold"], dtype=np.float64),
         np.ascontiguousarray(all_nd["value"], dtype=np.float64),
         np.ascontiguousarray(all_nd["left"], dtype=np.int32),
@@ -1253,20 +1296,17 @@ def _score_hgb_indexed(
     X_dyn: np.ndarray,
     idx: np.ndarray,
     n_threads: int,
+    keep_base: np.ndarray | None = None,
 ) -> np.ndarray:
     if trees is not None:
         return np.asarray(ext.score_hgb_trees_indexed(
             X_f32, X_dyn, np.ascontiguousarray(idx, dtype=np.int32), *trees, int(n_threads),
         ), dtype=np.float64)
-    d_base = X_f32.shape[1]
-    d_dyn = X_dyn.shape[1]
     out = np.empty(idx.size, dtype=np.float64)
     for cs in range(0, idx.size, 262144):
         sl = idx[cs : cs + 262144]
-        xb_c = np.empty((sl.size, d_base + d_dyn), dtype=np.float32)
-        xb_c[:, :d_base] = X_f32[sl]
-        xb_c[:, d_base:] = X_dyn[sl]
-        out[cs : cs + 262144] = clf.decision_function(xb_c)
+        xb_c = _gather_hgb_xy(X_f32, X_dyn, sl, keep_base)
+        out[cs : cs + sl.size] = clf.decision_function(xb_c)
     return out
 
 
@@ -1579,10 +1619,19 @@ def _dia_group_cv_rescore_and_pick(
                 )
                 p_a01 = tr_best_a[win_ta & is_target[tr_best_a] & (q_ta <= 0.01)]
                 p_a05 = tr_best_a[win_ta & is_target[tr_best_a] & (q_ta <= 0.05)]
-                p_u01 = np.union1d(p_r01, p_a01)
-                p_u05 = np.union1d(p_r05, p_a05)
+                _a_wins = (p_a01.size, p_a05.size) > (p_r01.size, p_r05.size)
+                def _union_by_entity(_pr: np.ndarray, _pa: np.ndarray) -> np.ndarray:
+                    _pri, _sec = (_pa, _pr) if _a_wins else (_pr, _pa)
+                    if _pri.size == 0:
+                        return _sec
+                    if _sec.size == 0:
+                        return _pri
+                    _keep = ~np.isin(entity_key[_sec], entity_key[_pri])
+                    return np.concatenate((_pri, _sec[_keep]))
+                p_u01 = _union_by_entity(p_r01, p_a01)
+                p_u05 = _union_by_entity(p_r05, p_a05)
                 pos_idx = p_u01 if p_u01.size >= 30 else p_u05
-                if (p_a01.size, p_a05.size) > (p_r01.size, p_r05.size):
+                if _a_wins:
                     tr_best = tr_best_a
             else:
                 pos_idx = p_r01 if p_r01.size >= 30 else p_r05
@@ -1771,17 +1820,15 @@ def _dia_group_cv_rescore_and_pick(
                         and int(_y_es[_it_h].sum()) >= 50
                     )
                     with _ctx:
+                        _kb = _hgb_unique_base_cols(X_f32)
+                        _col_map = np.concatenate((_kb.astype(np.int32), np.arange(d_base, d_base + d_dyn, dtype=np.int32))) if _kb is not None else None
                         _best_it = 200
                         if _use_es:
                             _it_idx = _es_idx[_it_h]
-                            _X_it = np.empty((_it_idx.size, d_base + d_dyn), dtype=np.float32)
-                            _X_it[:, :d_base] = X_f32[_it_idx]
-                            _X_it[:, d_base:] = X_dyn[_it_idx]
+                            _X_it = _gather_hgb_xy(X_f32, X_dyn, _it_idx, _kb)
                             _y_it = np.ascontiguousarray(_y_es[_it_h])
                             _iv_idx = _es_idx[_iv_h]
-                            _X_iv = np.empty((_iv_idx.size, d_base + d_dyn), dtype=np.float32)
-                            _X_iv[:, :d_base] = X_f32[_iv_idx]
-                            _X_iv[:, d_base:] = X_dyn[_iv_idx]
+                            _X_iv = _gather_hgb_xy(X_f32, X_dyn, _iv_idx, _kb)
                             _y_iv = np.ascontiguousarray(_y_es[_iv_h])
                             _pos_iv = _y_iv > 0.5
                             _neg_iv = ~_pos_iv
@@ -1847,9 +1894,7 @@ def _dia_group_cv_rescore_and_pick(
                                 _y_in = np.empty(_all_in.size, dtype=np.float32)
                                 _y_in[: _p_in.size] = 1.0
                                 _y_in[_p_in.size :] = 0.0
-                                _X_in = np.empty((_all_in.size, d_base + d_dyn), dtype=np.float32)
-                                _X_in[:, :d_base] = X_f32[_all_in]
-                                _X_in[:, d_base:] = X_dyn[_all_in]
+                                _X_in = _gather_hgb_xy(X_f32, X_dyn, _all_in, _kb)
                                 _clf_in = _hgb_cls(
                                     max_iter=_in_iters,
                                     max_depth=5,
@@ -1861,8 +1906,8 @@ def _dia_group_cv_rescore_and_pick(
                                 )
                                 _clf_in.fit(_X_in, _y_in)
                                 del _X_in
-                                _t_in = _extract_hgb_trees(_clf_in)
-                                _tr_oof_sc[_inf_va_loc] = _score_hgb_indexed(_clf_in, _t_in, X_f32, X_dyn, tr_idx[_inf_va_loc], n_threads)
+                                _t_in = _extract_hgb_trees(_clf_in, _col_map)
+                                _tr_oof_sc[_inf_va_loc] = _score_hgb_indexed(_clf_in, _t_in, X_f32, X_dyn, tr_idx[_inf_va_loc], n_threads, keep_base=_kb)
                             if not _in_ok:
                                 break
                             _tb_new_loc = _best_peak_indices(
@@ -1901,9 +1946,7 @@ def _dia_group_cv_rescore_and_pick(
                         _y_fin = np.empty(_all_fin.size, dtype=np.float32)
                         _y_fin[: _pos_cur.size] = 1.0
                         _y_fin[_pos_cur.size :] = 0.0
-                        _X_fin = np.empty((_all_fin.size, d_base + d_dyn), dtype=np.float32)
-                        _X_fin[:, :d_base] = X_f32[_all_fin]
-                        _X_fin[:, d_base:] = X_dyn[_all_fin]
+                        _X_fin = _gather_hgb_xy(X_f32, X_dyn, _all_fin, _kb)
                         clf = _hgb_cls(
                             max_iter=_best_it,
                             max_depth=5,
@@ -1915,12 +1958,12 @@ def _dia_group_cv_rescore_and_pick(
                         )
                         clf.fit(_X_fin, _y_fin)
                         del _X_fin
-                        hgb_trees = _extract_hgb_trees(clf)
+                        hgb_trees = _extract_hgb_trees(clf, _col_map)
                         neg_stat_m = _neg_c[:: max(1, _neg_c.size // 200000)]
                         if n_runs == 1:
                             _fill_dyn(cur_rt_mods, cur_fwhm_meds, target_idx=val_idx, rt_z_buf=rt_z_final, repredict=False)
-                        rv_m = _score_hgb_indexed(clf, hgb_trees, X_f32, X_dyn, val_idx, n_threads)
-                        rd_m = _score_hgb_indexed(clf, hgb_trees, X_f32, X_dyn, neg_stat_m, n_threads)
+                        rv_m = _score_hgb_indexed(clf, hgb_trees, X_f32, X_dyn, val_idx, n_threads, keep_base=_kb)
+                        rd_m = _score_hgb_indexed(clf, hgb_trees, X_f32, X_dyn, neg_stat_m, n_threads, keep_base=_kb)
                     dm_m = float(np.median(rd_m))
                     dd_m = max(1e-3, 1.4826 * float(np.median(np.abs(rd_m - dm_m))))
                     sc_hgb = (rv_m - dm_m) / dd_m
@@ -2148,7 +2191,7 @@ def _run_dia_symmetric_mbr(
     # 4. Streaming narrow-window Pass-3 re-extraction across runs (O(1) run RAM, O(n_cand * 101) feature RAM!)
     ord_g = np.argsort(-gsc_c, axis=1, kind="mergesort")
     best_r_arr = ord_g[:, 0]
-    n_feat = 101
+    n_feat = len(ext.dia_packed_feature_names())
     X_best = np.zeros((n_cand, n_feat), dtype=np.float32)
     X_sum = np.zeros((n_cand, n_feat), dtype=np.float64)
     X_max = np.full((n_cand, n_feat), -np.inf, dtype=np.float32)
@@ -3200,6 +3243,28 @@ def _search_dia_pipeline(
     precs_dict["proteins"] = _take_str_series(pa_prot, pidx_c)
     precs_dict["protein_group"] = _take_str_series(pa_pg, pep_entity)
     precs_dict["protein_q"] = pg_q_table[pep_entity]
+    if len(run_ids) >= 2:
+        run_prot_q = np.ones(pidx_c.size, dtype=np.float64)
+        for _ri in range(len(run_ids)):
+            _mr = np.flatnonzero(ridx_c == _ri)
+            if _mr.size == 0:
+                continue
+            _, _pbm_r = _fast_collapse_and_fdr(
+                rescored[_mr], ist_c[_mr], orig_ids[_mr].astype(np.int64), pep_entity[_mr], m, n_il * (m + 1), n_il
+            )
+            _pbi_r = _mr[np.flatnonzero(_pbm_r)]
+            _pr_r, _p2g_r = picked_protein_group_fdr(
+                rescored[_pbi_r], ist_c[_pbi_r], dr_c[_pbi_r].astype(np.int32), orig_ids[_pbi_r], off_p, ids_p_arr, all_prots, m
+            )
+            _qm_r = {row["protein_group"]: row["protein_q"] for row in _pr_r}
+            _qt_r = np.ones(n_il * (m + 1), dtype=np.float64)
+            for (_opk, _drk), _pgn in _p2g_r.items():
+                _qt_r[int(_opk) * (m + 1) + int(_drk)] = _qm_r.get(_pgn, 1.0)
+            run_prot_q[_mr] = _qt_r[pep_entity[_mr]]
+        precs_dict["run_protein_q"] = run_prot_q
+        del run_prot_q
+    else:
+        precs_dict["run_protein_q"] = precs_dict["protein_q"]
     del pg_q_table
 
     precs = pd.DataFrame(precs_dict, copy=False)
@@ -3383,7 +3448,7 @@ def _quantify_dia_proteins(
 
 
 _EMPTY_PSM_COLS = ["run_id", "scan_num", "sequence", "charge", "score", "spectrum_q", "peptide_q", "protein_q", "is_target", "decoy_rank", "proteins"]
-_EMPTY_DIA_PSM_COLS = ["run_id", "run_idx", "prec_idx", "pair_id", "sequence", "mod_sequence", "charge", "rt_apex", "score", "precursor_q", "run_precursor_q", "spectrum_q", "peptide_q", "protein_q", "is_target", "decoy_rank", "proteins", "protein_group"]
+_EMPTY_DIA_PSM_COLS = ["run_id", "run_idx", "prec_idx", "pair_id", "sequence", "mod_sequence", "charge", "rt_apex", "score", "precursor_q", "run_precursor_q", "spectrum_q", "peptide_q", "protein_q", "run_protein_q", "is_target", "decoy_rank", "proteins", "protein_group"]
 _EMPTY_PEP_COLS = ["run_id", "sequence", "score", "peptide_q", "is_target", "decoy_rank", "proteins"]
 _EMPTY_PROT_COLS = ["group_id", "protein_group", "leading_protein", "is_target", "decoy_rank", "score", "protein_q", "is_picked_winner", "n_peptides", "n_razor_peptides"]
 _EMPTY_PTM_COLS = ["run_id", "scan_num", "sequence", "localized_sites_1based", "localized_residues", "site_prob", "n_isomers", "is_target", "is_pala_decoy", "spectrum_q", "lflr", "global_flr", "passes_flr", "beta"]
@@ -3393,7 +3458,13 @@ _EMPTY_META_COLS = ["run_id", "file", "mode", "n_spectra"]
 def _normalize_design(design: pd.DataFrame | str | Path | None) -> pd.DataFrame | None:
     if design is None:
         return None
-    df = pd.read_csv(design, sep="\t", dtype={"run_id": str}) if isinstance(design, (str, Path)) else design.copy()
+    if isinstance(design, (str, Path)):
+        df = pd.read_csv(design, sep="\t", dtype={"run_id": str})
+        if "run_id" in df.columns:
+            raw_rid = pd.read_csv(design, sep="\t", usecols=["run_id"], dtype={"run_id": str}, keep_default_na=False)["run_id"]
+            df["run_id"] = raw_rid.mask(raw_rid == "", np.nan)
+    else:
+        df = design.copy()
     if "run_id" not in df.columns:
         raise ValueError("Design table must contain a required 'run_id' column")
     rcol = df["run_id"]
@@ -3432,7 +3503,7 @@ def _empty_result(
     diag: dict[str, Any],
     design: pd.DataFrame | None = None,
 ) -> CupellaResult:
-    diag = {"converged": True, "nan_count": 0, "inf_count": 0, "cap_hit": False, **diag}
+    diag = {"converged": True, "nan_count": 0, "inf_count": 0, "cap_hit": False, "hgb_cap_hit": False, **diag}
     if run_meta_rows:
         obs = pd.DataFrame(run_meta_rows).set_index("run_id")
         _attach_design(obs, design)

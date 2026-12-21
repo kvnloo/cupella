@@ -5,6 +5,16 @@ All notable changes to CUPELLA are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-21
+
+### Added / Changed
+- **7 new C++20 DIA interference & same-apex alias features (`101 -> 108` packed features):** Added 4 dimensionless fragment log-ratio asymmetry features (`rdev_max_exc`, `rdev_min_def`, `rdev_frac_exc2`, `rdev_skew`) and 3 strictly T/D-blind, order-invariant same-apex alias crowding features (`sa_gap`, `sa_is_dom`, `sa_log_cnt`) inside `score_dia_strip_cached` (`kDiaPackedNFeat = 108`).
+- **Bitwise HGB column quotient & bounded chunked gather (`0.0` parity):** Added `_hgb_unique_base_cols` (keeping column 0 for root histogram parity, dropping exact-constant and exact-bitwise-duplicate earlier `float32` columns via `uint32` view, verified across all rows) and `_gather_hgb_xy` (262,144-row chunks). Drops 18 redundant columns on 6-frag DIA and 10 on 12-frag non-staggered DIA with `0.0` max diff across `450,301` rows (`-9.7%` *E. coli* 6-frag wall time; `1.25x` faster on doubled-library Mouse `pc3a`).
+- **Per-run `run_protein_q` exported on `psms.tsv` (opt-in, non-breaking):** Computes strictly T/D-symmetric per-run `picked_protein_group_fdr` for `R >= 2` (equal to `protein_q` for `R = 1`) and exports `run_protein_q` (including in empty DIA results). Default `protein_matrix.tsv` gating remains unchanged on `(precursor_q <= fdr) & (protein_q <= fdr) & (run_precursor_q <= fdr)`; filtering additionally on `run_protein_q <= 0.01` cuts absent-species DIA MBR Yeast from 4.36% to 2.21% (donor-conditioned 3.76% to 1.67%) and *E. coli* from 2.44% to 1.11% (donor-conditioned 0.87%) at 95.96% Human.
+- **Open-tier & internal DIA gains:** Leads AlphaDIA 2.8.0 on 4/4 open-tier DIA sets by `+2.4%` to `+91.6%` for unique protein-filtered precursors (`SWATH 14,846`, `HeLa 2h 66,421`, `Mouse 70,131`, `Exploris 57,428` [+1,043 vs. 0.3.2], `PG 8,082` [+178, beating AlphaDIA `pg.master_protein 7,563` and legacy `pg.matrix 7,970`!]), `HYE 4-run` protein-filtered precursors `74,121` (+1,083 vs. AlphaDIA `73,038` at 0.28% vs. 1.04% eFDP), `Human 1-run` `58,671` (+1,067, `PG 6,031`), `Yeast 1-run` `43,143` (+1,010), and `*E. coli* top-12` `10,024`.
+- **Hostile paired-shuffled entrapment (`pc3a`, seed 0):** Improves *E. coli* 6-frag `9,700/51` (1.046%) to `9,759/47` (0.959%; pf 0.538% to 0.453%) and Mouse Cortex `67,732/448` (1.314%) to `67,787/426` (1.249%; pf 0.854% to 0.820%).
+- **Merged community PR #15 & edge-case guards:** Preserves PR #15 (`@birnayt`, reject float/bool `pd.Categorical` `run_id` categories). Deduplicates dual-seed `pos_idx` union strictly by `entity_key`, caps `tail_half_min` at `min(p99.5, 16.0 * sigma_rt)` against 1% gross outliers, emits `hgb_cap_hit: False` in `_empty_result`, preserves literal `"NA"` strictly in TSV `run_id` while keeping default NA parsing on other columns, and adds 8 new regression tests (139 tests total).
+
 ## [0.3.2] - 2026-12-21
 
 ### Added / Changed
