@@ -749,7 +749,7 @@ def _search_dda_pipeline(
             ptm_rows_all.extend(rec_r["ptm"])
 
     if not all_hits_frames:
-        return _empty_result("dda", run_meta_rows, {"calibration": cal_diags, "db_build_s": round(t_db, 3)})
+        return _empty_result("dda", run_meta_rows, {"calibration": cal_diags, "db_build_s": round(t_db, 3)}, design=design)
 
     psms = pd.concat(all_hits_frames, ignore_index=True)
     feat_cols = [
@@ -826,10 +826,7 @@ def _search_dda_pipeline(
 
     run_obs = pd.DataFrame(run_meta_rows).set_index("run_id")
     run_obs["norm_shift_log2"] = run_obs.index.map(lambda r: norm_shifts.get(r, 0.0))
-    if design is not None:
-        dd = design.set_index("run_id") if "run_id" in design.columns else design.copy()
-        for col in dd.columns:
-            run_obs[col] = dd[col].reindex(run_obs.index)
+    _attach_design(run_obs, design)
 
     # Finalize PTM localization strictly post-FDR using canonical run tags for rename-invariant tie-breaking
     if ptm_rows_all:
@@ -3013,7 +3010,7 @@ def _search_dia_pipeline(
             ptm_rows_dia.extend(rec_r["ptm"])
 
     if not win_parts:
-        return _empty_result("dia", run_meta_rows, {"calibration": cal_diags})
+        return _empty_result("dia", run_meta_rows, {"calibration": cal_diags}, design=design)
 
     win_d = win_parts[0] if len(win_parts) == 1 else {k: np.concatenate([wp[k] for wp in win_parts], axis=0) for k in win_parts[0].keys()}
     del win_parts
@@ -3198,10 +3195,7 @@ def _search_dia_pipeline(
 
     run_obs = pd.DataFrame(run_meta_rows).set_index("run_id")
     run_obs["norm_shift_log2"] = run_obs.index.map(lambda r: norm_shifts.get(r, 0.0))
-    if design is not None:
-        dd = design.set_index("run_id") if "run_id" in design.columns else design.copy()
-        for col in dd.columns:
-            run_obs[col] = dd[col].reindex(run_obs.index)
+    _attach_design(run_obs, design)
 
     ptm_beta = 1.0
     if ptm_rows_dia:
@@ -3357,10 +3351,40 @@ _EMPTY_PTM_COLS = ["run_id", "scan_num", "sequence", "localized_sites_1based", "
 _EMPTY_META_COLS = ["run_id", "file", "mode", "n_spectra"]
 
 
-def _empty_result(mode: str, run_meta_rows: list[dict[str, Any]], diag: dict[str, Any]) -> CupellaResult:
+def _normalize_design(design: pd.DataFrame | str | Path | None) -> pd.DataFrame | None:
+    if design is None:
+        return None
+    df = pd.read_csv(design, sep="\t", dtype={"run_id": str}) if isinstance(design, (str, Path)) else design.copy()
+    if "run_id" not in df.columns:
+        raise ValueError("Design table must contain a required 'run_id' column")
+    if df["run_id"].isna().any():
+        raise ValueError("Design table contains missing values in 'run_id'")
+    df["run_id"] = df["run_id"].astype(str)
+    if df["run_id"].duplicated().any():
+        dups = sorted(df.loc[df["run_id"].duplicated(), "run_id"].unique().tolist())
+        raise ValueError(f"Design table contains duplicate run_id entries: {dups[:5]}")
+    return df
+
+
+def _attach_design(run_obs: pd.DataFrame, design: pd.DataFrame | None) -> None:
+    if design is None:
+        return
+    dd = design.set_index("run_id") if "run_id" in design.columns else design.copy()
+    dd.index = dd.index.astype(str)
+    for col in dd.columns:
+        run_obs[col] = dd[col].reindex(run_obs.index)
+
+
+def _empty_result(
+    mode: str,
+    run_meta_rows: list[dict[str, Any]],
+    diag: dict[str, Any],
+    design: pd.DataFrame | None = None,
+) -> CupellaResult:
     diag = {"converged": True, "nan_count": 0, "inf_count": 0, "cap_hit": False, **diag}
     if run_meta_rows:
         obs = pd.DataFrame(run_meta_rows).set_index("run_id")
+        _attach_design(obs, design)
     else:
         obs = pd.DataFrame(columns=_EMPTY_META_COLS).set_index("run_id")
     rids = list(obs.index)
@@ -3414,9 +3438,7 @@ def search(
         raise FileNotFoundError(f"FASTA file not found: {fasta_path}")
 
     n_threads = int(threads) if threads is not None and threads > 0 else max(1, min(16, os.cpu_count() or 1))
-    design_df = pd.read_csv(design, sep="\t") if isinstance(design, (str, Path)) else design
-    if design_df is not None and "run_id" not in design_df.columns:
-        raise ValueError("Design table must contain a required 'run_id' column")
+    design_df = _normalize_design(design)
 
     # Detect acquisition mode from the first run (unless library explicitly given)
     first_run = None
