@@ -3399,10 +3399,11 @@ def _normalize_design(design: pd.DataFrame | str | Path | None) -> pd.DataFrame 
     rcol = df["run_id"]
     if rcol.isna().any():
         raise ValueError("Design table contains missing values in 'run_id'")
+    check_col = rcol.cat.categories if isinstance(rcol.dtype, pd.CategoricalDtype) else rcol
     if (
-        pd.api.types.is_bool_dtype(rcol)
-        or pd.api.types.is_float_dtype(rcol)
-        or (rcol.dtype == object and any(isinstance(v, (bool, np.bool_, float, np.floating)) for v in rcol))
+        pd.api.types.is_bool_dtype(check_col)
+        or pd.api.types.is_float_dtype(check_col)
+        or (check_col.dtype == object and any(isinstance(v, (bool, np.bool_, float, np.floating)) for v in check_col))
     ):
         raise ValueError("Design table 'run_id' must be string or integer dtype, not float or bool")
     df["run_id"] = rcol.astype(str)
