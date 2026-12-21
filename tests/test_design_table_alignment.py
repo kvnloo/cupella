@@ -46,3 +46,40 @@ def test_duplicate_or_missing_design_run_ids_fail_fast(tmp_path: Path):
     na_df = pd.DataFrame({"run_id": ["runA", None], "condition": ["ctrl", "trt"]})
     with pytest.raises(ValueError, match="missing values"):
         cupella.search([mgf], fa, design=na_df, threads=1)
+
+
+def test_float_bool_whitespace_and_unmatched_design_run_ids_fail_fast(tmp_path: Path):
+    mgf, fa = _write_dummy_mgf_and_fasta(tmp_path, "1")
+
+    df_float = pd.DataFrame({"run_id": [1.0, 2.0], "condition": ["ctrl", "trt"]})
+    with pytest.raises(ValueError, match="not float or bool"):
+        cupella.search([mgf], fa, design=df_float, threads=1)
+    assert pd.api.types.is_float_dtype(df_float["run_id"])
+
+    df_bool = pd.DataFrame({"run_id": [True, False], "condition": ["ctrl", "trt"]})
+    with pytest.raises(ValueError, match="not float or bool"):
+        cupella.search([mgf], fa, design=df_bool, threads=1)
+
+    df_blank = pd.DataFrame({"run_id": ["1", "   "], "condition": ["ctrl", "trt"]})
+    with pytest.raises(ValueError, match="empty or whitespace"):
+        cupella.search([mgf], fa, design=df_blank, threads=1)
+
+    df_unmatched = pd.DataFrame({"run_id": ["other_run"], "condition": ["ctrl"]})
+    with pytest.raises(ValueError, match="no 'run_id' matching"):
+        cupella.search([mgf], fa, design=df_unmatched, threads=1)
+
+
+def test_attach_design_on_populated_run_obs_and_non_mutation():
+    from cupella.engine import _attach_design, _normalize_design
+
+    caller_df = pd.DataFrame({"run_id": [1, 2], "condition": ["ctrl", "trt"], "batch": ["B1", "B2"]})
+    norm = _normalize_design(caller_df)
+    assert pd.api.types.is_integer_dtype(caller_df["run_id"])
+
+    run_obs = pd.DataFrame(
+        {"file": ["2.mgf", "1.mgf"], "mode": ["dda", "dda"], "n_spectra": [10, 12], "norm_shift_log2": [0.1, -0.1]},
+        index=pd.Index(["2", "1"], name="run_id"),
+    )
+    _attach_design(run_obs, norm)
+    assert list(run_obs["condition"]) == ["trt", "ctrl"]
+    assert list(run_obs["batch"]) == ["B2", "B1"]

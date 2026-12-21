@@ -3357,9 +3357,18 @@ def _normalize_design(design: pd.DataFrame | str | Path | None) -> pd.DataFrame 
     df = pd.read_csv(design, sep="\t", dtype={"run_id": str}) if isinstance(design, (str, Path)) else design.copy()
     if "run_id" not in df.columns:
         raise ValueError("Design table must contain a required 'run_id' column")
-    if df["run_id"].isna().any():
+    rcol = df["run_id"]
+    if rcol.isna().any():
         raise ValueError("Design table contains missing values in 'run_id'")
-    df["run_id"] = df["run_id"].astype(str)
+    if (
+        pd.api.types.is_bool_dtype(rcol)
+        or pd.api.types.is_float_dtype(rcol)
+        or (rcol.dtype == object and any(isinstance(v, (bool, np.bool_, float, np.floating)) for v in rcol))
+    ):
+        raise ValueError("Design table 'run_id' must be string or integer dtype, not float or bool")
+    df["run_id"] = rcol.astype(str)
+    if (df["run_id"].str.strip() == "").any():
+        raise ValueError("Design table contains empty or whitespace-only 'run_id' entries")
     if df["run_id"].duplicated().any():
         dups = sorted(df.loc[df["run_id"].duplicated(), "run_id"].unique().tolist())
         raise ValueError(f"Design table contains duplicate run_id entries: {dups[:5]}")
@@ -3371,6 +3380,8 @@ def _attach_design(run_obs: pd.DataFrame, design: pd.DataFrame | None) -> None:
         return
     dd = design.set_index("run_id") if "run_id" in design.columns else design.copy()
     dd.index = dd.index.astype(str)
+    if len(dd) > 0 and len(run_obs) > 0 and not run_obs.index.isin(dd.index).any():
+        raise ValueError(f"Design table contains no 'run_id' matching search runs: {list(run_obs.index)[:5]}")
     for col in dd.columns:
         run_obs[col] = dd[col].reindex(run_obs.index)
 
