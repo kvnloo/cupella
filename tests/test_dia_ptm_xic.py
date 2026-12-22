@@ -254,3 +254,70 @@ def test_xic_weighted_dia_ptm_staggered_overlapping_windows() -> None:
     ll = np.asarray(res["ll"], dtype=np.float64)
     assert list(res["isomer_sites"][int(np.argmax(ll))]) == [3]
     assert float(ll[int(np.argmax(ll))]) - float(np.sort(ll)[-2]) > 15.0
+
+
+def test_xic_r_delta_preserves_censored_apex_only_true_ion() -> None:
+    """Derived r / r_delta(C) normalization must preserve 100% intensity (w == 1.0) of a
+    detector-threshold-censored apex-only true site ion while rejecting flat background (w == 0)."""
+    seq = "AAASVVVSAAAAR"
+    ph = 79.966331
+    _, mzs_true = _theo_by_peaks(seq, pos_mods={3: ph})
+    _, mzs_wrong = _theo_by_peaks(seq, pos_mods={7: ph})
+    shared = sorted(set(round(m, 4) for m in mzs_true) & set(round(m, 4) for m in mzs_wrong))
+    det_t = sorted(set(round(m, 4) for m in mzs_true) - set(round(m, 4) for m in mzs_wrong))[0]
+    flat_mz = 777.7777
+    n_scans = 7
+    g = np.exp(-0.5 * ((np.arange(n_scans) - 3.0) / 1.4) ** 2)
+    offs = [0]; mzs_all = []; ints_all = []
+    for k in range(n_scans):
+        pm = list(shared) + [flat_mz]
+        pi = [float(5000.0 * g[k])] * len(shared) + [2000.0]
+        if k == 3:
+            # Threshold-censored apex-only true ion (0 on all shoulder scans!)
+            pm.append(det_t); pi.append(800.0)
+        ord_i = np.argsort(pm)
+        mzs_all.extend(np.asarray(pm)[ord_i].tolist())
+        ints_all.extend(np.asarray(pi)[ord_i].tolist())
+        offs.append(len(mzs_all))
+    run = ext.from_arrays(
+        np.asarray(offs, np.int64), np.asarray(mzs_all, np.float64), np.asarray(ints_all, np.float32),
+        np.arange(1, n_scans + 1, dtype=np.int32), np.full(n_scans, 2, dtype=np.uint8),
+        np.linspace(10.0, 10.6, n_scans, dtype=np.float32),
+        np.full(n_scans, 600.0), np.full(n_scans, 590.0), np.full(n_scans, 610.0), np.full(n_scans, 2, dtype=np.int32),
+    )
+    xr = ext.build_xic_filtered_dia_ptm_run(run, [3], [seq], [2], [1], [[]], [[]], [0], [list(range(n_scans))], 20.0, 0.0, 3, False, True, 2)
+    z, inten = xr.spectrum_peaks(0)
+    # Threshold-censored apex-only ion preserved at exact 100% intensity (800.0), flat background rejected!
+    m_det = np.abs(z - det_t) < 0.01
+    assert m_det.any() and abs(float(inten[m_det][0]) - 800.0) < 1e-2
+    assert not np.any(np.abs(z - flat_mz) < 0.01)
+
+
+def test_xic_r_delta_exact_on_nonzero_baseline_trace() -> None:
+    """Verify r(delta, C) / r_delta(C) == 1.0 to float32 precision even when consensus backbone
+    C_raw has a non-zero baseline (e.g. [1, 2, 10, 2, 1]), proving exact mean-centered algebra."""
+    seq = "AAASVVVSAAAAR"
+    ph = 79.966331
+    _, mzs_true = _theo_by_peaks(seq, pos_mods={3: ph})
+    _, mzs_wrong = _theo_by_peaks(seq, pos_mods={7: ph})
+    shared = sorted(set(round(m, 4) for m in mzs_true) & set(round(m, 4) for m in mzs_wrong))
+    det_t = sorted(set(round(m, 4) for m in mzs_true) - set(round(m, 4) for m in mzs_wrong))[0]
+    c_raw = [1000.0, 2000.0, 10000.0, 2000.0, 1000.0]  # non-zero baseline!
+    offs = [0]; mzs_all = []; ints_all = []
+    for k, cv in enumerate(c_raw):
+        pm = list(shared); pi = [cv] * len(shared)
+        if k == 2: pm.append(det_t); pi.append(1234.5)
+        ord_i = np.argsort(pm)
+        mzs_all.extend(np.asarray(pm)[ord_i].tolist())
+        ints_all.extend(np.asarray(pi)[ord_i].tolist())
+        offs.append(len(mzs_all))
+    run = ext.from_arrays(
+        np.asarray(offs, np.int64), np.asarray(mzs_all, np.float64), np.asarray(ints_all, np.float32),
+        np.arange(1, 6, dtype=np.int32), np.full(5, 2, dtype=np.uint8),
+        np.linspace(10.0, 10.4, 5, dtype=np.float32),
+        np.full(5, 600.0), np.full(5, 590.0), np.full(5, 610.0), np.full(5, 2, dtype=np.int32),
+    )
+    xr = ext.build_xic_filtered_dia_ptm_run(run, [2], [seq], [2], [1], [[]], [[]], [0], [list(range(5))], 20.0, 0.0, 2, False, True, 2)
+    z, inten = xr.spectrum_peaks(0)
+    m_det = np.abs(z - det_t) < 0.01
+    assert m_det.any() and abs(float(inten[m_det][0]) - 1234.5) < 1e-3

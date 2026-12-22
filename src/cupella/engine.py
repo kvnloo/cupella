@@ -544,6 +544,12 @@ def _parse_modifications_ext(
                     cvar.append((0, res, mass_v))
         else:
             raise ValueError(f"Unknown modification specification: {m}")
+    _seen_cvar: set[tuple[int, str, int]] = set()
+    for _site, _res, _mv in cvar:
+        _k = (int(_site), ''.join(sorted(set(str(_res)))), int(round(float(_mv) * 1e4)))
+        if _k in _seen_cvar:
+            raise ValueError(f'Duplicate variable modification specification: site={_site} res={_res} mass={_mv}')
+        _seen_cvar.add(_k)
     return ox_m, phos, pala, carbam, cvar, cstat, tmt_kit
 
 
@@ -561,6 +567,12 @@ _ENZYME_TABLE: dict[str, tuple[str, int, int, int, int]] = {
     "non-specific": ("nonspecific", 5, 8, 15, 0),
     "hla": ("nonspecific", 5, 8, 15, 0),
     "hla-i": ("nonspecific", 5, 8, 15, 0),
+    "aspn": ("aspn", 6, 7, 35, 2),
+    "asp-n": ("aspn", 6, 7, 35, 2),
+    "asp_n": ("aspn", 6, 7, 35, 2),
+    "argc": ("argc", 7, 7, 35, 2),
+    "arg-c": ("argc", 7, 7, 35, 2),
+    "arg_c": ("argc", 7, 7, 35, 2),
 }
 
 
@@ -572,7 +584,7 @@ def _parse_enzyme(enzyme: str | None) -> tuple[str, int, int, int, int]:
     if tok not in _ENZYME_TABLE:
         raise ValueError(
             f"Unknown enzyme specification: {enzyme!r}. "
-            "Supported: trypsin, semi-tryptic, lysc, chymotrypsin, gluc, nonspecific (hla)."
+            "Supported: trypsin, semi-tryptic, lysc, chymotrypsin, gluc, aspn, argc, nonspecific (hla)."
         )
     return _ENZYME_TABLE[tok]
 
@@ -590,6 +602,109 @@ def _parse_modifications(modifications: Sequence[str] | None) -> tuple[bool, boo
     """Backward-compatible 4-tuple wrapper around _parse_modifications_ext."""
     ox_m, phos, pala, carbam, _, _, _ = _parse_modifications_ext(modifications)
     return ox_m, phos, pala, carbam
+
+
+_DDA_SHARD_OCC_THRESHOLD = 12_000_000
+_DDA_SHARD_TARGET_OCC = 8_000_000.0
+
+
+def _merge_dda_p2_top5(chunks: list[dict[str, Any]], top_k: int = 5) -> dict[str, Any]:
+    """Merge top-K DDA hits per spectrum across disjoint I/L-hash shards with strictly label-free tie-breaking."""
+    non_empty = [c for c in chunks if len(c["spec_idx"]) > 0]
+    if not non_empty:
+        return chunks[0] if chunks else {"spec_idx": np.empty(0, dtype=np.int32)}
+    if len(non_empty) == 1:
+        return non_empty[0]
+    arr_keys = [k for k in non_empty[0].keys() if isinstance(non_empty[0][k], np.ndarray)]
+    cat: dict[str, Any] = {k: np.concatenate([c[k] for c in non_empty]) for k in arr_keys}
+    cat["_hit_seq"] = [s for c in non_empty for s in c["_hit_seq"]]
+    cat["_target_il"] = [s for c in non_empty for s in c["_target_il"]]
+
+    sp = cat["spec_idx"]
+    sc = cat["comb_score"]
+    seq_all = cat["_hit_seq"]
+    n_tot = int(sp.size)
+    # Strictly label-free candidate tie-break hash (never uses decoy_rank or pair_id!)
+    chg_a = cat["charge"]
+    iso_a = cat["isotope_err"]
+    nm_a = cat["n_mods"]
+    mt0_a = cat["mod_type0"]
+    mp0_a = cat["mod_pos0"]
+    mt1_a = cat["mod_type1"]
+    mp1_a = cat["mod_pos1"]
+    cm_a = cat["calc_mass"]
+    lf_hash = np.fromiter(
+        (
+            int.from_bytes(
+                hashlib.blake2b(
+                    f"{seq_all[idx]}|{int(chg_a[idx])}|{int(iso_a[idx])}|{int(nm_a[idx])}|"
+                    f"{int(mt0_a[idx])}:{int(mp0_a[idx])}|{int(mt1_a[idx])}:{int(mp1_a[idx])}|"
+                    f"{round(float(cm_a[idx]) * 1e4)}".encode("ascii", errors="replace"),
+                    digest_size=8,
+                ).digest(),
+                "little",
+            )
+            for idx in range(n_tot)
+        ),
+        dtype=np.uint64,
+        count=n_tot,
+    )
+    ord_i = np.lexsort((lf_hash, -sc, sp))
+    sp_s = sp[ord_i]
+    sc_s = sc[ord_i]
+    xc_all = cat.get("xcorr")
+    ps_all = cat.get("poisson_ll")
+    keep_idx: list[int] = []
+    new_rank: list[int] = []
+    new_dn: list[float] = []
+    new_dxc: list[float] = []
+    new_dps: list[float] = []
+    i = 0
+    while i < n_tot:
+        s0 = sp_s[i]
+        j = i + 1
+        while j < n_tot and sp_s[j] == s0:
+            j += 1
+        seen_seq: set[str] = set()
+        picked: list[tuple[int, float]] = []
+        for pos in range(i, j):
+            orig_pos = int(ord_i[pos])
+            sq = seq_all[orig_pos]
+            if sq in seen_seq:
+                continue
+            seen_seq.add(sq)
+            picked.append((orig_pos, float(sc_s[pos])))
+            if len(picked) >= top_k + 1:
+                break
+        n_keep = min(top_k, len(picked))
+        for rk in range(n_keep):
+            oi = picked[rk][0]
+            keep_idx.append(oi)
+            new_rank.append(rk)
+            # Match dda_core.hpp:1777-1815 exactly: rank 0 compares to rank 1; ranks >= 1 compare to rank 0 (no clamp).
+            ref_pos = 1 if (rk == 0 and len(picked) > 1) else (0 if rk > 0 else -1)
+            ref_sc = picked[ref_pos][1] if ref_pos >= 0 else 0.0
+            new_dn.append(picked[rk][1] - ref_sc)
+            if xc_all is not None:
+                xc_i = float(xc_all[oi])
+                ref_xc = float(xc_all[picked[ref_pos][0]]) if ref_pos >= 0 else 0.0
+                new_dxc.append((xc_i - ref_xc) / max(0.5, abs(xc_i)))
+            if ps_all is not None:
+                ref_ps = float(ps_all[picked[ref_pos][0]]) if ref_pos >= 0 else 0.0
+                new_dps.append(float(ps_all[oi]) - ref_ps)
+        i = j
+    ki = np.asarray(keep_idx, dtype=np.int64)
+    out: dict[str, Any] = {k: cat[k][ki] for k in arr_keys}
+    out["rank"] = np.asarray(new_rank, dtype=np.int32)
+    out["delta_next"] = np.asarray(new_dn, dtype=np.float64)
+    if xc_all is not None and "delta_xcorr" in out:
+        out["delta_xcorr"] = np.asarray(new_dxc, dtype=np.float64)
+    if ps_all is not None and "delta_poisson" in out:
+        out["delta_poisson"] = np.asarray(new_dps, dtype=np.float64)
+    out["_hit_seq"] = [seq_all[idx] for idx in keep_idx]
+    til_all = cat["_target_il"]
+    out["_target_il"] = [til_all[idx] for idx in keep_idx]
+    return out
 
 
 def _search_dda_pipeline(
@@ -617,12 +732,35 @@ def _search_dda_pipeline(
     cstat = list(custom_static_mods or ())
     max_var = 2 if (ox_m or phos or pala or cvar) else 0
     enz_name, enz_code, min_len, max_len, max_missed = _parse_enzyme(enzyme)
-    db = ext.build_digest_db(
-        names, seqs, min_len, max_len, max_missed, _N_DECOYS_PER_TARGET,
-        ox_m, phos, pala, max_var, carbam, enz_code == 0, n_threads, cvar, cstat, enz_code,
-    )
-    off_p, ids_p = db.pep_prot_csr()
-    pnames = db.protein_names
+    # Streaming I/L-hash sharding for large nonspecific/semi-tryptic proteomes keeps peak RSS <= 10-16 GiB
+    # with exact global I/L peptide deduplication (shard-0 Pass-1 calibration; per-shard spec_z/log_cand_cnt).
+    tot_aa = sum(len(s) for s in seqs)
+    est_raw_occ = 0
+    if enz_code == 5:
+        est_raw_occ = tot_aa * max(1, max_len - min_len + 1)
+    elif enz_code == 1:
+        est_raw_occ = tot_aa * 2
+    n_ext_shards = 1
+    if est_raw_occ > _DDA_SHARD_OCC_THRESHOLD:
+        n_ext_shards = min(32, max(2, int(math.ceil(est_raw_occ / _DDA_SHARD_TARGET_OCC))))
+
+    if n_ext_shards == 1:
+        db = ext.build_digest_db(
+            names, seqs, min_len, max_len, max_missed, _N_DECOYS_PER_TARGET,
+            ox_m, phos, pala, max_var, carbam, enz_code == 0, n_threads, cvar, cstat, enz_code,
+            0, 1,
+        )
+        off_p, ids_p = db.pep_prot_csr()
+        pnames = db.protein_names
+        n_pairs_db = int(db.n_pairs)
+        n_pf_db = int(db.n_peptidoforms())
+    else:
+        db = None
+        pnames = list(names)
+        off_p = np.zeros(1, dtype=np.int64)
+        ids_p = np.zeros(0, dtype=np.int32)
+        n_pairs_db = 0
+        n_pf_db = 0
     t_db = time.perf_counter() - t0
 
     dda_runs: list[dict[str, Any]] = []
@@ -639,24 +777,98 @@ def _search_dda_pipeline(
         meta = run.metadata()
         run_fp, _ = _run_content_fingerprint(run, meta)
         is_hr, p5_sp = detect_ms2_resolution(run, meta)
-        # Pass 1: wide exploratory bracket on up to 2500 evenly spaced MS2 spectra (iso [-1, 2] for empirical prior)
-        p1 = ext.search_dda(
-            run, db, 35.0, 0.0,
-            40.0 if is_hr else 0.0,
-            0.002 if is_hr else 0.55,
-            0.0, 0.0, -1, 2, 2, 4, 1, carbam, phos, n_threads,
-            0.0, 0.0, 0.0, (0.0, 0.0, 0.0, 0.0), 2500, False,
-        )
-        cal = calibrate_dda_mass(p1, is_hr, p5_sp)
-        # Pass 2: calibrated narrow tolerance with full isotope error [-1, 2], top-5 distinct sequences for OOF-RT re-ranking
-        p2 = ext.search_dda(
-            run, db, cal.pre_tol_ppm, cal.pre_shift_ppm,
-            cal.frag_tol_ppm, cal.frag_tol_da,
-            cal.frag_shift_ppm, cal.frag_shift_da,
-            -1, 2, 2, 4, 5, carbam, phos, n_threads,
-            cal.pre_sigma_ppm, cal.frag_sigma_ppm, cal.frag_sigma_da,
-            cal.iso_log_prior, 0, False,
-        )
+        if n_ext_shards == 1:
+            p1 = ext.search_dda(
+                run, db, 35.0, 0.0,
+                40.0 if is_hr else 0.0,
+                0.002 if is_hr else 0.55,
+                0.0, 0.0, -1, 2, 2, 4, 1, carbam, phos, n_threads,
+                0.0, 0.0, 0.0, (0.0, 0.0, 0.0, 0.0), 2500, False,
+            )
+            cal = calibrate_dda_mass(p1, is_hr, p5_sp)
+            p2 = ext.search_dda(
+                run, db, cal.pre_tol_ppm, cal.pre_shift_ppm,
+                cal.frag_tol_ppm, cal.frag_tol_da,
+                cal.frag_shift_ppm, cal.frag_shift_da,
+                -1, 2, 2, 4, 5, carbam, phos, n_threads,
+                cal.pre_sigma_ppm, cal.frag_sigma_ppm, cal.frag_sigma_da,
+                cal.iso_log_prior, 0, False,
+            )
+        else:
+            if r_i == 0:
+                _sharded_op_map: dict[str, int] = {}
+                _sharded_op_prots: list[np.ndarray] = []
+                _sharded_pair_map: dict[tuple[int, int], int] = {}
+            shard_p2_list: list[dict[str, Any]] = []
+            cal = None
+            for _sh_i in range(n_ext_shards):
+                db_s = ext.build_digest_db(
+                    names, seqs, min_len, max_len, max_missed, _N_DECOYS_PER_TARGET,
+                    ox_m, phos, pala, max_var, carbam, enz_code == 0, n_threads, cvar, cstat, enz_code,
+                    _sh_i, n_ext_shards,
+                )
+                if r_i == 0:
+                    if _sh_i == 0:
+                        pnames = db_s.protein_names
+                    n_pairs_db += int(db_s.n_pairs)
+                    n_pf_db += int(db_s.n_peptidoforms())
+                if _sh_i == 0:
+                    p1 = ext.search_dda(
+                        run, db_s, 35.0, 0.0,
+                        40.0 if is_hr else 0.0,
+                        0.002 if is_hr else 0.55,
+                        0.0, 0.0, -1, 2, 2, 4, 1, carbam, phos, n_threads,
+                        0.0, 0.0, 0.0, (0.0, 0.0, 0.0, 0.0), 2500, False,
+                    )
+                    cal = calibrate_dda_mass(p1, is_hr, p5_sp)
+                p2_s = ext.search_dda(
+                    run, db_s, cal.pre_tol_ppm, cal.pre_shift_ppm,
+                    cal.frag_tol_ppm, cal.frag_tol_da,
+                    cal.frag_shift_ppm, cal.frag_shift_da,
+                    -1, 2, 2, 4, 5, carbam, phos, n_threads,
+                    cal.pre_sigma_ppm, cal.frag_sigma_ppm, cal.frag_sigma_da,
+                    cal.iso_log_prior, 0, False,
+                )
+                n_hs = len(p2_s["spec_idx"])
+                if n_hs > 0:
+                    u_sids, s_inv = np.unique(p2_s["seq_idx"], return_inverse=True)
+                    u_sqs = db_s.get_sequences(u_sids.tolist())
+                    p2_s["_hit_seq"] = [u_sqs[k] for k in s_inv.tolist()]
+                    u_ops, o_inv = np.unique(p2_s["orig_pep_id"], return_inverse=True)
+                    u_tils = db_s.get_target_peps_il(u_ops.tolist())
+                    p2_s["_target_il"] = [u_tils[k] for k in o_inv.tolist()]
+                    off_s, ids_s = db_s.pep_prot_csr()
+                    g_ops = np.empty(u_ops.size, dtype=np.int32)
+                    for k_u, (op_l, til_s) in enumerate(zip(u_ops.tolist(), u_tils)):
+                        gid_o = _sharded_op_map.get(til_s)
+                        if gid_o is None:
+                            gid_o = len(_sharded_op_prots)
+                            _sharded_op_map[til_s] = gid_o
+                            _sharded_op_prots.append(ids_s[int(off_s[op_l]) : int(off_s[op_l + 1])].copy())
+                        g_ops[k_u] = gid_o
+                    p2_s["orig_pep_id"] = g_ops[o_inv]
+                    g_pids = np.empty(n_hs, dtype=np.int32)
+                    for k_p, pl in enumerate(p2_s["pair_id"].tolist()):
+                        pk = (_sh_i, int(pl))
+                        gp = _sharded_pair_map.get(pk)
+                        if gp is None:
+                            gp = len(_sharded_pair_map)
+                            _sharded_pair_map[pk] = gp
+                        g_pids[k_p] = gp
+                    p2_s["pair_id"] = g_pids
+                else:
+                    p2_s["_hit_seq"] = []
+                    p2_s["_target_il"] = []
+                shard_p2_list.append(p2_s)
+                del db_s
+            p2 = _merge_dda_p2_top5(shard_p2_list, top_k=5)
+            _lens = [int(a.size) for a in _sharded_op_prots]
+            off_p = np.zeros(len(_lens) + 1, dtype=np.int64)
+            if _lens:
+                np.cumsum(_lens, out=off_p[1:])
+                ids_p = np.concatenate(_sharded_op_prots).astype(np.int32, copy=False)
+            else:
+                ids_p = np.zeros(0, dtype=np.int32)
         elapsed_r = time.perf_counter() - tr0
         cal_entry = {
             "is_high_res_ms2": cal.is_high_res_ms2,
@@ -690,21 +902,33 @@ def _search_dda_pipeline(
                 "df": None, "cv_gid": None, "meta": meta_entry, "cal": cal_entry, "ptm": [],
             })
             continue
-        # Materialize only the unique matched hit sequences (avoid copying millions of unused DB strings)
-        s_ids_arr = p2["seq_idx"]
-        uniq_sids, sid_inv = np.unique(s_ids_arr, return_inverse=True)
-        uniq_seqs = db.get_sequences(uniq_sids.tolist())
+        if n_ext_shards == 1:
+            s_ids_arr = p2["seq_idx"]
+            uniq_sids, sid_inv = np.unique(s_ids_arr, return_inverse=True)
+            uniq_seqs = db.get_sequences(uniq_sids.tolist())
+            hit_seqs = [uniq_seqs[i] for i in sid_inv.tolist()]
+            uniq_op_cv, op_inv_cv = np.unique(p2["orig_pep_id"], return_inverse=True)
+            uniq_cv_gid = sequence_cv_group_ids(db.get_target_peps_il(uniq_op_cv.tolist()))
+            cv_gid_all = uniq_cv_gid[op_inv_cv]
+        else:
+            hit_seqs = p2.pop("_hit_seq")
+            _smap: dict[str, int] = {}
+            uniq_seqs = []
+            _sinv_l = []
+            for _sq in hit_seqs:
+                _si = _smap.get(_sq)
+                if _si is None:
+                    _si = len(uniq_seqs); _smap[_sq] = _si; uniq_seqs.append(_sq)
+                _sinv_l.append(_si)
+            sid_inv = np.asarray(_sinv_l, dtype=np.int64)
+            s_ids_arr = sid_inv
+            uniq_sids = np.arange(len(uniq_seqs), dtype=np.int64)
+            cv_gid_all = sequence_cv_group_ids(p2.pop("_target_il"))
         uniq_irts = np.array([ext.analytical_irt(s) for s in uniq_seqs], dtype=np.float64)
-        hit_seqs = [uniq_seqs[i] for i in sid_inv.tolist()]
         irts = uniq_irts[sid_inv]
         rts = p2["rt_min"].astype(np.float64)
         comb_all = p2["comb_score"]
         is_t_all = p2["decoy_rank"] == 0
-        # Order-independent BLAKE2b+SplitMix64 CV group IDs from canonical I/L target peptide sequence
-        # (target and all paired decoys share orig_pep_id; adding/removing unrelated FASTA entries never shifts folds)
-        uniq_op_cv, op_inv_cv = np.unique(p2["orig_pep_id"], return_inverse=True)
-        uniq_cv_gid = sequence_cv_group_ids(db.get_target_peps_il(uniq_op_cv.tolist()))
-        cv_gid_all = uniq_cv_gid[op_inv_cv]
         # Fit strictly out-of-fold ridge RT model on rank-0 target anchors selected strictly inside each training fold!
         rt_folds = assign_group_folds(cv_gid_all, n_folds=3)
         r0_idx = np.flatnonzero(p2["rank"] == 0)
@@ -1106,8 +1330,8 @@ def _search_dda_pipeline(
         "enzyme": enz_name,
         "tryptic_digest": bool(enz_code == 0),
         "n_decoys_per_target": _N_DECOYS_PER_TARGET,
-        "n_target_pairs": int(db.n_pairs),
-        "n_peptidoforms": int(db.n_peptidoforms()),
+        "n_target_pairs": int(n_pairs_db),
+        "n_peptidoforms": int(n_pf_db),
         "db_build_s": round(t_db, 3),
         "total_wall_s": round(time.perf_counter() - t0, 3),
         "calibration": cal_diags,
@@ -1471,6 +1695,19 @@ def _fast_collapse_and_fdr(
     return collapse_and_fdr(scores, is_target, pair_ids, entity_keys, m)
 
 
+def _uniform_subsample(arr: np.ndarray, cap: int) -> np.ndarray:
+    """Deterministic golden-ratio Weyl stratified subsample: strictly increasing (0 duplicates for all n > cap), avoiding systematic integer-period aliasing."""
+    n = int(arr.size)
+    if cap <= 0 or n <= cap:
+        return arr
+    k = np.arange(cap, dtype=np.int64)
+    lo = (k * n) // cap
+    hi = ((k + 1) * n) // cap
+    u = (k.astype(np.float64) * 0.6180339887498949) % 1.0
+    idx = lo + np.floor(u * (hi - lo).astype(np.float64)).astype(np.int64)
+    return arr[idx]
+
+
 def _hgb_unique_base_cols(X_f32: np.ndarray) -> np.ndarray | None:
     """Return sorted column indices keeping col 0 and removing exact-constant or exact-bitwise-duplicate
     earlier columns across all rows of float32 X_f32 (returns None if all columns are retained).
@@ -1638,13 +1875,13 @@ def _fast_pass1_oof_anchors(
         if pos.size < 15 or neg.size < 50:
             all_ok = False
             break
-        neg_fit = neg[:: max(1, neg.size // 120000)]
+        neg_fit = _uniform_subsample(neg, 120000)
         nw = float(neg.size) / float(neg_fit.size)
         fit_idx = np.concatenate((pos, neg_fit)).astype(np.int32)
         y_fit = np.empty(fit_idx.size, dtype=np.float32)
         y_fit[: pos.size] = 1.0
         y_fit[pos.size :] = 0.0
-        st = tr_best[:: max(1, tr_best.size // 60000)]
+        st = _uniform_subsample(tr_best, 60000)
         mu_b = np.mean(X_f32[st], axis=0, dtype=np.float64)
         sd_b = np.std(X_f32[st], axis=0, dtype=np.float64)
         if d_d > 0:
@@ -1662,7 +1899,7 @@ def _fast_pass1_oof_anchors(
         th0 = np.zeros(d_b + d_d + 1, dtype=np.float64)
         th, _, _ = ext.fit_l2_logistic_irls_indexed(X_f32, X_dyn, fit_idx, y_fit, mu, inv_sd, 50.0, th0, 14, n_threads, nw)
         rv = ext.score_linear_indexed(X_f32, X_dyn, va_idx, mu, inv_sd, th, n_threads)
-        rd = ext.score_linear_indexed(X_f32, X_dyn, neg_fit[:: max(1, neg_fit.size // 40000)], mu, inv_sd, th, n_threads)
+        rd = ext.score_linear_indexed(X_f32, X_dyn, _uniform_subsample(neg_fit, 40000), mu, inv_sd, th, n_threads)
         dm = float(np.median(rd))
         dd = max(1e-3, 1.4826 * float(np.median(np.abs(rd - dm))))
         oof[va_idx] = (rv - dm) / dd
@@ -1727,6 +1964,8 @@ def _dia_group_cv_rescore_and_pick(
     rt_idx_src = pair_id if rt_key is None else rt_key
 
     def _fallback() -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
+        diag["used_rescoring"] = False
+        diag["rescorer_backend"] = "base"
         b_idx = _best_peak_indices(all_idx, base_score, peak_rank, entity_key, contiguous=contiguous_entities)
         rt_z = np.zeros(b_idx.size, dtype=np.float64)
         for ri, rm in enumerate(init_rt_mods):
@@ -1853,7 +2092,7 @@ def _dia_group_cv_rescore_and_pick(
             if ns_orig is not None:
                 tr_st = tr_best[is_staggered[tr_best]]
                 if tr_st.size > 0:
-                    st_sub = tr_st[:: max(1, tr_st.size // 80000)]
+                    st_sub = _uniform_subsample(tr_st, 80000)
                     stag_med = np.median(X_f32[st_sub[:, None], stag_col_idx[None, :]], axis=0).astype(np.float32)
                     X_f32[ns_rows_all[:, None], stag_col_idx[None, :]] = stag_med
                 else:
@@ -1889,7 +2128,7 @@ def _dia_group_cv_rescore_and_pick(
                 _fill_dyn(cur_rt_mods, cur_fwhm_meds, target_idx=tr_idx if n_runs == 1 else None, rt_z_buf=None if n_runs == 1 else rt_z_final)
                 neg_idx = tr_best[~is_target[tr_best]]
                 if max_fit_neg > 0 and neg_idx.size > max_fit_neg:
-                    neg_fit = neg_idx[:: max(1, neg_idx.size // max_fit_neg)]
+                    neg_fit = _uniform_subsample(neg_idx, max_fit_neg)
                     neg_w = float(neg_idx.size) / float(neg_fit.size)
                 else:
                     neg_fit = neg_idx
@@ -1976,7 +2215,7 @@ def _dia_group_cv_rescore_and_pick(
                     else:
                         break
                 else:
-                    neg_stat = neg_idx[:: max(1, neg_idx.size // 400000)]
+                    neg_stat = _uniform_subsample(neg_idx, 400000)
                     rd = ext.score_linear_indexed(X_f32, X_dyn, neg_stat, mu, inv_sd, theta, n_threads)
                     d_med_final = float(np.median(rd))
                     d_mad_final = max(1e-3, 1.4826 * float(np.median(np.abs(rd - d_med_final))))
@@ -1996,24 +2235,7 @@ def _dia_group_cv_rescore_and_pick(
             use_nl = (pos_idx.size >= 200 and neg_idx.size >= 500)
             sc_val = None
             if use_nl:
-                neg_nl = neg_idx if max_fit_neg <= 0 else neg_idx[:: max(1, neg_idx.size // max_fit_neg)]
-                neg_stat_m = neg_idx[:: max(1, neg_idx.size // 200000)]
 
-                _n_pos_nl = int(pos_idx.size)
-                _n_neg_nl = int(neg_nl.size)
-                _neg_step = max(1, _n_neg_nl // 80000)
-                _es_idx = np.concatenate((pos_idx, neg_nl[::_neg_step])).astype(np.int32)
-                _mg_h = gid_src[_es_idx].astype(np.uint64)
-                _iv_h = (((_mg_h * np.uint64(0x94D049BB133111EB)) >> np.uint64(32)) % np.uint64(5)) == np.uint64(0)
-                _it_h = ~_iv_h
-                _y_es = np.empty(_es_idx.size, dtype=np.float32)
-                _y_es[:_n_pos_nl] = 1.0
-                _y_es[_n_pos_nl:] = 0.0
-                _use_es = (
-                    int(_y_es[_iv_h].sum()) >= 20
-                    and int((1.0 - _y_es[_iv_h]).sum()) >= 50
-                    and int(_y_es[_it_h].sum()) >= 50
-                )
                 _kb = _hgb_unique_base_cols(X_f32)
                 _cmap = np.ascontiguousarray(
                     np.concatenate((_kb.astype(np.int32), np.arange(d_base, d_base + d_dyn, dtype=np.int32)))
@@ -2021,19 +2243,6 @@ def _dia_group_cv_rescore_and_pick(
                     else np.arange(d_base + d_dyn, dtype=np.int32),
                     dtype=np.int32,
                 )
-                _best_it = 200
-                if _use_es:
-                    _it_idx = np.ascontiguousarray(_es_idx[_it_h], dtype=np.int32)
-                    _y_it = np.ascontiguousarray(_y_es[_it_h], dtype=np.float32)
-                    _iv_idx = np.ascontiguousarray(_es_idx[_iv_h], dtype=np.int32)
-                    _y_iv = np.ascontiguousarray(_y_es[_iv_h], dtype=np.float32)
-                    _best_it = int(ext.fit_hgb_early_stop_indexed_cpp(
-                        X_f32, X_dyn, _it_idx, _y_it, _iv_idx, _y_iv, _cmap,
-                        50, 600, 0.05, 10.0, 5, 31, 40, int(42 + f), int(n_threads),
-                    ))
-                diag.setdefault("hgb_selected_iters", []).append(int(_best_it))
-                if _best_it >= 600:
-                    diag["hgb_cap_hit"] = True
                 # Strictly inner 2-fold I/L-family-grouped OOF peak re-picking and RT refit inside tr_idx:
                 # val_idx never enters tr_idx, and every target + paired decoys stay in the same inner half.
                 _pos_cur = pos_idx
@@ -2042,7 +2251,7 @@ def _dia_group_cv_rescore_and_pick(
                 _salt_f = np.uint64(0x9E3779B97F4A7C15 ^ (0x517CC1B727220A95 + np.uint64(f)))
                 _tr_h_map = ((gid_src[tr_idx].astype(np.uint64) * _salt_f) >> np.uint64(33)) & np.uint64(1)
                 _tr_oof_sc = np.full(tr_idx.size, -1e9, dtype=np.float64)
-                _in_iters = max(100, _best_it // 4)
+                _in_iters = 600 // 4
                 _oof_rounds_done = 0
                 for _hit in range(1, 5):
                     _in_ok = True
@@ -2057,7 +2266,7 @@ def _dia_group_cv_rescore_and_pick(
                         if _p_in.size < 100 or _neg_c.size < 250:
                             _in_ok = False
                             break
-                        _n_in = _neg_c if max_fit_neg <= 0 else _neg_c[:: max(1, _neg_c.size // max_fit_neg)]
+                        _n_in = _uniform_subsample(_neg_c, max_fit_neg)
                         _all_in = np.ascontiguousarray(np.concatenate((_p_in, _n_in)), dtype=np.int32)
                         _y_in = np.empty(_all_in.size, dtype=np.float32)
                         _y_in[: _p_in.size] = 1.0
@@ -2101,7 +2310,33 @@ def _dia_group_cv_rescore_and_pick(
                     _prev_pos_set = _pos_new
                 diag.setdefault("hgb_oof_rounds", []).append(int(_oof_rounds_done))
                 _neg_c = _tb_cur[~is_target[_tb_cur]]
-                _neg_fin = _neg_c if max_fit_neg <= 0 else _neg_c[:: max(1, _neg_c.size // max_fit_neg)]
+                _neg_fin = _uniform_subsample(_neg_c, max_fit_neg)
+                # Select outer HGB tree count via single early-stopping check on the FINAL outer training distribution
+                # (_pos_cur, _neg_fin) rather than the much smaller initial Pass-1 seed!
+                _es_idx = np.concatenate((_pos_cur, _uniform_subsample(_neg_fin, 80000))).astype(np.int32)
+                _mg_h = gid_src[_es_idx].astype(np.uint64)
+                _iv_h = (((_mg_h * np.uint64(0x94D049BB133111EB)) >> np.uint64(32)) % np.uint64(5)) == np.uint64(0)
+                _it_h = ~_iv_h
+                _y_es = np.empty(_es_idx.size, dtype=np.float32)
+                _y_es[: _pos_cur.size] = 1.0
+                _y_es[_pos_cur.size :] = 0.0
+                _best_it = 200
+                if (
+                    int(_y_es[_iv_h].sum()) >= 20
+                    and int((1.0 - _y_es[_iv_h]).sum()) >= 50
+                    and int(_y_es[_it_h].sum()) >= 50
+                ):
+                    _best_it = int(ext.fit_hgb_early_stop_indexed_cpp(
+                        X_f32, X_dyn,
+                        np.ascontiguousarray(_es_idx[_it_h], dtype=np.int32),
+                        np.ascontiguousarray(_y_es[_it_h], dtype=np.float32),
+                        np.ascontiguousarray(_es_idx[_iv_h], dtype=np.int32),
+                        np.ascontiguousarray(_y_es[_iv_h], dtype=np.float32),
+                        _cmap, 50, 600, 0.05, 10.0, 5, 31, 40, int(42 + f), int(n_threads),
+                    ))
+                diag.setdefault("hgb_selected_iters", []).append(int(_best_it))
+                if _best_it >= 600:
+                    diag["hgb_cap_hit"] = True
                 _all_fin = np.ascontiguousarray(np.concatenate((_pos_cur, _neg_fin)), dtype=np.int32)
                 _y_fin = np.empty(_all_fin.size, dtype=np.float32)
                 _y_fin[: _pos_cur.size] = 1.0
@@ -2110,7 +2345,7 @@ def _dia_group_cv_rescore_and_pick(
                     X_f32, X_dyn, _all_fin, _y_fin, _cmap,
                     int(_best_it), 0.05, 10.0, 5, 31, 40, int(42 + f), int(n_threads),
                 )
-                neg_stat_m = _neg_c[:: max(1, _neg_c.size // 200000)]
+                neg_stat_m = _uniform_subsample(_neg_c, 200000)
                 if n_runs == 1:
                     _fill_dyn(cur_rt_mods, cur_fwhm_meds, target_idx=val_idx, rt_z_buf=rt_z_final, repredict=False)
                 rv_m = _score_hgb_indexed(None, hgb_trees, X_f32, X_dyn, val_idx, n_threads, keep_base=_kb)
@@ -2683,8 +2918,7 @@ def _search_dia_pipeline(
         #   => tau* / sig = 2 * sqrt((3 / (8 * sig * lambda_ppm))^(2/5) - 1)
         _samp_mzs = []
         if ms2_scans.size:
-            _step_s = max(1, int(ms2_scans.size) // 256)
-            for _si in ms2_scans[::_step_s]:
+            for _si in _uniform_subsample(ms2_scans, 256):
                 _smz, _ = run.spectrum_peaks(int(_si))
                 if _smz.size:
                     _samp_mzs.append(_smz)

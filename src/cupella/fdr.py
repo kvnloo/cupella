@@ -458,46 +458,83 @@ def picked_protein_group_fdr(
     estimated true peptide count is < 1 or fewer than 20 targets/decoys are observed).
     Returns (protein_groups_list, mapping (orig_pep_id, decoy_rank) -> leading_protein_group).
     """
-    # Step 1: Collapse to best score per (orig_pep_id, decoy_rank)
-    best_pep: dict[tuple[int, int], float] = {}
-    for sc, op, dr in zip(pep_scores.tolist(), pep_orig_ids.tolist(), pep_decoy_rank.tolist()):
-        key = (int(op), int(dr))
-        prev = best_pep.get(key)
-        if prev is None or sc > prev:
-            best_pep[key] = float(sc)
-
-    if not best_pep:
+    n_in = int(pep_scores.size)
+    if n_in == 0:
         return [], {}
 
-    # Step 2: Evidence-weighted Occam's razor protein grouping on observed peptide pairs.
-    # First compute strictly out-of-fold, FASTA-order-independent, target/decoy-symmetric peptide
-    # support weights w(op) = max_{dr in 0..m} (1 - PEP_oof(op, dr)) so unthresholded noise peaks
-    # cannot steal shared confident peptides or introduce database-prefix tie-break bias.
-    seen_ops = sorted({op for op, _ in best_pep if int(pep_prot_offsets[op]) < int(pep_prot_offsets[op + 1])})
-    if not seen_ops:
+    # Step 1 (vectorized, bit-exact): Collapse to best score per (orig_pep_id, decoy_rank)
+    ops_a = np.asarray(pep_orig_ids, dtype=np.int64)
+    drs_a = np.asarray(pep_decoy_rank, dtype=np.int64)
+    scs_a = np.asarray(pep_scores, dtype=np.float64)
+    dr_span = max(int(n_decoys_per_target) + 2, int(drs_a.max()) + 2 if drs_a.size else 2)
+    keys_u = ops_a * dr_span + drs_a
+    # Sort ascending by key, descending by score so first entry of each key is exact max score
+    ord_k = np.lexsort((-scs_a, keys_u))
+    ku_s = keys_u[ord_k]
+    first_m = np.empty(n_in, dtype=bool)
+    first_m[0] = True
+    first_m[1:] = ku_s[1:] != ku_s[:-1]
+    keep_k = ord_k[first_m]
+    u_op = ops_a[keep_k]
+    u_dr = drs_a[keep_k].astype(np.int32)
+    u_sc = scs_a[keep_k]
+
+    # Filter to peptides with >= 1 mapped protein (preserving exact sorted (op, dr) order!)
+    has_prot_mask = pep_prot_offsets[u_op] < pep_prot_offsets[u_op + 1]
+    if not has_prot_mask.any():
         return [], {}
-    op_prots: dict[int, list[int]] = {
-        op: pep_prot_ids[int(pep_prot_offsets[op]) : int(pep_prot_offsets[op + 1])].tolist()
-        for op in seen_ops
+    ak_op = u_op[has_prot_mask]
+    ak_dr = u_dr[has_prot_mask]
+    ak_sc = u_sc[has_prot_mask]
+
+    # Unique observed orig_pep_ids (already sorted ascending!)
+    op_change = np.empty(ak_op.size, dtype=bool)
+    op_change[0] = True
+    op_change[1:] = ak_op[1:] != ak_op[:-1]
+    seen_ops_arr = ak_op[op_change]
+    seen_ops = seen_ops_arr.tolist()
+    n_ops_tot = int(pep_prot_offsets.size) - 1
+
+    # Precompute SplitMix64 hash & lexicographic rank ONCE per unique protein (O(n_proteins), not O(n_peptides)!)
+    n_prots = len(protein_names)
+    prot_hashes = [_splitmix64_str(nm) for nm in protein_names]
+    prot_lex_ord = sorted(range(n_prots), key=lambda p: protein_names[p])
+    prot_lex_rank = np.empty(n_prots, dtype=np.int32)
+    for r_i, p_i in enumerate(prot_lex_ord):
+        prot_lex_rank[p_i] = r_i
+    prot_folds = np.fromiter((h % 5 for h in prot_hashes), dtype=np.int32, count=n_prots)
+
+    # Vectorized min-lex-protein per seen_op -> exact op_fold without Python hashing 250k times!
+    op_lo = pep_prot_offsets[seen_ops_arr]
+    op_hi = pep_prot_offsets[seen_ops_arr + 1]
+    op_len = op_hi - op_lo
+    # Fast vectorized lookup for single-protein peptides (~85% of all peptides) + CSR slice for multi-protein
+    min_prot_for_seen = np.empty(seen_ops_arr.size, dtype=np.int32)
+    single_m = op_len == 1
+    if single_m.any():
+        min_prot_for_seen[single_m] = pep_prot_ids[op_lo[single_m]]
+    multi_idx = np.flatnonzero(~single_m)
+    if multi_idx.size > 0:
+        for si in multi_idx.tolist():
+            ps_sl = pep_prot_ids[int(op_lo[si]) : int(op_hi[si])]
+            min_prot_for_seen[si] = int(ps_sl[int(np.argmin(prot_lex_rank[ps_sl]))])
+
+    op_prots: dict[int, Any] = {
+        int(op): pep_prot_ids[int(lo) : int(hi)]
+        for op, lo, hi in zip(seen_ops, op_lo.tolist(), op_hi.tolist())
     }
 
     n_folds = 5
     n_bins = 4000
-    op_w: dict[int, float] = {op: 0.0 for op in seen_ops}
+    op_w_arr = np.zeros(n_ops_tot, dtype=np.float64)
     if n_decoys_per_target > 0:
-        op_fold_map = {
-            op: int(_splitmix64_str(min(protein_names[p] for p in ps)) % n_folds)
-            for op, ps in op_prots.items()
-        }
-        all_keys = sorted(k for k in best_pep if k[0] in op_prots)
-        ak_op = np.fromiter((k[0] for k in all_keys), dtype=np.int64, count=len(all_keys))
-        ak_dr = np.fromiter((k[1] for k in all_keys), dtype=np.int32, count=len(all_keys))
-        ak_sc = np.fromiter((best_pep[k] for k in all_keys), dtype=np.float64, count=len(all_keys))
+        op_fold_arr = np.empty(n_ops_tot, dtype=np.int32)
+        op_fold_arr[seen_ops_arr] = prot_folds[min_prot_for_seen]
         ak_ist = ak_dr == 0
-        ak_fold = np.fromiter((op_fold_map[int(op)] for op in ak_op.tolist()), dtype=np.int32, count=len(all_keys))
+        ak_fold = op_fold_arr[ak_op]
         m_f0 = float(n_decoys_per_target)
         pd_cap0 = m_f0 / (m_f0 + 1.0)
-        ak_ptrue = np.zeros(len(all_keys), dtype=np.float64)
+        ak_ptrue = np.zeros(ak_op.size, dtype=np.float64)
         for fld in range(n_folds):
             vm = ak_fold == fld
             if not vm.any():
@@ -534,12 +571,11 @@ def picked_protein_group_fdr(
             pd_val = np.interp(ak_sc[vm], px, py_hat)
             pep_val = np.clip((pd_val / np.maximum(1e-12, 1.0 - pd_val)) / m_f0, 0.0, 1.0)
             ak_ptrue[vm] = 1.0 - pep_val
-        for op_i, pt_i in zip(ak_op.tolist(), ak_ptrue.tolist()):
-            if pt_i > op_w[op_i]:
-                op_w[op_i] = pt_i
+        np.maximum.at(op_w_arr, ak_op, ak_ptrue)
 
     # Exact Bayes 0-1 MAP posterior boundary: P(true | s) >= P(null | s) <=> w(op) >= 0.5
-    sup_ops = [op for op in seen_ops if op_w[op] >= 0.5]
+    sup_ops_arr = seen_ops_arr[op_w_arr[seen_ops_arr] >= 0.5]
+    sup_ops = sup_ops_arr.tolist()
     sup_set: set[int] = set(sup_ops)
 
     groups: list[tuple[list[int], set[int]]] = []
@@ -555,8 +591,7 @@ def picked_protein_group_fdr(
             return
         prot_sub: dict[int, list[int]] = defaultdict(list)
         for op in target_ops:
-            for p in op_prots[op]:
-                p_i = int(p)
+            for p_i in op_prots[op].tolist():
                 if exclude_prots is None or p_i not in exclude_prots:
                     prot_sub[p_i].append(op)
         sig_to_prots: dict[tuple[int, ...], list[int]] = defaultdict(list)
@@ -564,10 +599,11 @@ def picked_protein_group_fdr(
             sig_to_prots[tuple(sorted(ops))].append(p)
         raw_groups = []
         for sig, ps in sig_to_prots.items():
-            ps_s = sorted(ps, key=lambda p: protein_names[p])
-            mn = protein_names[ps_s[0]]
-            h_tie = _splitmix64_str(mn)
-            ws = sum(op_w[op] for op in sig)
+            ps_s = sorted(ps, key=lambda p: prot_lex_rank[p])
+            lead_p = ps_s[0]
+            mn = protein_names[lead_p]
+            h_tie = prot_hashes[lead_p]
+            ws = float(sum(op_w_arr[op] for op in sig))
             raw_groups.append((set(sig), ps_s, h_tie, mn, ws))
         wgains = [rg[4] for rg in raw_groups]
         cgains = [len(rg[0]) for rg in raw_groups]
@@ -604,7 +640,7 @@ def picked_protein_group_fdr(
             for op in newly:
                 uncovered.remove(op)
                 pep_to_group[op] = gid
-                wo = op_w[op]
+                wo = float(op_w_arr[op])
                 for other in pep_to_raw[op]:
                     if not used[other]:
                         wgains[other] -= wo
@@ -620,8 +656,8 @@ def picked_protein_group_fdr(
         if op in pep_to_group:
             continue
         best_gid: int | None = None
-        for p in op_prots[op]:
-            g = prot_to_gid.get(int(p))
+        for p_i in op_prots[op].tolist():
+            g = prot_to_gid.get(p_i)
             if g is not None and (best_gid is None or g < best_gid):
                 best_gid = g
         if best_gid is not None:
@@ -633,26 +669,27 @@ def picked_protein_group_fdr(
 
     # Step 3: Cross-fit monotone single-peptide local FDR PEP(s) = P(null | s) strictly out-of-fold
     # across K = 5 protein-group-disjoint folds assigned by SplitMix64 hash of the canonical leading
-    # protein name (independent of input/FASTA order). All razor peptides and all (1 + m) ranks of a
-    # protein group stay in one fold, eliminating in-sample PAVA selection bias.
+    # protein name (independent of input/FASTA order).
     gid_fold = np.fromiter(
-        (_splitmix64_str(min(protein_names[p] for p in ps)) % n_folds for ps, _ in groups),
+        (prot_folds[ps[0]] for ps, _ in groups),
         dtype=np.int32,
         count=len(groups),
     )
-    keys = sorted(k for k in best_pep.keys() if k[0] in pep_to_group)
-    k_op = np.fromiter((k[0] for k in keys), dtype=np.int64, count=len(keys))
-    k_dr = np.fromiter((k[1] for k in keys), dtype=np.int32, count=len(keys))
-    k_sc = np.fromiter((best_pep[k] for k in keys), dtype=np.float64, count=len(keys))
+    pep_to_gid_arr = np.full(n_ops_tot, -1, dtype=np.int32)
+    for op_k, g_k in pep_to_group.items():
+        pep_to_gid_arr[op_k] = g_k
+    in_grp_m = pep_to_gid_arr[ak_op] >= 0
+    k_op = ak_op[in_grp_m]
+    k_dr = ak_dr[in_grp_m]
+    k_sc = ak_sc[in_grp_m]
     k_ist = k_dr == 0
-    k_fold = np.fromiter((gid_fold[pep_to_group[int(op)]] for op in k_op.tolist()), dtype=np.int32, count=len(keys))
+    k_fold = gid_fold[pep_to_gid_arr[k_op]]
 
     use_bayes_llr = (n_decoys_per_target > 0 and len(groups) >= n_folds)
-    bf_map: dict[tuple[int, int], float] = {}
+    k_bf = np.ones(k_op.size, dtype=np.float64)
     if use_bayes_llr:
         m_f = float(n_decoys_per_target)
         pd_cap = m_f / (m_f + 1.0)
-        k_bf = np.ones(len(keys), dtype=np.float64)
         for fld in range(n_folds):
             vm = k_fold == fld
             if not vm.any():
@@ -665,12 +702,10 @@ def picked_protein_group_fdr(
                 break
             tr_sc = k_sc[tm]
             tr_dec = (~k_ist[tm]).astype(np.float64)
-            # Aggregate exact score ties first for strict tie-invariance
             ux, inv = np.unique(tr_sc, return_inverse=True)
             cnt = np.bincount(inv).astype(np.float64)
             dsum = np.bincount(inv, weights=tr_dec)
             if ux.size > n_bins:
-                # Partition unique sorted scores by cumulative count so tied scores never split bins
                 ccnt = np.cumsum(cnt)
                 q_targets = np.linspace(0.0, ccnt[-1], n_bins + 1)[1:-1]
                 cuts = np.searchsorted(ccnt, q_targets, side="right")
@@ -688,7 +723,6 @@ def picked_protein_group_fdr(
                 iso = isotonic_regression(dsum / cnt, weights=cnt, increasing=False)
                 px = ux
                 py_hat = np.clip(iso.x, 0.0, pd_cap)
-            # Jeffreys-like lower floor 0.5 / n_dec_tr keeps BF_i finite in the zero-decoy extreme tail
             pd_floor = 0.5 / float(n_dec_tr)
             pd_tr_t = np.maximum(np.interp(tr_sc[k_ist[tm]], px, py_hat), pd_floor)
             pep_tr_t = np.clip((pd_tr_t / (1.0 - pd_tr_t)) / m_f, 1e-6, 1.0)
@@ -701,8 +735,10 @@ def picked_protein_group_fdr(
             pd_val = np.maximum(np.interp(k_sc[vm], px, py_hat), pd_floor)
             pep_val = np.clip((pd_val / (1.0 - pd_val)) / m_f, 1e-6, 1.0)
             k_bf[vm] = ((1.0 - pep_val) / pep_val) * prior_odds_inv
-        if use_bayes_llr:
-            bf_map = dict(zip(keys, k_bf.tolist()))
+
+    # Build fast lookup maps for Step 4 only on active keys
+    best_pep = dict(zip(zip(u_op.tolist(), u_dr.tolist()), u_sc.tolist()))
+    bf_map: dict[tuple[int, int], float] = dict(zip(zip(k_op.tolist(), k_dr.tolist()), k_bf.tolist())) if use_bayes_llr else {}
 
     # 8-point Gauss-Legendre quadrature on (0, 1) for exact Laplace-Bayes Beta(1, 1) marginal likelihood:
     # BF_group = integral_0^1 prod_{i=1}^K [(1 - theta) + theta * BF_i] d_theta

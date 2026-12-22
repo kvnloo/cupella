@@ -312,9 +312,13 @@ inline bool generate_paired_decoys_fast(
     const size_t n = seq.size();
     if (n < 3 || m <= 0) return false;
     const char cb = seq.back();
-    bool enz_cterm = (enzyme_code != 0) ? true : (cb == 'K' || cb == 'R');
+    // Asp-N (6) cleaves N-terminal of D -> preserve N-terminus in decoys; other non-tryptic
+    // proteases (1..5, 7) preserve C-terminus; trypsin (0) preserves K/R C-terminus.
+    bool enz_nterm = (enzyme_code == 6);
+    bool enz_cterm = (enzyme_code == 0) ? (cb == 'K' || cb == 'R') : (enzyme_code != 6);
+    bool keep_nterm = fix_nterm || enz_nterm;
     bool keep_cterm = fix_cterm || enz_cterm;
-    size_t start = fix_nterm ? 1 : 0;
+    size_t start = keep_nterm ? 1 : 0;
     size_t end = keep_cterm ? (n - 1) : n;
     if (end <= start + 1) return false;
 
@@ -400,7 +404,9 @@ inline DigestDB build_digest_db(
     int n_threads = 0,
     const std::vector<std::tuple<int, std::string, double>>& custom_var_mods = {},
     const std::vector<std::pair<std::string, double>>& custom_static_mods = {},
-    int enzyme_code = 0
+    int enzyme_code = 0,
+    int ext_shard_idx = 0,
+    int ext_n_shards = 1
 ) {
     DigestDB db;
     db.n_decoys_per_target = n_decoys_per_target;
@@ -499,6 +505,7 @@ inline DigestDB build_digest_db(
                     if (c >= 128 || aa[c] < 0.0) return;
                 }
                 uint64_t h = detail::fnv1a_il(seq.data() + s0, len);
+                if (ext_n_shards > 1 && static_cast<int>((h >> 40) % static_cast<uint64_t>(ext_n_shards)) != ext_shard_idx) return;
                 size_t sh = static_cast<size_t>((h >> 24) & (N_SHARDS - 1));
                 my_shards[sh].push_back(RawOcc{h, pid, static_cast<uint32_t>(s0), static_cast<uint16_t>(len), mc});
             };
@@ -516,6 +523,8 @@ inline DigestDB build_digest_db(
                     if (enzyme_code == 2) return (c == 'K') && nxt != 'P';
                     if (enzyme_code == 3) return (c == 'F' || c == 'W' || c == 'Y' || c == 'L') && nxt != 'P';
                     if (enzyme_code == 4) return (c == 'E' || c == 'D') && nxt != 'P';
+                    if (enzyme_code == 6) return (nxt == 'D');  // Asp-N: N-terminal of D
+                    if (enzyme_code == 7) return (c == 'R') && nxt != 'P';  // Arg-C: C-terminal of R
                     return (c == 'K' || c == 'R') && nxt != 'P';
                 };
                 cuts.clear();

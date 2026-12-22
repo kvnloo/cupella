@@ -86,3 +86,26 @@ def test_mmap_accepts_exact_boundary_integers(tmp_path: Path) -> None:
         tmask = np.asarray(raw["decoy_rank"]) == 0
         expected_n = 1 if kw["decoy"] == "1" else 2
         assert int(tmask.sum()) == expected_n, fname
+
+
+def test_mmap_fallback_decoy_overflow_without_pyarrow(tmp_path: Path, monkeypatch) -> None:
+    """Minimal clean install without optional pyarrow must still keep Decoy==0 targets when another row overflows int64."""
+    import pandas as pd
+
+    def _pandas_only_read(path: Path, usecols: list[str]) -> tuple[dict[str, np.ndarray], int]:
+        uniq = list(dict.fromkeys(usecols))
+        df = pd.read_csv(path, sep="\t", usecols=uniq, low_memory=False)
+        return {c: df[c].to_numpy() for c in uniq}, len(df)
+
+    monkeypatch.setattr(library, "_read_tsv_columns", _pandas_only_read)
+    for tag, val in (
+        ("i64_overflow", "99999999999999999999"),
+        ("neg_2p32", "-4294967296"),
+        ("str_true", "true"),
+        ("pos_2p32", "4294967296"),
+    ):
+        tsv = _write_rows(tmp_path, f"nopa_decoy_{tag}.tsv", decoy=val)
+        lib = library.load_tsv_library(tsv, n_decoys_per_target=3, max_frags_per_prec=12, n_threads=1)
+        tgt_mask = np.asarray(lib.decoy_rank) == 0
+        tgt_prots = [lib.proteins[i] for i in np.flatnonzero(tgt_mask).tolist()]
+        assert tgt_prots == ["P_OK"]

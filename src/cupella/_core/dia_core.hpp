@@ -3280,26 +3280,48 @@ inline std::vector<double> score_hgb_trees_indexed(
             };
         }
         const CompactNode* __restrict__ np = nodes.data();
+        constexpr int64_t kRowTile = 256;
+        constexpr int64_t kTreeTile = 32;
+        const int64_t n_tiles = (n_eval + kRowTile - 1) / kRowTile;
 #ifdef _OPENMP
         #pragma omp parallel for num_threads(nt) schedule(static) if(nt > 1 && n_eval >= 4096)
 #endif
-        for (int64_t k = 0; k < n_eval; ++k) {
-            const int64_t r = idx[k];
-            const float* __restrict__ xb = (d_b > 0) ? (X_base + r * d_b) : nullptr;
-            const float* __restrict__ xd = (d_d > 0) ? (X_dyn + r * d_d) : nullptr;
-            double acc = baseline;
-            for (int64_t t = 0; t < n_trees; ++t) {
-                const CompactNode* __restrict__ tn = np + tree_off[t];
-                int32_t node = 0;
-                while (!tn[node].is_leaf) {
-                    const CompactNode& nd = tn[node];
-                    const double xv = static_cast<double>((nd.feat < d_b) ? xb[nd.feat] : xd[nd.feat - d_b]);
-                    if (!std::isfinite(xv)) node = nd.miss_left ? nd.left : nd.right;
-                    else node = (xv <= nd.tv) ? nd.left : nd.right;
-                }
-                acc += tn[node].tv;
+        for (int64_t bi = 0; bi < n_tiles; ++bi) {
+            const int64_t k_lo = bi * kRowTile;
+            const int64_t k_hi = std::min(n_eval, k_lo + kRowTile);
+            const int64_t kn = k_hi - k_lo;
+            double acc_buf[kRowTile];
+            const float* xb_ptrs[kRowTile];
+            const float* xd_ptrs[kRowTile];
+            for (int64_t j = 0; j < kn; ++j) {
+                acc_buf[j] = baseline;
+                const int64_t r = idx[k_lo + j];
+                xb_ptrs[j] = (d_b > 0) ? (X_base + r * d_b) : nullptr;
+                xd_ptrs[j] = (d_d > 0) ? (X_dyn + r * d_d) : nullptr;
             }
-            out[static_cast<size_t>(k)] = acc;
+            // Tree-tiled outer loop keeps 32 trees (~31 KB) 100% L1D-resident while preserving
+            // EXACT ascending tree summation order (t = 0..n_trees-1) for every row (0.0 bit diff!).
+            for (int64_t t_lo = 0; t_lo < n_trees; t_lo += kTreeTile) {
+                const int64_t t_hi = std::min(n_trees, t_lo + kTreeTile);
+                for (int64_t j = 0; j < kn; ++j) {
+                    const float* __restrict__ xb = xb_ptrs[j];
+                    const float* __restrict__ xd = xd_ptrs[j];
+                    double acc = acc_buf[j];
+                    for (int64_t t = t_lo; t < t_hi; ++t) {
+                        const CompactNode* __restrict__ tn = np + tree_off[t];
+                        int32_t node = 0;
+                        while (!tn[node].is_leaf) {
+                            const CompactNode& nd = tn[node];
+                            const double xv = static_cast<double>((nd.feat < d_b) ? xb[nd.feat] : xd[nd.feat - d_b]);
+                            if (!std::isfinite(xv)) node = nd.miss_left ? nd.left : nd.right;
+                            else node = (xv <= nd.tv) ? nd.left : nd.right;
+                        }
+                        acc += tn[node].tv;
+                    }
+                    acc_buf[j] = acc;
+                }
+            }
+            for (int64_t j = 0; j < kn; ++j) out[static_cast<size_t>(k_lo + j)] = acc_buf[j];
         }
         return out;
     }

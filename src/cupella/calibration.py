@@ -54,8 +54,15 @@ def detect_ms2_resolution(run: Any, meta: dict[str, Any]) -> tuple[bool, float]:
     if ms2_idx.size == 0:
         return True, 0.01
     # Sample up to 64 evenly spaced MS2 scans deterministically
-    step = max(1, ms2_idx.size // 64)
-    chosen = ms2_idx[::step][:64]
+    _k64 = min(64, int(ms2_idx.size))
+    if ms2_idx.size <= _k64:
+        chosen = ms2_idx
+    else:
+        _kk = np.arange(_k64, dtype=np.int64)
+        _lo = (_kk * int(ms2_idx.size)) // _k64
+        _hi = ((_kk + 1) * int(ms2_idx.size)) // _k64
+        _uu = (_kk.astype(np.float64) * 0.6180339887498949) % 1.0
+        chosen = ms2_idx[_lo + np.floor(_uu * (_hi - _lo).astype(np.float64)).astype(np.int64)]
     small_diffs = []
     min_diffs = []
     for sidx in chosen:

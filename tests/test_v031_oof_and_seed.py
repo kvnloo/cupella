@@ -11,7 +11,7 @@ from cupella import engine, library
 
 
 def test_version_and_search_signature() -> None:
-    assert cupella.__version__ == "0.6.0"
+    assert cupella.__version__ == "0.7.0"
     params = list(inspect.signature(cupella.search).parameters.keys())
     assert len(params) == 9, f"Expected 9-arg cupella.search API, got {params}"
 
@@ -132,3 +132,14 @@ def test_godambe_unconditional_sandwich_and_extract() -> None:
     res = ptm._extract_non_site_det_cuts(_Run(), row, 5.0, 0.0, 0.0, 0.0, True)
     assert res is not None and len(res[0]) >= 3
     assert all(v == 0.0 for cut in res[0] for _, v in cut)
+
+
+def test_uniform_subsample_zero_duplicates_close_to_cap() -> None:
+    """_uniform_subsample must return strictly increasing unique indices for ALL n > cap (incl. 1 < n/cap < 1.62)."""
+    from cupella.engine import _uniform_subsample
+    for n, cap in [(65, 64), (96, 64), (257, 256), (384, 256), (40001, 40000)]:
+        arr = np.arange(n, dtype=np.int64)
+        sub = _uniform_subsample(arr, cap)
+        assert sub.size == cap
+        assert len(np.unique(sub)) == cap, f"Duplicates at ({n}, {cap}): {cap - len(np.unique(sub))}"
+        assert bool(np.all(sub[1:] > sub[:-1]))

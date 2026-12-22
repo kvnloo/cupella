@@ -252,28 +252,54 @@ inline BinnedData bin_indexed_f32(
     }
 
     [[maybe_unused]] const int nt = std::max(1, n_threads);
+    const size_t n_samp = samp_rows.size();
+    // Phase 1a: Row-sequential tiled transpose of the <=200k sample rows into float32 column buffers
+    // (eliminates strided 432-byte L1/L2 cache misses on X_base while keeping exact float ordering!).
+    std::vector<float> samp_cols(static_cast<size_t>(d_use) * n_samp);
+    constexpr size_t kTileR = 64;
+#ifdef _OPENMP
+    #pragma omp parallel for num_threads(nt) schedule(static)
+#endif
+    for (int64_t t0 = 0; t0 < static_cast<int64_t>(n_samp); t0 += static_cast<int64_t>(kTileR)) {
+        const size_t r_lo = static_cast<size_t>(t0);
+        const size_t r_hi = std::min(n_samp, r_lo + kTileR);
+        const size_t nr = r_hi - r_lo;
+        for (size_t k = 0; k < nr; ++k) {
+            const int32_t row = samp_rows[r_lo + k];
+            const float* xb_r = X_base + static_cast<int64_t>(row) * d_base;
+            const float* xd_r = (d_dyn > 0) ? (X_dyn + static_cast<int64_t>(row) * d_dyn) : nullptr;
+            for (int32_t c = 0; c < d_use; ++c) {
+                const int32_t rc = col_map[c];
+                samp_cols[static_cast<size_t>(c) * n_samp + r_lo + k] = (rc < d_base) ? xb_r[rc] : xd_r[rc - d_base];
+            }
+        }
+    }
+
+    // Phase 1b: Column-parallel quantile thresholds (padded with +inf to 256 for branchless CMOV lookup)
+    std::vector<double> th_pad(static_cast<size_t>(d_use) * 256, std::numeric_limits<double>::infinity());
 #ifdef _OPENMP
     #pragma omp parallel for num_threads(nt) schedule(dynamic, 1)
 #endif
     for (int32_t c = 0; c < d_use; ++c) {
-        const int32_t raw_c = col_map[c];
-        std::vector<double> vals;
-        vals.reserve(samp_rows.size());
-        for (int32_t r : samp_rows) {
-            float v = fetch_cell(X_base, d_base, X_dyn, d_dyn, r, raw_c);
-            if (std::isfinite(v)) vals.push_back(static_cast<double>(v));
+        const float* sc_c = samp_cols.data() + static_cast<size_t>(c) * n_samp;
+        std::vector<float> vals;
+        vals.reserve(n_samp);
+        for (size_t i = 0; i < n_samp; ++i) {
+            float v = sc_c[i];
+            if (std::isfinite(v)) vals.push_back(v);
         }
         double* th = bd.thresholds.data() + static_cast<size_t>(c) * kMaxBins;
+        double* tp = th_pad.data() + static_cast<size_t>(c) * 256;
         int n_th = 0;
         if (vals.size() >= 2) {
             std::sort(vals.begin(), vals.end());
-            // Count unique values up to 256
             std::vector<double> uniq;
             uniq.reserve(257);
-            uniq.push_back(vals[0]);
+            uniq.push_back(static_cast<double>(vals[0]));
             for (size_t i = 1; i < vals.size(); ++i) {
-                if (vals[i] > uniq.back()) {
-                    uniq.push_back(vals[i]);
+                double dv = static_cast<double>(vals[i]);
+                if (dv > uniq.back()) {
+                    uniq.push_back(dv);
                     if (uniq.size() > 255) break;
                 }
             }
@@ -288,42 +314,78 @@ inline BinnedData bin_indexed_f32(
                     double pos = (static_cast<double>(k) * static_cast<double>(nv - 1)) / 255.0;
                     size_t i0 = static_cast<size_t>(pos);
                     size_t i1 = std::min(nv - 1, i0 + 1);
-                    double mid = 0.5 * (vals[i0] + vals[i1]);
+                    double mid = 0.5 * (static_cast<double>(vals[i0]) + static_cast<double>(vals[i1]));
                     if (std::isfinite(mid) && (n_th == 0 || mid > th[n_th - 1])) th[n_th++] = mid;
                 }
             }
         }
         bd.n_bins[static_cast<size_t>(c)] = static_cast<u32>(n_th + 1);
-        byte* dst = bd.x_col.data() + static_cast<size_t>(c) * static_cast<size_t>(n_fit);
-        uint8_t seen_nan = 0;
-        if (n_th == 0) {
-            for (int32_t i = 0; i < n_fit; ++i) {
-                float v = fetch_cell(X_base, d_base, X_dyn, d_dyn, idx[i], raw_c);
-                if (!std::isfinite(v)) { dst[i] = 255; seen_nan = 1; }
-                else dst[i] = 0;
-            }
-        } else {
-            for (int32_t i = 0; i < n_fit; ++i) {
-                float v = fetch_cell(X_base, d_base, X_dyn, d_dyn, idx[i], raw_c);
-                if (!std::isfinite(v)) { dst[i] = 255; seen_nan = 1; continue; }
-                const double dv = static_cast<double>(v);
-                // Fast branchless-friendly upper_bound on th[0..n_th)
-                int lo = 0, hi = n_th;
-                while (lo < hi) {
-                    int mid = (lo + hi) >> 1;
-                    if (dv <= th[mid]) hi = mid;
-                    else lo = mid + 1;
+        for (int k = 0; k < n_th; ++k) tp[k] = th[k];
+    }
+    samp_cols.clear();
+    samp_cols.shrink_to_fit();
+
+    // Phase 2: Row-sequential L1-tiled branchless CMOV quantization (bit-exact to upper_bound, 0 strided reads on X_base!)
+    std::vector<uint8_t> nan_flags(static_cast<size_t>(d_use), 0);
+#ifdef _OPENMP
+    #pragma omp parallel num_threads(nt)
+#endif
+    {
+        std::vector<byte> tile(kTileR * static_cast<size_t>(d_use));
+        std::vector<uint8_t> loc_nan(static_cast<size_t>(d_use), 0);
+#ifdef _OPENMP
+        #pragma omp for schedule(static)
+#endif
+        for (int64_t t0 = 0; t0 < static_cast<int64_t>(n_fit); t0 += static_cast<int64_t>(kTileR)) {
+            const size_t r_lo = static_cast<size_t>(t0);
+            const size_t r_hi = std::min(static_cast<size_t>(n_fit), r_lo + kTileR);
+            const size_t nr = r_hi - r_lo;
+            for (size_t k = 0; k < nr; ++k) {
+                const int32_t row = idx[r_lo + k];
+                const float* xb_r = X_base + static_cast<int64_t>(row) * d_base;
+                const float* xd_r = (d_dyn > 0) ? (X_dyn + static_cast<int64_t>(row) * d_dyn) : nullptr;
+                byte* t_row = tile.data() + k * static_cast<size_t>(d_use);
+                for (int32_t c = 0; c < d_use; ++c) {
+                    const int32_t rc = col_map[c];
+                    const float v = (rc < d_base) ? xb_r[rc] : xd_r[rc - d_base];
+                    if (!std::isfinite(v)) {
+                        t_row[c] = 255;
+                        loc_nan[static_cast<size_t>(c)] = 1;
+                    } else {
+                        const double dv = static_cast<double>(v);
+                        const double* tp = th_pad.data() + static_cast<size_t>(c) * 256;
+                        int lo = 0;
+                        lo += (dv > tp[lo + 128]) ? 128 : 0;
+                        lo += (dv > tp[lo +  64]) ?  64 : 0;
+                        lo += (dv > tp[lo +  32]) ?  32 : 0;
+                        lo += (dv > tp[lo +  16]) ?  16 : 0;
+                        lo += (dv > tp[lo +   8]) ?   8 : 0;
+                        lo += (dv > tp[lo +   4]) ?   4 : 0;
+                        lo += (dv > tp[lo +   2]) ?   2 : 0;
+                        lo += (dv > tp[lo +   1]) ?   1 : 0;
+                        lo += (dv > tp[lo]) ? 1 : 0;
+                        t_row[c] = static_cast<byte>(lo);
+                    }
                 }
-                dst[i] = static_cast<byte>(lo);
+            }
+            for (int32_t c = 0; c < d_use; ++c) {
+                byte* dst = bd.x_col.data() + static_cast<size_t>(c) * static_cast<size_t>(n_fit) + r_lo;
+                for (size_t k = 0; k < nr; ++k) dst[k] = tile[k * static_cast<size_t>(d_use) + static_cast<size_t>(c)];
             }
         }
-        bd.has_nan[static_cast<size_t>(c)] = seen_nan;
+#ifdef _OPENMP
+        #pragma omp critical
+#endif
+        {
+            for (int32_t c = 0; c < d_use; ++c) nan_flags[static_cast<size_t>(c)] |= loc_nan[static_cast<size_t>(c)];
+        }
     }
+    for (int32_t c = 0; c < d_use; ++c) bd.has_nan[static_cast<size_t>(c)] = nan_flags[static_cast<size_t>(c)];
     return bd;
 }
 
 // Level-wise parallel OpenMP tree grower (adapted from audited flat_team.cpp,
-// generalized to arbitrary l2, lr, depth <= 5, leaves == (1 << depth) - 1, min_samples_leaf,
+// generalized to arbitrary l2, lr, depth <= 6, leaves == (1 << depth) - 1, min_samples_leaf,
 // accepts granted OpenMP team size, handles NaN missing bin 255, and exports directly into HgbModel).
 struct FlatForest {
     const BinnedData& bd;

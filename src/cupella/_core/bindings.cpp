@@ -163,6 +163,29 @@ static SpectraRun build_run_from_arrays(
     r.offsets.assign(offsets.data(), offsets.data() + offsets.size());
     r.mz.assign(mz.data(), mz.data() + mz.size());
     r.intensity.assign(intensity.data(), intensity.data() + intensity.size());
+    for (int64_t s = 0; s < r.n_spectra; ++s) {
+        const int64_t lo = r.offsets[static_cast<size_t>(s)];
+        const int64_t hi = r.offsets[static_cast<size_t>(s + 1)];
+        bool sorted = true;
+        for (int64_t k = lo + 1; k < hi; ++k) {
+            if (r.mz[static_cast<size_t>(k)] < r.mz[static_cast<size_t>(k - 1)]) { sorted = false; break; }
+        }
+        if (!sorted) {
+            std::vector<int64_t> ord(static_cast<size_t>(hi - lo));
+            std::iota(ord.begin(), ord.end(), lo);
+            std::sort(ord.begin(), ord.end(), [&](int64_t a, int64_t b) {
+                return r.mz[static_cast<size_t>(a)] < r.mz[static_cast<size_t>(b)];
+            });
+            std::vector<double> tmz(ord.size());
+            std::vector<float> tin(ord.size());
+            for (size_t k = 0; k < ord.size(); ++k) {
+                tmz[k] = r.mz[static_cast<size_t>(ord[k])];
+                tin[k] = r.intensity[static_cast<size_t>(ord[k])];
+            }
+            std::copy(tmz.begin(), tmz.end(), r.mz.begin() + lo);
+            std::copy(tin.begin(), tin.end(), r.intensity.begin() + lo);
+        }
+    }
     r.scan_num.assign(scan_num.data(), scan_num.data() + scan_num.size());
     r.ms_level.assign(ms_level.data(), ms_level.data() + ms_level.size());
     r.rt_min.assign(rt_min.data(), rt_min.data() + rt_min.size());
@@ -1152,13 +1175,16 @@ PYBIND11_MODULE(_cupella_ext, m) {
               int max_var_mods, bool static_carbam_c, bool tryptic_digest, int n_threads,
               const std::vector<std::tuple<int, std::string, double>>& custom_var_mods,
               const std::vector<std::pair<std::string, double>>& custom_static_mods,
-              int enzyme_code
+              int enzyme_code,
+              int ext_shard_idx,
+              int ext_n_shards
           ) {
               (void)tryptic_digest;
               return build_digest_db(prot_names, prot_seqs, min_len, max_len, max_missed,
                                      n_decoys_per_target, var_ox_m, var_phospho_sty, var_pala,
                                      max_var_mods, static_carbam_c, n_threads,
-                                     custom_var_mods, custom_static_mods, enzyme_code);
+                                     custom_var_mods, custom_static_mods, enzyme_code,
+                                     ext_shard_idx, ext_n_shards);
           },
           py::arg("prot_names"), py::arg("prot_seqs"),
           py::arg("min_len"), py::arg("max_len"), py::arg("max_missed"),
@@ -1169,6 +1195,8 @@ PYBIND11_MODULE(_cupella_ext, m) {
           py::arg("custom_var_mods") = std::vector<std::tuple<int, std::string, double>>{},
           py::arg("custom_static_mods") = std::vector<std::pair<std::string, double>>{},
           py::arg("enzyme_code") = 0,
+          py::arg("ext_shard_idx") = 0,
+          py::arg("ext_n_shards") = 1,
           py::call_guard<py::gil_scoped_release>());
 
     m.def("extract_tmt_reporters_cpp", [](

@@ -251,3 +251,172 @@ def test_tmt10_reporters_handle_calibrated_ms2_mass_shift(tmp_path: Path, monkey
         cols = [f"tmt_{c}" for c, _ in chs]
         assert float((g[cols].to_numpy() == 0.0).mean()) < 0.01
         assert float(np.isnan(res.protein_matrix.to_numpy(dtype=float)).mean()) == 0.0
+
+
+def test_aspn_and_argc_cleavage_and_decoy_symmetry() -> None:
+    """Asp-N cleaves N-terminal of D (preserving N-term D in decoys); Arg-C cleaves C-terminal of R (not before P)."""
+    prots = ["P1", "P2"]
+    seqs = [
+        "MAAAAADPEPTLVEDVVVVVVVK",  # Asp-N cuts before both D's -> MAAAAA (too short), DPEPTIDE, DVVVVVVVK
+        "MAAAAAARAEPTIDERRPGGGGGGRAAAA",  # Arg-C cuts after R (not RP) -> MAAAAAAR, PEPTIDER, RPGGGGGGR
+    ]
+    # Asp-N (enzyme_code = 6)
+    db_aspn = ext.build_digest_db(prots, seqs, 7, 35, 0, 3, False, False, False, 0, True, False, 2, [], [], 6)
+    t_seqs = [s.replace('I', 'L') for s in db_aspn.get_sequences([i * 4 for i in range(db_aspn.n_pairs)])]
+    assert any(s.startswith("DPEPTLVE") for s in t_seqs)
+    assert any(s.startswith("DVVVVVVVK") for s in t_seqs)
+    all_s = db_aspn.get_sequences(list(range(db_aspn.n_pairs * 4)))
+    for i in range(db_aspn.n_pairs):
+        ts = all_s[i * 4]
+        for k in (1, 2, 3):
+            ds = all_s[i * 4 + k]
+            assert ds[0] == ts[0], f"Asp-N decoy N-term mismatch: {ts} vs {ds}"
+
+    # Arg-C (enzyme_code = 7)
+    db_argc = ext.build_digest_db(prots, seqs, 7, 35, 0, 3, False, False, False, 0, True, False, 2, [], [], 7)
+    t_argc = [s.replace('I', 'L') for s in db_argc.get_sequences([i * 4 for i in range(db_argc.n_pairs)])]
+    assert "AEPTLDER" in t_argc
+    assert "RPGGGGGGR" in t_argc  # R-P not cleaved!
+    all_r = db_argc.get_sequences(list(range(db_argc.n_pairs * 4)))
+    for i in range(db_argc.n_pairs):
+        ts = all_r[i * 4]
+        for k in (1, 2, 3):
+            ds = all_r[i * 4 + k]
+            assert ds[-1] == ts[-1], f"Arg-C decoy C-term mismatch: {ts} vs {ds}"
+
+    # Verify I/L-hash sharding (ext_n_shards=4) partitions exact same peptide set with zero duplicates/loss!
+    db_full = ext.build_digest_db(prots, seqs, 8, 12, 0, 3, False, False, False, 0, True, False, 2, [], [], 5, 0, 1)
+    full_set = set(s.replace('I', 'L') for s in db_full.get_sequences([i * 4 for i in range(db_full.n_pairs)]))
+    sh_sets = []
+    for sh in range(4):
+        db_s = ext.build_digest_db(prots, seqs, 8, 12, 0, 3, False, False, False, 0, True, False, 2, [], [], 5, sh, 4)
+        sh_sets.append(set(s.replace('I', 'L') for s in db_s.get_sequences([i * 4 for i in range(db_s.n_pairs)])))
+    assert sum(len(s) for s in sh_sets) == len(full_set)
+    assert set().union(*sh_sets) == full_set
+
+
+def test_sharded_nonspecific_dda_end_to_end_matches_unsharded(tmp_path: Path, monkeypatch) -> None:
+    """Streaming I/L-hash sharded nonspecific DDA must run cleanly end-to-end and match unsharded hits."""
+    seqs = [
+        "MAAAAAVPEPTIDEKVVVVVV",
+        "MGGGGGFGHLKMNPRSTVWYA",
+        "MTTTTTLAKVDEQNRSPGYWF",
+    ]
+    fa = tmp_path / "mini.fasta"
+    pnames_unsorted = ["Z_PROT0", "A_PROT1", "M_PROT2"]
+    fa.write_text("".join(f">{nm}\n{s}\n" for nm, s in zip(pnames_unsorted, seqs)))
+    # Synthetic MGF with 12 clean nonspecific 9-mer spectra from seqs
+    from cupella import engine as _eng
+    peps = [s[5:14] for s in seqs] * 4
+    from cupella.library import AA_MASS as _AA
+    aa_m = {ord(k): v for k, v in _AA.items()}
+    mgf_lines = []
+    for si, pep in enumerate(peps):
+        pm = sum(aa_m[ord(c)] for c in pep) + 18.010565
+        pmz = (pm + 2.0 * 1.007276466621) / 2.0
+        mgf_lines.append("BEGIN IONS")
+        mgf_lines.append(f"TITLE=scan_{si+1}")
+        mgf_lines.append(f"RTINSECONDS={60.0 + si * 10.0:.1f}")
+        mgf_lines.append(f"PEPMASS={pmz:.6f}")
+        mgf_lines.append("CHARGE=2+")
+        pref = 0.0
+        peaks = []
+        for k in range(len(pep) - 1):
+            pref += aa_m[ord(pep[k])]
+            peaks.append((pref + 1.007276466621, 5000.0))
+            peaks.append((pm - pref + 1.007276466621, 6000.0))
+        for mz, inten in sorted(peaks):
+            mgf_lines.append(f"{mz:.5f} {inten:.1f}")
+        mgf_lines.append("END IONS")
+    mgf = tmp_path / "mini.mgf"
+    mgf.write_text("\n".join(mgf_lines) + "\n")
+
+    r1 = cupella.search(mgf, fa, enzyme="nonspecific", threads=2)
+    monkeypatch.setattr(_eng, "_DDA_SHARD_OCC_THRESHOLD", 10)
+    monkeypatch.setattr(_eng, "_DDA_SHARD_TARGET_OCC", 120.0)
+    r4 = cupella.search(mgf, fa, enzyme="nonspecific", threads=2)
+    assert len(r4.psms) == len(r1.psms) == 12
+    t1 = set(r1.psms.loc[r1.psms["is_target"], "sequence"])
+    t4 = set(r4.psms.loc[r4.psms["is_target"], "sequence"])
+    assert t1 == t4 and len(t4) == 3
+    m1 = dict(zip(r1.psms.loc[r1.psms["is_target"], "sequence"], r1.psms.loc[r1.psms["is_target"], "proteins"]))
+    m4 = dict(zip(r4.psms.loc[r4.psms["is_target"], "sequence"], r4.psms.loc[r4.psms["is_target"], "proteins"]))
+    assert m1 == m4, f"Sharded protein mapping mismatch on unsorted FASTA: {m1} vs {m4}"
+    for sq, pr in m4.items():
+        idx_p = pnames_unsorted.index(pr)
+        assert sq in seqs[idx_p], f"Assigned {sq} to wrong protein {pr}!"
+    assert set(r1.proteins["protein_group"]) == set(r4.proteins["protein_group"])
+    assert set(r1.protein_matrix.index) == set(r4.protein_matrix.index)
+
+
+def test_merge_dda_p2_top5_label_free_tie_break() -> None:
+    """Exact comb_score ties across shards must never prefer targets (decoy_rank == 0) over decoys."""
+    from cupella.engine import _merge_dda_p2_top5
+    def _mk_chunk(seqs, drs, pids, scs):
+        n = len(seqs)
+        return {
+            "spec_idx": np.zeros(n, dtype=np.int32),
+            "comb_score": np.asarray(scs, dtype=np.float64),
+            "xcorr": np.asarray(scs, dtype=np.float64),
+            "poisson_ll": np.asarray(scs, dtype=np.float64),
+            "delta_xcorr": np.zeros(n, dtype=np.float64),
+            "delta_poisson": np.zeros(n, dtype=np.float64),
+            "pair_id": np.asarray(pids, dtype=np.int32),
+            "decoy_rank": np.asarray(drs, dtype=np.int32),
+            "charge": np.full(n, 2, dtype=np.int32),
+            "isotope_err": np.zeros(n, dtype=np.int32),
+            "n_mods": np.zeros(n, dtype=np.int32),
+            "mod_type0": np.zeros(n, dtype=np.int32),
+            "mod_pos0": np.full(n, -1, dtype=np.int32),
+            "mod_type1": np.zeros(n, dtype=np.int32),
+            "mod_pos1": np.full(n, -1, dtype=np.int32),
+            "calc_mass": np.full(n, 1000.0, dtype=np.float64),
+            "_hit_seq": list(seqs),
+            "_target_il": list(seqs),
+        }
+    t_wins = 0
+    for i in range(200):
+        s_t = f"AA{chr(65 + (i % 20))}PEPT{chr(65 + ((i // 20) % 20))}K"
+        s_d = f"BB{chr(65 + ((i + 7) % 20))}PEPT{chr(65 + ((i // 20 + 3) % 20))}K"
+        c0 = _mk_chunk([s_d, s_t], [1, 0], [7, 7], [10.0, 10.0])
+        c1 = _mk_chunk(["ZZZZZZZZK"], [0], [99], [5.0])
+        m = _merge_dda_p2_top5([c0, c1], top_k=5)
+        if int(m["decoy_rank"][0]) == 0:
+            t_wins += 1
+    assert 70 <= t_wins <= 130, f"Label-dependent tie-break bias detected: {t_wins}/200 target wins"
+
+
+def test_merge_dda_p2_top5_recomputes_delta_poisson_and_norm_delta_xcorr() -> None:
+    """Verify _merge_dda_p2_top5 reads real 'poisson_ll' and normalizes delta_xcorr identically to dda_core.hpp."""
+    from cupella.engine import _merge_dda_p2_top5
+    def _mk(seq, sc, xc, pll, dr, pid):
+        return {
+            "spec_idx": np.asarray([0], dtype=np.int32),
+            "comb_score": np.asarray([sc], dtype=np.float64),
+            "xcorr": np.asarray([xc], dtype=np.float64),
+            "poisson_ll": np.asarray([pll], dtype=np.float64),
+            "delta_xcorr": np.asarray([99.0], dtype=np.float64),
+            "delta_poisson": np.asarray([99.0], dtype=np.float64),
+            "pair_id": np.asarray([pid], dtype=np.int32),
+            "decoy_rank": np.asarray([dr], dtype=np.int32),
+            "charge": np.asarray([2], dtype=np.int32),
+            "isotope_err": np.asarray([0], dtype=np.int32),
+            "n_mods": np.asarray([0], dtype=np.int32),
+            "mod_type0": np.asarray([0], dtype=np.int32),
+            "mod_pos0": np.asarray([-1], dtype=np.int32),
+            "mod_type1": np.asarray([0], dtype=np.int32),
+            "mod_pos1": np.asarray([-1], dtype=np.int32),
+            "calc_mass": np.asarray([1000.0], dtype=np.float64),
+            "_hit_seq": [seq],
+            "_target_il": [seq],
+        }
+    c0 = _mk("AAAPEPTIDEK", 15.0, 2.5, 18.0, 0, 1)
+    c1 = _mk("BBBPEPTIDEK", 12.0, 1.5, 11.0, 0, 2)
+    m = _merge_dda_p2_top5([c0, c1], top_k=5)
+    assert abs(float(m["delta_next"][0]) - (15.0 - 12.0)) < 1e-12
+    assert abs(float(m["delta_poisson"][0]) - (18.0 - 11.0)) < 1e-12
+    assert abs(float(m["delta_xcorr"][0]) - ((2.5 - 1.5) / max(0.5, abs(2.5)))) < 1e-12
+    # Rank 1 compares against rank 0 (matching dda_core.hpp:1777-1815, negative deltas, no 0-clamp!)
+    assert abs(float(m["delta_next"][1]) - (12.0 - 15.0)) < 1e-12
+    assert abs(float(m["delta_poisson"][1]) - (11.0 - 18.0)) < 1e-12
+    assert abs(float(m["delta_xcorr"][1]) - ((1.5 - 2.5) / max(0.5, abs(1.5)))) < 1e-12

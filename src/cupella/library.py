@@ -216,7 +216,27 @@ def load_tsv_library(
 
     if c_decoy is not None:
         dec_arr = np.asarray(cols[c_decoy])
-        keep_t = dec_arr == 0
+        if dec_arr.dtype.kind in ("i", "u", "f", "b"):
+            keep_t = dec_arr == 0
+        else:
+            def _is_zero_decoy(v: Any) -> bool:
+                if isinstance(v, (bool, np.bool_)):
+                    return not bool(v)
+                if isinstance(v, (int, np.integer)):
+                    return int(v) == 0
+                if isinstance(v, (float, np.floating)):
+                    return float(v) == 0.0
+                s = str(v).strip()
+                if not s:
+                    return False
+                try:
+                    return int(s) == 0
+                except ValueError:
+                    try:
+                        return float(s) == 0.0 and not any(c in "123456789" for c in s.lower().split("e")[0])
+                    except ValueError:
+                        return False
+            keep_t = np.fromiter((_is_zero_decoy(v) for v in dec_arr.tolist()), dtype=bool, count=dec_arr.size)
         if not bool(keep_t.all()):
             cols = {k: v[keep_t] for k, v in cols.items()}
             n_rows = int(keep_t.sum())

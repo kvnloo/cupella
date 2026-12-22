@@ -80,3 +80,22 @@ def test_sparse_decoy_survival_pooling_leave_one_out_null_calibrated() -> None:
     q_fast, _ = engine._fast_collapse_and_fdr(pooled, tgt, pids, np.arange(sc.size, dtype=np.int64), 3, sc.size, pid)
     assert int((tgt & (q_fast <= 0.01)).sum()) == 0
     assert int((tgt & (q_fast <= 0.05)).sum()) == 0
+
+
+def test_duplicate_var_mod_and_uniform_subsample_no_phase_lock() -> None:
+    with pytest.raises(ValueError, match="Duplicate variable modification"):
+        engine._parse_modifications_ext(["Acetyl@K:42.010565", "DupAc@K:42.010565"])
+    with pytest.raises(ValueError, match="Duplicate variable modification"):
+        engine._parse_modifications_ext(["Acetyl@N-term", "Acetyl@N-term"])
+    # Period-3 decoy array (3 * 80000 rows): integer stride // 80000 == 3 would hit ONLY rank 1!
+    # _uniform_subsample must cover all 3 decoy ranks evenly (~1/3 each).
+    ranks = np.tile(np.array([1, 2, 3], dtype=np.int32), 80000)
+    sub = engine._uniform_subsample(ranks, 80000)
+    assert sub.size == 80000
+    counts = np.bincount(sub)[1:4]
+    assert np.all(counts > 26000), f"Phase-locked decoy ranks: {counts}"
+    for per in (2, 4, 32):
+        arr_p = np.tile(np.arange(per, dtype=np.int32), 2000)
+        sub_p = engine._uniform_subsample(arr_p, 2000)
+        cp = np.bincount(sub_p, minlength=per)
+        assert np.all(cp > (2000 // per) * 0.85), f"Phase-locked period {per}: {cp}"

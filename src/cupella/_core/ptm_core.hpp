@@ -784,7 +784,7 @@ inline std::vector<IsomerScore> score_ptm_isomers_bayes(
 // Chromatographic XIC co-elution filter for DIA-PTM localization:
 // Builds a consensus backbone elution trace strictly from shared (non-site-determining) b/y ions
 // outside [min_cand_pos, max_cand_pos] across neighboring scans in the same isolation window,
-// then weights every apex peak continuously by max(0, corr(frag_xic, consensus_xic))^2.
+// then weights every apex peak continuously by clip(corr(frag_xic, consensus_xic) / r_delta(C), 0, 1).
 // Strictly isomer-blind (symmetric across S/T/Y and pAla decoys) and 1t == Nt deterministic.
 inline SpectraRun build_xic_filtered_dia_ptm_run(
     const SpectraRun& run,
@@ -866,8 +866,13 @@ inline SpectraRun build_xic_filtered_dia_ptm_run(
         int32_t wp = -1;
         if (wi >= 0) {
             const auto& ws_c = win_scans_list[static_cast<size_t>(wi)];
-            auto it_p = std::find(ws_c.begin(), ws_c.end(), s_ap);
-            if (it_p != ws_c.end()) wp = static_cast<int32_t>(it_p - ws_c.begin());
+            auto it_p = std::lower_bound(ws_c.begin(), ws_c.end(), s_ap);
+            if (it_p != ws_c.end() && *it_p == s_ap) {
+                wp = static_cast<int32_t>(it_p - ws_c.begin());
+            } else {
+                auto it_lin = std::find(ws_c.begin(), ws_c.end(), s_ap);
+                if (it_lin != ws_c.end()) wp = static_cast<int32_t>(it_lin - ws_c.begin());
+            }
         }
         if (wp < 0) {
             wi = spec_win[static_cast<size_t>(s_ap)];
@@ -945,22 +950,55 @@ inline SpectraRun build_xic_filtered_dia_ptm_run(
             C[static_cast<size_t>(k)] = dc;
             c_var += dc * dc;
         }
-        if (c_var <= 1e-12) { copy_raw(); continue; }
+        const int32_t ap_k = wp - w_lo;
+        if (c_var <= 1e-12 || ap_k < 0 || ap_k >= W || C[static_cast<size_t>(ap_k)] <= 0.0) { copy_raw(); continue; }
         const double inv_c_norm = 1.0 / std::sqrt(c_var);
+        // Exact Pearson correlation of an ideal detector-threshold-censored apex-only spike with C:
+        // r_delta = C[ap_k] / sqrt(c_var * (W - 1) / W). Normalizing r by r_delta preserves 100% of
+        // low-SNR threshold-censored true site ions (r == r_delta -> w = 1.0) and full co-eluting ions
+        // (r >= r_delta -> w = 1.0) while rejecting flat background (r = 0) and out-of-phase chimeras (r <= 0).
+        const double r_delta = C[static_cast<size_t>(ap_k)] * inv_c_norm *
+                               std::sqrt(static_cast<double>(W) / static_cast<double>(W - 1));
+        const double inv_r_delta = (r_delta > 1e-9) ? (1.0 / r_delta) : 1.0;
 
-        // Continuously weight every peak in apex scan s_ap by max(0, corr(F, C))^2!
+        // Continuously weight every peak in apex scan s_ap by clip(corr(F, C) / r_delta(C), 0, 1)!
+        // Because run.mz is sorted ascending per scan and tol_ppm * 1e-6 < 1, pmz - dm(pmz) is
+        // monotonically non-decreasing: maintain one O(N) forward cursor per neighboring scan (bit-exact!).
         const int64_t np_ap = hi_ap - lo_ap;
         out_mz[ri].reserve(static_cast<size_t>(np_ap));
         out_in[ri].reserve(static_cast<size_t>(np_ap));
+        std::array<int64_t, 16> sk_lo{}, sk_hi{};
+        for (int32_t k = 0; k < W; ++k) {
+            const int32_t sk = ws[static_cast<size_t>(w_lo + k)];
+            sk_lo[static_cast<size_t>(k)] = run.offsets[static_cast<size_t>(sk)];
+            sk_hi[static_cast<size_t>(k)] = run.offsets[static_cast<size_t>(sk + 1)];
+        }
+        const double* mzp_all = run.mz.data();
+        const float* inp_all = run.intensity.data();
+        const double tol_frac = tol_ppm * 1e-6;
         for (int64_t p = lo_ap; p < hi_ap; ++p) {
-            const double pmz = run.mz[static_cast<size_t>(p)];
-            const float pin = run.intensity[static_cast<size_t>(p)];
+            const double pmz = mzp_all[p];
+            const float pin = inp_all[p];
             if (pin <= 0.0f) continue;
+            const double dm = std::max(0.0015, pmz * tol_frac);
+            const double q_lo = pmz - dm;
+            const double q_hi = pmz + dm;
             std::array<double, 16> F{};
             double f_sum = 0.0;
             for (int32_t k = 0; k < W; ++k) {
-                const int32_t sk = ws[static_cast<size_t>(w_lo + k)];
-                double fv = (sk == s_ap) ? static_cast<double>(pin) : max_peak_in_tol(sk, pmz, false);
+                double fv = 0.0;
+                if (k == ap_k) {
+                    fv = static_cast<double>(pin);
+                } else {
+                    int64_t cur = sk_lo[static_cast<size_t>(k)];
+                    const int64_t end = sk_hi[static_cast<size_t>(k)];
+                    while (cur < end && mzp_all[cur] < q_lo) ++cur;
+                    sk_lo[static_cast<size_t>(k)] = cur;
+                    for (int64_t q = cur; q < end && mzp_all[q] <= q_hi; ++q) {
+                        double v = static_cast<double>(inp_all[q]);
+                        if (v > fv) fv = v;
+                    }
+                }
                 F[static_cast<size_t>(k)] = fv;
                 f_sum += fv;
             }
@@ -974,7 +1012,7 @@ inline SpectraRun build_xic_filtered_dia_ptm_run(
             if (f_var <= 1e-12 || cov <= 0.0) continue;
             double r = cov * inv_c_norm / std::sqrt(f_var);
             if (r > 0.0) {
-                double w = std::min(1.0, r) * std::min(1.0, r);
+                double w = std::min(1.0, r * inv_r_delta);
                 float win_f = static_cast<float>(static_cast<double>(pin) * w);
                 if (win_f > 0.0f) {
                     out_mz[ri].push_back(pmz);
