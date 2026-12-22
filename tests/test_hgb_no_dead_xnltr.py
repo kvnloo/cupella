@@ -80,8 +80,6 @@ def _make_inputs(
 
 
 def test_hgb_inner_oof_skips_dead_full_training_matrix(monkeypatch: pytest.MonkeyPatch) -> None:
-    sk_ens = pytest.importorskip("sklearn.ensemble")
-    orig_hgb = sk_ens.HistGradientBoostingClassifier
     d = _make_inputs(n_pairs=2500, seed=23, signal_frac=0.14)
     # Implementation-agnostic check via tracemalloc right at the first final outer-fold fit:
     # Unpatched v0.3.1 keeps dead X_nl_tr (~1.0 * _X_fin.nbytes) alive simultaneously with _X_fin,
@@ -91,17 +89,23 @@ def test_hgb_inner_oof_skips_dead_full_training_matrix(monkeypatch: pytest.Monke
     es_seen = 0
     base_live = 0
 
-    class SpyHGB(orig_hgb):
-        def fit(self, X, y, *args, **kwargs):
-            nonlocal es_seen
-            if self.warm_start:
-                es_seen += 1
-            elif self.learning_rate == 0.05:
-                cur, _ = tracemalloc.get_traced_memory()
-                fin_snapshots.append((int(X.shape[0]), int(cur - base_live), int(X.nbytes)))
-            return super().fit(X, y, *args, **kwargs)
+    from cupella import _cupella_ext as _ext
+    orig_es = _ext.fit_hgb_early_stop_indexed_cpp
+    orig_fit = _ext.fit_hgb_indexed_cpp
 
-    monkeypatch.setattr(sk_ens, "HistGradientBoostingClassifier", SpyHGB)
+    def spy_es(*a, **kw):
+        nonlocal es_seen
+        es_seen += 1
+        return orig_es(*a, **kw)
+
+    def spy_fit(Xb, Xd, fit_idx, y_fit, col_map, max_iter, lr, *rest):
+        if abs(float(lr) - 0.05) < 1e-9:
+            cur, _ = tracemalloc.get_traced_memory()
+            fin_snapshots.append((int(fit_idx.size), int(cur - base_live), int(fit_idx.size) * int(col_map.size) * 4))
+        return orig_fit(Xb, Xd, fit_idx, y_fit, col_map, max_iter, lr, *rest)
+
+    monkeypatch.setattr(_ext, "fit_hgb_early_stop_indexed_cpp", spy_es)
+    monkeypatch.setattr(_ext, "fit_hgb_indexed_cpp", spy_fit)
     tracemalloc.start()
     try:
         base_live, _ = tracemalloc.get_traced_memory()
@@ -134,16 +138,15 @@ def test_hgb_inner_oof_skips_dead_full_training_matrix(monkeypatch: pytest.Monke
 
 
 def test_hgb_inner_oof_no_es_and_capped_negatives(monkeypatch: pytest.MonkeyPatch) -> None:
-    sk_ens = pytest.importorskip("sklearn.ensemble")
-    orig_hgb = sk_ens.HistGradientBoostingClassifier
     es_calls = 0
 
-    class SpyHGB(orig_hgb):
-        def fit(self, X, y, *args, **kwargs):
-            nonlocal es_calls
-            if self.warm_start:
-                es_calls += 1
-            return super().fit(X, y, *args, **kwargs)
+    from cupella import _cupella_ext as _ext
+    orig_es = _ext.fit_hgb_early_stop_indexed_cpp
+
+    def spy_es(*a, **kw):
+        nonlocal es_calls
+        es_calls += 1
+        return orig_es(*a, **kw)
 
     # Pick cv_group_id values that never land in the ES inner-validation bucket (% 5 == 0),
     # guaranteeing _use_es is False across every outer fold while outer CV still has 3 populated folds.
@@ -159,7 +162,7 @@ def test_hgb_inner_oof_no_es_and_capped_negatives(monkeypatch: pytest.MonkeyPatc
             cand += 1
     d = _make_inputs(n_pairs=n_pairs, seed=5, signal_frac=0.65, cv_gid_values=np.array(gids, dtype=np.uint64))
 
-    monkeypatch.setattr(sk_ens, "HistGradientBoostingClassifier", SpyHGB)
+    monkeypatch.setattr(_ext, "fit_hgb_early_stop_indexed_cpp", spy_es)
     ch, sc, rz, dg = engine._dia_group_cv_rescore_and_pick(
         d["X_base"], d["drp"], d["feat_names"], d["is_staggered"],
         d["base_score"], d["is_target"], d["pair_id"], d["entity_key"],

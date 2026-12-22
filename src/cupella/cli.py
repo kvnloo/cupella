@@ -41,7 +41,8 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("spectra", nargs="+", help="Input .mzML or .mgf file(s)")
     sp.add_argument("--fasta", default=None, help="Protein database .fasta")
     sp.add_argument("--library", default=None, help="Optional spectral library .tsv")
-    sp.add_argument("--mod", action="append", default=None, help="Biological modification (e.g. Oxidation@M, Phospho@STY)")
+    sp.add_argument("--mod", action="append", default=None, help="Biological modification (e.g. Oxidation@M, Phospho@STY, Acetyl@N-term, TMT10)")
+    sp.add_argument("--enzyme", default="trypsin", help="Protease/digestion assay: trypsin (default), semi-tryptic, lysc, chymotrypsin, gluc, nonspecific/hla")
     sp.add_argument("--design", default=None, help="Optional sample design TSV (must contain run_id column)")
     sp.add_argument("--fdr", type=float, default=0.01, help="Nominal FDR target (default: 0.01)")
     sp.add_argument("--flr", type=float, default=0.01, help="Nominal PTM FLR threshold; sets passes_flr in ptm_sites.tsv (default: 0.01)")
@@ -58,6 +59,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.fasta,
                 library=args.library,
                 modifications=args.mod,
+                enzyme=args.enzyme,
                 design=args.design,
                 fdr=args.fdr,
                 flr=args.flr,

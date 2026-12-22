@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cupella"
-version = "0.4.0"
+version = "0.6.0"
 description = "Open-source, zero-tuning, entrapment-audited DIA/DDA mass-spectrometry proteomics engine"
 readme = "README.md"
 license = "Apache-2.0"
@@ -29,7 +29,6 @@ dependencies = [
   "numpy>=1.24",
   "scipy>=1.11",
   "pandas>=2.0",
-  "scikit-learn>=1.3",
 ]
 
 [project.optional-dependencies]

@@ -1,0 +1,253 @@
+"""Tests for custom static/variable modifications and TMT10/TMT11/TMTpro reporter quantification."""
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+import cupella
+from cupella import engine, _cupella_ext as ext
+
+
+def _theo_by_peaks(seq: str, nterm_mass: float = 0.0, cterm_mass: float = 0.0, pos_mods: dict[int, float] | None = None, aa_deltas: dict[str, float] | None = None):
+    aa = {
+        "G": 57.02146372057, "A": 71.03711378471, "S": 87.03202840427, "P": 97.05276384885,
+        "V": 99.06841391299, "T": 101.04767846841, "C": 160.03064867871, "I": 113.08406397713,
+        "L": 113.08406397713, "N": 114.04292744114, "D": 115.02694302383, "Q": 128.05857750528,
+        "K": 128.09496301400, "E": 129.04259308797, "M": 131.04048460327, "H": 137.05891185750,
+        "F": 147.06841391299, "R": 156.10111102360, "Y": 163.06332853255, "W": 186.07931294986,
+    }
+    if aa_deltas:
+        for k, v in aa_deltas.items():
+            aa[k] += v
+    pm = pos_mods or {}
+    H = 1.007276466621
+    H2O = 18.01056468370
+    b_m = []
+    acc = nterm_mass
+    for i, c in enumerate(seq):
+        acc += aa[c] + pm.get(i, 0.0)
+        b_m.append(acc)
+    tot = acc + cterm_mass
+    mzs = []
+    for k in range(1, len(seq) - 1):
+        mzs.append(b_m[k] + H)
+        mzs.append((tot - b_m[k - 1]) + H2O + H)
+    mzs.append(aa[seq[-1]] + cterm_mass + H2O + H)
+    neutral = tot + H2O
+    return neutral, sorted(mzs)
+
+
+def test_parse_modifications_ext_builtin_custom_and_errors() -> None:
+    ox, ph, pa, cb, cv, cs, tk = engine._parse_modifications_ext(None)
+    assert (ox, ph, pa, cb, cv, cs, tk) == (True, False, False, True, [], [], None)
+
+    ox, ph, pa, cb, cv, cs, tk = engine._parse_modifications_ext([
+        "Oxidation@M", "Acetyl@N-term", "Deamidation@NQ", "PyroGlu@Q",
+        "Succinyl@K:+100.016044", "static:SILAC_K8@K:+8.014199", "TMT10",
+    ])
+    assert ox is True and ph is False and cb is True and tk == "tmt10"
+    assert len(cv) == 4 and cv[0] == (1, "", 42.010565) and cv[2] == (1, "Q", -17.026549)
+    assert ("K", 229.162932) in cs and ("N-term", 229.162932) in cs and ("K", 8.014199) in cs
+
+    for bad in (["BogusMod"], ["Bad@K:notanumber"], ["Zero@K:0.0"], ["Huge@K:9999"], ["BadRes@XZ:+10.0"], ["TMT10", "TMTpro"]):
+        with pytest.raises(ValueError):
+            engine._parse_modifications_ext(bad)
+
+
+def test_custom_var_and_static_mods_positive_and_negative_mass_match() -> None:
+    # Synthetic protein yielding tryptic peptide QPEPTIDEAK (length 10, Q at N-term, K at C-term)
+    seq = "QPEPTIDEAK"
+    # Test 1: N-term Acetyl (+42.010565) — positive custom var mod (fast uint16 branch-and-bound path!)
+    db_ac = ext.build_digest_db(["P1"], [seq], 7, 35, 2, 1, False, False, False, 2, True, True, 2, [(1, "", 42.010565)], [])
+    assert db_ac.n_peptidoforms() >= 4  # target unmod + target acetyl + decoy unmod + decoy acetyl
+    nm_ac, mzs_ac = _theo_by_peaks(seq, pos_mods={0: 42.010565})
+    run_ac = ext.from_arrays(
+        np.array([0, len(mzs_ac)], dtype=np.int64),
+        np.asarray(mzs_ac, dtype=np.float64),
+        np.full(len(mzs_ac), 5000.0, dtype=np.float32),
+        np.array([1], dtype=np.int32), np.array([2], dtype=np.uint8), np.array([10.0], dtype=np.float32),
+        np.array([(nm_ac + 2 * 1.007276466621) / 2.0], dtype=np.float64),
+        np.array([0.0]), np.array([0.0]), np.array([2], dtype=np.int32),
+    )
+    h_ac = ext.search_dda(run_ac, db_ac, 20.0, 0.0, 20.0, 0.0, 0.0, 0.0, 0, 0, 2, 2, 1, True, False, 2)
+    assert len(h_ac["mod_type0"]) >= 1 and int(h_ac["mod_type0"][0]) == 4 and int(h_ac["mod_pos0"][0]) == 0
+
+    # Test 2: Negative mass custom var mod (PyroGlu@Q -17.026549 at N-term -> safe exact fallback, zero uint32 underflow!)
+    db_pg = ext.build_digest_db(["P1"], [seq], 7, 35, 2, 1, False, False, False, 2, True, True, 2, [(1, "Q", -17.026549)], [])
+    nm_pg, mzs_pg = _theo_by_peaks(seq, pos_mods={0: -17.026549})
+    run_pg = ext.from_arrays(
+        np.array([0, len(mzs_pg)], dtype=np.int64),
+        np.asarray(mzs_pg, dtype=np.float64),
+        np.full(len(mzs_pg), 5000.0, dtype=np.float32),
+        np.array([1], dtype=np.int32), np.array([2], dtype=np.uint8), np.array([10.0], dtype=np.float32),
+        np.array([(nm_pg + 2 * 1.007276466621) / 2.0], dtype=np.float64),
+        np.array([0.0]), np.array([0.0]), np.array([2], dtype=np.int32),
+    )
+    h_pg = ext.search_dda(run_pg, db_pg, 20.0, 0.0, 20.0, 0.0, 0.0, 0.0, 0, 0, 2, 2, 1, True, False, 2)
+    assert len(h_pg["mod_type0"]) >= 1 and int(h_pg["mod_type0"][0]) == 4 and int(h_pg["mod_pos0"][0]) == 0
+
+
+def test_tmt10_static_shift_and_6_32_mda_doublet_resolution(tmp_path) -> None:
+    # Build 40 TMT10-labeled synthetic MS2 spectra (30 background 1:1 + 10 spike-in 4:1 in 127C vs 127N,
+    # separated by exact 6.32 mDa!). With m=3 decoys, 1/(3*40) = 0.00833 <= 0.01.
+    aas = "ACDEFGHLMNPQSTVWY"
+    peps = [f"{aas[i % len(aas)]}{aas[(i // len(aas) + 1) % len(aas)]}{aas[(i * 5 + 1) % len(aas)]}PEPT{aas[(i * 7) % len(aas)]}K" for i in range(40)]
+    fa = tmp_path / "tmt.fasta"
+    fa.write_text("\n".join(f">PROT_{i:02d}\n{s}" for i, s in enumerate(peps)) + "\n")
+    tmt_m = 229.162932
+    chs = engine._TMT_KITS["tmt10"][1]
+    offs, mzs_all, ints_all, pms, rts, snums, msls, chgs = [0], [], [], [], [], [], [], []
+    for i, seq in enumerate(peps):
+        nm, fmzs = _theo_by_peaks(seq, nterm_mass=tmt_m, aa_deltas={"K": tmt_m})
+        true_i = {"127N": 1000.0, "127C": 4000.0 if i < 10 else 1000.0}
+        pk = [(mz_c, true_i.get(cnm, 2000.0)) for cnm, mz_c in chs] + [(fm, 5000.0) for fm in fmzs]
+        pk.sort(key=lambda x: x[0])
+        for m, iv in pk:
+            mzs_all.append(m); ints_all.append(iv)
+        offs.append(len(mzs_all))
+        pms.append((nm + 2 * 1.007276466621) / 2.0)
+        rts.append(5.0 + i * 0.5); snums.append(i + 1); msls.append(2); chgs.append(2)
+    run = ext.from_arrays(
+        np.asarray(offs, dtype=np.int64), np.asarray(mzs_all, dtype=np.float64), np.asarray(ints_all, dtype=np.float32),
+        np.asarray(snums, dtype=np.int32), np.asarray(msls, dtype=np.uint8), np.asarray(rts, dtype=np.float32),
+        np.asarray(pms, dtype=np.float64), np.zeros(len(peps)), np.zeros(len(peps)), np.asarray(chgs, dtype=np.int32),
+    )
+    # Direct reporter extraction check: exact 6.32 mDa 127N/127C resolution with ZERO doublet bleed!
+    rep = np.asarray(ext.extract_tmt_reporters_cpp(run, np.arange(len(peps), dtype=np.int32), np.asarray([m for _, m in chs]), 20.0, 0.0025, 2))
+    assert np.allclose(rep[:, 1], 1000.0)
+    assert np.allclose(rep[:10, 2], 4000.0) and np.allclose(rep[10:, 2], 1000.0)
+
+    # Full end-to-end cupella.search(..., modifications=["TMT10"]) check!
+    mz_p = tmp_path / "tmt_syn.mzML"; mz_p.write_text("dummy")
+    orig_lr = engine._load_run
+    engine._load_run = lambda p, nt: run
+    try:
+        res = cupella.search(mz_p, fa, modifications=["TMT10"], threads=2)
+    finally:
+        engine._load_run = orig_lr
+    assert "tmt_127N" in res.psms.columns and "tmt_127C" in res.psms.columns
+    assert int((res.psms["is_target"] & (res.psms["spectrum_q"] <= 0.01)).sum()) == 40
+    assert list(res.protein_matrix.columns) == [cnm for cnm, _ in chs]
+    assert len(res.protein_matrix) == 40
+    lfc = res.protein_matrix["127C"] - res.protein_matrix["127N"]
+    sp_lfc = lfc.loc[[f"PROT_{i:02d}" for i in range(10)]]
+    bg_lfc = lfc.loc[[f"PROT_{i:02d}" for i in range(10, 40)]]
+    assert abs(float(np.median(sp_lfc)) - 2.0) < 1e-6
+    assert abs(float(np.median(bg_lfc)) - 0.0) < 1e-6
+
+
+
+def test_terminal_residue_specific_var_mods_exact_allocation_and_td_symmetry() -> None:
+    """Regression test: interior/N-term Q/E with PyroGlu@Q/E & C-term residue-specific var mods
+    must never overflow db.peptidoforms, never emit zero-mass phantom records, and preserve 1:1 T/D multiplicity."""
+    prots = ["AQQQQQQK", "QPEPTIDEAK", "AEEEEEEK", "EPEPTIDEAR", "ACDEFGHQ"]
+    cvar = [(1, "Q", -17.026549), (1, "E", -18.010565), (2, "Q", -17.026549)]
+    db = ext.build_digest_db(
+        [f"P{i}" for i in range(len(prots))], prots, 7, 35, 2, 5,
+        False, False, False, 2, True, False, 2, cvar, [], 0,
+    )
+    _, pid, dr, _, nm, _ = db.peptidoform_summary()
+    nm = np.asarray(nm, dtype=np.float64)
+    dr = np.asarray(dr, dtype=np.int32)
+    pid = np.asarray(pid, dtype=np.int32)
+    assert nm.size > 0 and bool(np.all(nm >= 400.0)) and bool(np.all(nm <= 6000.0))
+    for p_id in np.unique(pid):
+        m_p = pid == p_id
+        cnts = [int(np.sum(m_p & (dr == r))) for r in range(6)]
+        assert len(set(cnts)) == 1 and cnts[0] >= 1, f"T/D multiplicity mismatch for pair {p_id}: {cnts}"
+
+
+def test_tmt10_plus_phospho_site_localization_and_sulfation_exclusion() -> None:
+    """Regression test: (1) TMT10 + Phospho@STY folds static N-term & K (+229.162932) shifts into
+    ptm_core.hpp localization; (2) Sulfo@Y (+79.956815, 0.0095 Da away) is NOT misclassified as phospho."""
+    assert engine._phospho_mod_codes([(0, "Y", 79.956815)]).tolist() == [2, 3]
+    assert engine._phospho_mod_codes([(0, "STY", 79.966331)]).tolist() == [2, 3, 4]
+
+    seq = "ASPEPTIDESK"
+    tmt_m = 229.162932
+    ph_m = 79.966331
+    nm, fmzs = _theo_by_peaks(seq, nterm_mass=tmt_m, pos_mods={1: ph_m}, aa_deltas={"K": tmt_m})
+    rep_mzs = [126.127726, 127.124761, 127.131081, 128.128116, 128.134436, 129.131471, 129.137790, 130.134825, 130.141145, 131.138180]
+    all_mzs = np.sort(np.asarray(rep_mzs + fmzs, dtype=np.float64))
+    run = ext.from_arrays(
+        np.array([0, len(all_mzs)], dtype=np.int64), all_mzs,
+        np.full(len(all_mzs), 5000.0, dtype=np.float32), np.array([1], dtype=np.int32),
+        np.array([2], dtype=np.uint8), np.array([12.0], dtype=np.float32),
+        np.array([(nm + 2 * 1.007276466621) / 2.0], dtype=np.float64),
+        np.array([0.0]), np.array([0.0]), np.array([2], dtype=np.int32),
+    )
+    from cupella.ptm import score_phospho_psms_raw
+    fpos = [0, len(seq) - 1]
+    fmass = [tmt_m, tmt_m]
+    reqs = [{
+        "run_id": "tmt_ph", "spec_idx": 0, "scan_num": 1, "sequence": seq, "proteins": "P1",
+        "is_target": True, "pair_id": 0, "decoy_rank": 0, "charge": 2, "k_phospho": 1,
+        "fixed_var_pos": fpos, "fixed_var_mass": fmass, "base_score": 50.0,
+    }]
+    raw_tmt = score_phospho_psms_raw(ext, run, reqs, 20.0, 0.0, 0.0, 0.0, include_pala_decoy=False, static_carbam_c=True)
+    ll = np.asarray(raw_tmt[0]["ll"], dtype=np.float64)
+    best_i = int(np.argmax(ll))
+    assert list(raw_tmt[0]["isomer_sites"][best_i]) == [1]
+    assert float(ll[best_i]) - float(np.sort(ll)[-2]) > 20.0
+
+
+def test_chymotrypsin_gluc_decoy_cterm_symmetry_and_dia_fail_closed(tmp_path) -> None:
+    """Regression test: (1) chymotrypsin & Glu-C decoys preserve C-terminal cleavage residue symmetry;
+    (2) DIA mode fails closed with ValueError if enzyme != 'trypsin' or custom mods / TMT are passed."""
+    prots = ["AAAVVVGGGFFFTTTQQQWWWSSSNNE", "MDDDVVVAAALLLKKKPPPEEEGGGGGGD"]
+    for enz_code, cterms in ((3, set("FWYL")), (4, set("ED"))):
+        db = ext.build_digest_db(["P1", "P2"], prots, 7, 35, 2, 3, False, False, False, 0, True, False, 2, [], [], enz_code)
+        sidx, _, dr, _, _, _ = db.peptidoform_summary()
+        seqs = db.get_sequences(np.asarray(sidx, dtype=np.int32).tolist())
+        dr_a = np.asarray(dr, dtype=np.int32)
+        t_frac = float(np.mean([seqs[i][-1] in cterms for i in range(len(seqs)) if dr_a[i] == 0]))
+        d_frac = float(np.mean([seqs[i][-1] in cterms for i in range(len(seqs)) if dr_a[i] > 0]))
+        assert abs(t_frac - d_frac) < 1e-9, f"enzyme_code={enz_code} C-term asymmetry: T={t_frac} vs D={d_frac}"
+
+    mgf = tmp_path / "dia.mzML"; mgf.write_text("<mzML/>")
+    lib = tmp_path / "lib.tsv"; lib.write_text("PrecursorMz\tProductMz\n")
+    with pytest.raises(ValueError, match="supported only in DDA mode"):
+        cupella.search(mgf, library=lib, enzyme="lysc")
+    with pytest.raises(ValueError, match="supported only in DDA mode"):
+        cupella.search(mgf, library=lib, modifications=["TMT10"])
+    with pytest.raises(ValueError, match="supported only in DDA mode"):
+        cupella.search(mgf, library=lib, modifications=["Acetyl@N-term"])
+
+
+def test_tmt10_reporters_handle_calibrated_ms2_mass_shift(tmp_path: Path, monkeypatch) -> None:
+    """Regression test: TMT reporter extraction must apply calibrated cal.frag_shift_ppm so
+    instruments with +/-12..15 ppm systematic MS2 shift retain 100% of reporter ions."""
+    import cupella
+    rng = np.random.default_rng(11)
+    aas = "ACDEFGHLMNPQSTVWY"
+    peps = list(dict.fromkeys(
+        f"{aas[i % 17]}{aas[(i // 17 + 1) % 17]}{aas[(i * 5 + 1) % 17]}PEPT{aas[(i * 7) % 17]}K"
+        for i in range(120)
+    ))
+    fa = tmp_path / "tmt_shift.fasta"
+    fa.write_text("\n".join(f">P_{i:03d}\n{s}" for i, s in enumerate(peps)) + "\n", encoding="utf-8")
+    tm = 229.162932
+    chs = engine._TMT_KITS["tmt10"][1]
+    for shift_ppm in (15.0, -12.0):
+        offs = [0]; M = []; I = []; pm = []; rt = []
+        for i, s in enumerate(peps):
+            nm, frags = _theo_by_peaks(s, nterm_mass=tm, aa_deltas={"K": tm})
+            pks = [(mz, 2000.0) for _, mz in chs] + [(x, 5000.0) for x in frags]
+            pks = [(m * (1.0 + (shift_ppm + float(rng.normal(0.0, 0.8))) * 1e-6), v) for m, v in pks]
+            pks.sort()
+            M.extend(p[0] for p in pks); I.extend(p[1] for p in pks)
+            offs.append(len(M)); pm.append((nm + 2.0 * 1.007276466621) / 2.0); rt.append(5.0 + 0.2 * i)
+        n = len(peps)
+        run = ext.from_arrays(
+            np.asarray(offs, dtype=np.int64), np.asarray(M, dtype=np.float64), np.asarray(I, dtype=np.float32),
+            np.arange(1, n + 1, dtype=np.int32), np.full(n, 2, dtype=np.uint8), np.asarray(rt, dtype=np.float32),
+            np.asarray(pm, dtype=np.float64), np.zeros(n), np.zeros(n), np.full(n, 2, dtype=np.int32),
+        )
+        mzp = tmp_path / f"sh_{int(shift_ppm)}.mzML"; mzp.write_text("x", encoding="utf-8")
+        monkeypatch.setattr(engine, "_load_run", lambda p, nt, _r=run: _r)
+        res = cupella.search(mzp, fa, modifications=["TMT10"], threads=1)
+        g = res.psms[res.psms["is_target"] & (res.psms["spectrum_q"] <= 0.01)]
+        assert len(g) >= 100
+        cols = [f"tmt_{c}" for c, _ in chs]
+        assert float((g[cols].to_numpy() == 0.0).mean()) < 0.01
+        assert float(np.isnan(res.protein_matrix.to_numpy(dtype=float)).mean()) == 0.0

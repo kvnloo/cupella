@@ -682,22 +682,21 @@ inline std::vector<DiaPeakHit> score_dia_strip_cached(
     const int64_t n_pages = 1 + (n_prec - 1) / page_width;
     std::vector<std::vector<DiaPeakHit>> pages(static_cast<size_t>(n_pages));
     const size_t max_rows = static_cast<size_t>(std::min<int64_t>(top_p, n_win_scans));
-    for (int64_t page = 0; page < n_pages; ++page) {
-        auto& rows = pages[static_cast<size_t>(page)];
-        const auto count = static_cast<size_t>(std::min(page_width, n_prec - page * page_width));
-        if (max_rows <= rows.max_size() / count) {
-            try {
-                rows.reserve(count * max_rows);
-            } catch (const std::bad_alloc&) {
-                // Capacity hint only: a sparse page can still grow on demand.
-            }
-        }
-    }
+    const size_t tl_hint = std::min<size_t>(
+        4096,
+        (max_rows > 0 && static_cast<size_t>(page_width) <= 4096 / max_rows)
+            ? static_cast<size_t>(page_width) * max_rows
+            : 4096
+    );
 #ifdef _OPENMP
     #pragma omp parallel num_threads(nt) if(nt > 1)
 #endif
     {
-        // Thread-local epoch-stamped scratch (zero heap allocs inside hot loop!)
+        // Thread-local epoch-stamped scratch & reusable page buffer (zero wasted capacity on sparse pages!)
+        std::vector<DiaPeakHit> page_rows;
+        if (tl_hint > 0) {
+            try { page_rows.reserve(tl_hint); } catch (const std::bad_alloc&) {}
+        }
         std::vector<uint32_t> f_ep(static_cast<size_t>(n_win_scans), 0);
         std::vector<float>    f_bi(static_cast<size_t>(n_win_scans), 0.0f);
         std::vector<int32_t>  f_hpos(static_cast<size_t>(n_win_scans), -1);
@@ -780,7 +779,7 @@ inline std::vector<DiaPeakHit> score_dia_strip_cached(
         #pragma omp for schedule(dynamic, 1)
 #endif
         for (int64_t page = 0; page < n_pages; ++page) {
-            auto& page_rows = pages[static_cast<size_t>(page)];
+            page_rows.clear();
             const int64_t pi_lo = page * page_width;
             const int64_t pi_hi = std::min(n_prec, pi_lo + page_width);
             for (int64_t pi = pi_lo; pi < pi_hi; ++pi) {
@@ -2123,6 +2122,13 @@ inline std::vector<DiaPeakHit> score_dia_strip_cached(
                 page_rows.push_back(h);
             }
             }
+            if (!page_rows.empty()) {
+                if (n_pages == 1) {
+                    pages[0] = std::move(page_rows);
+                } else {
+                    pages[static_cast<size_t>(page)].assign(page_rows.begin(), page_rows.end());
+                }
+            }
         }
     }
 
@@ -2139,13 +2145,13 @@ inline std::vector<DiaPeakHit> score_dia_strip_cached(
         }
     }
 
-    // Strictly T/D-blind, order-invariant same-apex alias crowding per 2-scan bucket (apex_scan_idx >> 1).
+    // Strictly T/D-blind, order-invariant same-apex alias crowding per exact MS2 scan (apex_scan_idx).
     // Top-2 distinct-pair_id scores per bucket ensure exact score ties yield gap=0.0, is_dom=0.5 regardless of order.
     if (prec_pair_id != nullptr && !out.empty()) {
         int32_t max_b = -1;
         for (const auto& h : out) {
             if (h.apex_scan_idx >= 0) {
-                const int32_t b = h.apex_scan_idx >> 1;
+                const int32_t b = h.apex_scan_idx;
                 if (b > max_b) max_b = b;
             }
         }
@@ -2166,7 +2172,7 @@ inline std::vector<DiaPeakHit> score_dia_strip_cached(
             };
             for (const auto& h : out) {
                 if (h.apex_scan_idx < 0) continue;
-                const size_t b = static_cast<size_t>(h.apex_scan_idx >> 1);
+                const size_t b = static_cast<size_t>(h.apex_scan_idx);
                 cnt[b] += 1;
                 const double s = eff_sc(h);
                 const int32_t pp = prec_pair_id[h.local_pi];
@@ -2180,7 +2186,7 @@ inline std::vector<DiaPeakHit> score_dia_strip_cached(
             }
             for (auto& h : out) {
                 if (h.apex_scan_idx < 0) continue;
-                const size_t b = static_cast<size_t>(h.apex_scan_idx >> 1);
+                const size_t b = static_cast<size_t>(h.apex_scan_idx);
                 const double s = eff_sc(h);
                 const int32_t pp = prec_pair_id[h.local_pi];
                 const double omax = (pp == p1[b]) ? m2[b] : m1[b];
@@ -3018,392 +3024,6 @@ inline std::vector<double> score_linear_indexed(
     return out;
 }
 
-// Deterministic 64-block OpenMP residual 1-hidden-layer SiLU MLP (initialized from Newton-IRLS theta).
-// Uses deterministic SplitMix64 permutation + fixed-block ascending reductions -> 1t == Nt bit-identical!
-// Parameter vector layout (length 2*d + 1 + H*d + 2*H? No: (d + 1) + H*d + H + H):
-//   [0..d): w_lin, [d]: b_lin, [d+1..d+1+H*d): W1 (row-major H x d), [..+H): b1, [..+H): w2.
-struct ResMlpResult {
-    std::vector<double> params;
-    double base_val_loss = 0.0;
-    double best_val_loss = 0.0;
-    int best_epoch = 0;
-};
-
-namespace dia_mlp_detail {
-inline uint64_t splitmix64(uint64_t& x) noexcept {
-    uint64_t z = (x += 0x9E3779B97F4A7C15ULL);
-    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-    return z ^ (z >> 31);
-}
-inline double rand_u01(uint64_t& s) noexcept {
-    return (static_cast<double>(splitmix64(s) >> 11) + 0.5) * (1.0 / 9007199254740992.0);
-}
-inline double rand_norm(uint64_t& s) noexcept {
-    constexpr double TWO_PI = 6.28318530717958647692;
-    double u1 = std::max(1e-15, rand_u01(s));
-    double u2 = rand_u01(s);
-    return std::sqrt(-2.0 * std::log(u1)) * std::cos(TWO_PI * u2);
-}
-inline double fast_sig(double x) noexcept {
-    if (x >= 0.0) { double e = std::exp(-std::min(x, 30.0)); return 1.0 / (1.0 + e); }
-    double e = std::exp(std::max(x, -30.0));
-    return e / (1.0 + e);
-}
-inline double softplus_safe(double z) noexcept {
-    return (z > 0.0) ? (z + std::log1p(std::exp(-std::min(z, 35.0)))) : std::log1p(std::exp(std::max(z, -35.0)));
-}
-} // namespace dia_mlp_detail
-
-inline ResMlpResult fit_resmlp_indexed(
-    const float* X_base, int64_t d_b,
-    const float* X_dyn, int64_t d_d,
-    const int32_t* tr_idx, int64_t n_tr,
-    const float* y_tr,
-    const int32_t* va_idx, int64_t n_va,
-    const float* y_va,
-    const double* mu,
-    const double* inv_sd,
-    const double* theta_lin,
-    int hidden,
-    double neg_weight,
-    double lr,
-    double weight_decay,
-    int max_epochs,
-    int patience,
-    uint64_t seed,
-    int n_threads = 0
-) {
-    const int64_t d = d_b + d_d;
-    const int64_t H = std::clamp(hidden, 4, 128);
-    const size_t full_psz = static_cast<size_t>((d + 1) + H * d + 2 * H);
-    ResMlpResult out;
-    out.params.assign(full_psz, 0.0);
-    for (int64_t j = 0; j < d; ++j) out.params[static_cast<size_t>(j)] = (inv_sd[j] != 0.0) ? theta_lin[j] : 0.0;
-    out.params[static_cast<size_t>(d)] = theta_lin[d];
-
-    std::vector<int32_t> act;
-    act.reserve(static_cast<size_t>(d));
-    for (int64_t j = 0; j < d; ++j) if (inv_sd[j] != 0.0) act.push_back(static_cast<int32_t>(j));
-    const int64_t da = static_cast<int64_t>(act.size());
-    if (n_tr < 32 || n_va < 16 || da == 0) return out;
-
-    const double nw = std::max(1e-6, neg_weight);
-#ifdef _OPENMP
-    const int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
-#else
-    (void)n_threads;
-#endif
-
-    // Deterministic permutation of training rows for balanced mini-batches
-    uint64_t rng = seed ^ 0xA5A5A5A55A5A5A5AULL;
-    std::vector<int64_t> perm(static_cast<size_t>(n_tr));
-    for (int64_t i = 0; i < n_tr; ++i) perm[static_cast<size_t>(i)] = i;
-    for (int64_t i = n_tr - 1; i > 0; --i) {
-        int64_t j = static_cast<int64_t>(dia_mlp_detail::splitmix64(rng) % static_cast<uint64_t>(i + 1));
-        std::swap(perm[static_cast<size_t>(i)], perm[static_cast<size_t>(j)]);
-    }
-
-    // Pre-pack contiguous standardized float32 matrices Z_tr (n_tr x da) and Z_va (n_va x da)
-    std::vector<float> Z_tr(static_cast<size_t>(n_tr * da));
-    std::vector<float> Y_tr(static_cast<size_t>(n_tr));
-    auto pack_rows = [&](const int32_t* ridx, const float* yin, const int64_t* order, int64_t n, float* Zout, float* Yout) {
-#ifdef _OPENMP
-        #pragma omp parallel for num_threads(nt) schedule(static)
-#endif
-        for (int64_t k = 0; k < n; ++k) {
-            int64_t src = (order != nullptr) ? order[k] : k;
-            int64_t r = ridx[src];
-            const float* xb = X_base + r * d_b;
-            const float* xd = (d_d > 0 && X_dyn != nullptr) ? (X_dyn + r * d_d) : nullptr;
-            float* dst = Zout + k * da;
-            for (int64_t a = 0; a < da; ++a) {
-                int64_t j = act[static_cast<size_t>(a)];
-                double raw = (j < d_b) ? static_cast<double>(xb[j]) : static_cast<double>(xd[j - d_b]);
-                double v = std::clamp((raw - mu[j]) * inv_sd[j], -10.0, 10.0);
-                dst[a] = static_cast<float>(v);
-            }
-            Yout[k] = yin[src];
-        }
-    };
-    pack_rows(tr_idx, y_tr, perm.data(), n_tr, Z_tr.data(), Y_tr.data());
-    std::vector<float> Z_va(static_cast<size_t>(n_va * da));
-    std::vector<float> Y_va(static_cast<size_t>(n_va));
-    pack_rows(va_idx, y_va, nullptr, n_va, Z_va.data(), Y_va.data());
-
-    // Compact parameter vector over active columns: [w_lin(da), b_lin(1), W1(H*da), b1(H), w2(H)]
-    const size_t off_b = static_cast<size_t>(da);
-    const size_t off_w1 = off_b + 1;
-    const size_t off_b1 = off_w1 + static_cast<size_t>(H * da);
-    const size_t off_w2 = off_b1 + static_cast<size_t>(H);
-    const size_t P = off_w2 + static_cast<size_t>(H);
-
-    std::vector<double> w(P, 0.0), best_w(P, 0.0), m1(P, 0.0), m2(P, 0.0), grad(P, 0.0);
-    for (int64_t a = 0; a < da; ++a) w[static_cast<size_t>(a)] = theta_lin[act[static_cast<size_t>(a)]];
-    w[off_b] = theta_lin[d];
-    best_w = w; // Pure IRLS baseline (w2 == 0)
-
-    const double s_w1 = 1.0 / std::sqrt(static_cast<double>(da));
-    const double s_w2 = 0.01 / std::sqrt(static_cast<double>(H));
-    for (int64_t j = 0; j < H; ++j) {
-        for (int64_t a = 0; a < da; ++a) w[off_w1 + static_cast<size_t>(j * da + a)] = dia_mlp_detail::rand_norm(rng) * s_w1;
-        w[off_b1 + static_cast<size_t>(j)] = 0.0;
-        w[off_w2 + static_cast<size_t>(j)] = dia_mlp_detail::rand_norm(rng) * s_w2;
-    }
-
-    constexpr int N_BLK = 64;
-    std::vector<double> blk_g(static_cast<size_t>(N_BLK) * P, 0.0);
-    std::vector<double> blk_vp(N_BLK, 0.0), blk_vn(N_BLK, 0.0), blk_cp(N_BLK, 0.0), blk_cn(N_BLK, 0.0);
-
-    auto eval_val_bal_ll = [&](const std::vector<double>& wp) -> double {
-        const double* wl = wp.data();
-        const double bl = wp[off_b];
-        const double* W1 = wp.data() + off_w1;
-        const double* b1 = wp.data() + off_b1;
-        const double* w2 = wp.data() + off_w2;
-#ifdef _OPENMP
-        #pragma omp parallel for num_threads(nt) schedule(static)
-#endif
-        for (int blk = 0; blk < N_BLK; ++blk) {
-            int64_t s0 = (n_va * blk) / N_BLK;
-            int64_t s1 = (n_va * (blk + 1)) / N_BLK;
-            double lp = 0.0, ln = 0.0, cp = 0.0, cn = 0.0;
-            for (int64_t k = s0; k < s1; ++k) {
-                const float* z = Z_va.data() + k * da;
-                double logit = bl;
-                for (int64_t a = 0; a < da; ++a) logit += wl[a] * static_cast<double>(z[a]);
-                for (int64_t j = 0; j < H; ++j) {
-                    const double* wr = W1 + j * da;
-                    double u = b1[j];
-                    for (int64_t a = 0; a < da; ++a) u += wr[a] * static_cast<double>(z[a]);
-                    double sg = dia_mlp_detail::fast_sig(u);
-                    logit += w2[j] * (u * sg);
-                }
-                if (Y_va[k] > 0.5f) { lp += dia_mlp_detail::softplus_safe(-logit); cp += 1.0; }
-                else { ln += dia_mlp_detail::softplus_safe(logit); cn += 1.0; }
-            }
-            blk_vp[static_cast<size_t>(blk)] = lp;
-            blk_vn[static_cast<size_t>(blk)] = ln;
-            blk_cp[static_cast<size_t>(blk)] = cp;
-            blk_cn[static_cast<size_t>(blk)] = cn;
-        }
-        double lp = 0.0, ln = 0.0, cp = 0.0, cn = 0.0;
-        for (int blk = 0; blk < N_BLK; ++blk) {
-            lp += blk_vp[static_cast<size_t>(blk)];
-            ln += blk_vn[static_cast<size_t>(blk)];
-            cp += blk_cp[static_cast<size_t>(blk)];
-            cn += blk_cn[static_cast<size_t>(blk)];
-        }
-        if (cp <= 0.0 || cn <= 0.0) return 1e9;
-        return (lp + nw * ln) / (cp + nw * cn);
-    };
-
-    out.base_val_loss = eval_val_bal_ll(best_w);
-    out.best_val_loss = out.base_val_loss;
-    out.best_epoch = 0;
-
-    const int n_mb = (n_tr >= 65536) ? 8 : ((n_tr >= 16384) ? 4 : 2);
-    const int tot_steps = std::max(1, max_epochs * n_mb);
-    int step_t = 0;
-    int bad_checks = 0;
-    constexpr double B1 = 0.9, B2 = 0.999, EPS = 1e-8;
-    constexpr double PI = 3.14159265358979323846;
-
-    for (int ep = 1; ep <= max_epochs; ++ep) {
-        for (int mb = 0; mb < n_mb; ++mb) {
-            ++step_t;
-            const int64_t b_lo = (n_tr * mb) / n_mb;
-            const int64_t b_hi = (n_tr * (mb + 1)) / n_mb;
-            const int64_t b_n = b_hi - b_lo;
-            if (b_n <= 0) continue;
-
-            const double* wl = w.data();
-            const double bl = w[off_b];
-            const double* W1 = w.data() + off_w1;
-            const double* b1 = w.data() + off_b1;
-            const double* w2 = w.data() + off_w2;
-            std::vector<double> blk_wt(N_BLK, 0.0);
-
-#ifdef _OPENMP
-            #pragma omp parallel num_threads(nt)
-#endif
-            {
-                std::vector<double> h_act(static_cast<size_t>(H)), h_der(static_cast<size_t>(H));
-#ifdef _OPENMP
-                #pragma omp for schedule(static)
-#endif
-                for (int blk = 0; blk < N_BLK; ++blk) {
-                    int64_t s0 = b_lo + (b_n * blk) / N_BLK;
-                    int64_t s1 = b_lo + (b_n * (blk + 1)) / N_BLK;
-                    double* lg = blk_g.data() + static_cast<size_t>(blk) * P;
-                    std::fill(lg, lg + P, 0.0);
-                    double* lg_wl = lg;
-                    double* lg_w1 = lg + off_w1;
-                    double* lg_b1 = lg + off_b1;
-                    double* lg_w2 = lg + off_w2;
-                    double wsum = 0.0;
-                    for (int64_t k = s0; k < s1; ++k) {
-                        const float* z = Z_tr.data() + k * da;
-                        double logit = bl;
-                        for (int64_t a = 0; a < da; ++a) logit += wl[a] * static_cast<double>(z[a]);
-                        for (int64_t j = 0; j < H; ++j) {
-                            const double* wr = W1 + j * da;
-                            double u = b1[j];
-                            for (int64_t a = 0; a < da; ++a) u += wr[a] * static_cast<double>(z[a]);
-                            double sg = dia_mlp_detail::fast_sig(u);
-                            double hv = u * sg;
-                            h_act[static_cast<size_t>(j)] = hv;
-                            h_der[static_cast<size_t>(j)] = sg * (1.0 + u * (1.0 - sg));
-                            logit += w2[j] * hv;
-                        }
-                        double pr = dia_mlp_detail::fast_sig(logit);
-                        double yv = (Y_tr[k] > 0.5f) ? 1.0 : 0.0;
-                        double sw = (yv > 0.5) ? 1.0 : nw;
-                        wsum += sw;
-                        double dlog = sw * (pr - yv);
-                        lg[off_b] += dlog;
-                        for (int64_t a = 0; a < da; ++a) lg_wl[a] += dlog * static_cast<double>(z[a]);
-                        for (int64_t j = 0; j < H; ++j) {
-                            lg_w2[j] += dlog * h_act[static_cast<size_t>(j)];
-                            double du = dlog * w2[j] * h_der[static_cast<size_t>(j)];
-                            lg_b1[j] += du;
-                            double* gwr = lg_w1 + j * da;
-                            for (int64_t a = 0; a < da; ++a) gwr[a] += du * static_cast<double>(z[a]);
-                        }
-                    }
-                    blk_wt[static_cast<size_t>(blk)] = wsum;
-                }
-            }
-            std::fill(grad.begin(), grad.end(), 0.0);
-            double tot_w = 0.0;
-            for (int blk = 0; blk < N_BLK; ++blk) {
-                tot_w += blk_wt[static_cast<size_t>(blk)];
-                const double* lg = blk_g.data() + static_cast<size_t>(blk) * P;
-                for (size_t q = 0; q < P; ++q) grad[q] += lg[q];
-            }
-            if (tot_w <= 0.0) continue;
-            const double inv_tw = 1.0 / tot_w;
-            const double prog = static_cast<double>(step_t - 1) / static_cast<double>(tot_steps);
-            const double lr_t = lr * (0.1 + 0.9 * 0.5 * (1.0 + std::cos(PI * prog)));
-            const double bc1 = 1.0 - std::pow(B1, static_cast<double>(step_t));
-            const double bc2 = 1.0 - std::pow(B2, static_cast<double>(step_t));
-            const double step_lr = lr_t / bc1;
-            const double inv_sqrt_bc2 = 1.0 / std::sqrt(bc2);
-            for (size_t q = 0; q < P; ++q) {
-                double gq = grad[q] * inv_tw;
-                double lr_scale = (q <= off_b) ? 0.1 : 1.0;
-                double wd_q = 0.0;
-                if (q < off_b) wd_q = 0.05 * weight_decay;
-                else if (q >= off_w1 && q < off_b1) wd_q = weight_decay;
-                else if (q >= off_w2) wd_q = weight_decay;
-                m1[q] = B1 * m1[q] + (1.0 - B1) * gq;
-                m2[q] = B2 * m2[q] + (1.0 - B2) * gq * gq;
-                w[q] -= (lr_t * lr_scale) * wd_q * w[q] + (step_lr * lr_scale) * m1[q] / (std::sqrt(m2[q]) * inv_sqrt_bc2 + EPS);
-            }
-        }
-        if (ep % 2 == 0 || ep == max_epochs) {
-            double vl = eval_val_bal_ll(w);
-            if (vl < out.best_val_loss * (1.0 - 1e-5)) {
-                out.best_val_loss = vl;
-                out.best_epoch = ep;
-                best_w = w;
-                bad_checks = 0;
-            } else {
-                if (++bad_checks >= patience) break;
-            }
-        }
-    }
-
-    // Unpack best_w back into full d-dimensional parameter vector
-    std::fill(out.params.begin(), out.params.end(), 0.0);
-    for (int64_t a = 0; a < da; ++a) out.params[static_cast<size_t>(act[static_cast<size_t>(a)])] = best_w[static_cast<size_t>(a)];
-    out.params[static_cast<size_t>(d)] = best_w[off_b];
-    const size_t f_w1 = static_cast<size_t>(d + 1);
-    const size_t f_b1 = f_w1 + static_cast<size_t>(H * d);
-    const size_t f_w2 = f_b1 + static_cast<size_t>(H);
-    for (int64_t j = 0; j < H; ++j) {
-        for (int64_t a = 0; a < da; ++a) {
-            out.params[f_w1 + static_cast<size_t>(j * d + act[static_cast<size_t>(a)])] = best_w[off_w1 + static_cast<size_t>(j * da + a)];
-        }
-        out.params[f_b1 + static_cast<size_t>(j)] = best_w[off_b1 + static_cast<size_t>(j)];
-        out.params[f_w2 + static_cast<size_t>(j)] = best_w[off_w2 + static_cast<size_t>(j)];
-    }
-    return out;
-}
-
-inline std::vector<double> score_resmlp_indexed(
-    const float* X_base, int64_t d_b,
-    const float* X_dyn, int64_t d_d,
-    const int32_t* idx, int64_t n_eval,
-    const double* mu,
-    const double* inv_sd,
-    const double* params,
-    int hidden,
-    int n_threads = 0
-) {
-    const int64_t d = d_b + d_d;
-    const int64_t H = std::clamp(hidden, 4, 128);
-    std::vector<double> out(static_cast<size_t>(n_eval), 0.0);
-    if (n_eval <= 0) return out;
-    std::vector<int32_t> act;
-    act.reserve(static_cast<size_t>(d));
-    for (int64_t j = 0; j < d; ++j) if (inv_sd[j] != 0.0) act.push_back(static_cast<int32_t>(j));
-    const int64_t da = static_cast<int64_t>(act.size());
-    std::vector<double> wl(static_cast<size_t>(da)), W1(static_cast<size_t>(H * da));
-    std::vector<double> amu(static_cast<size_t>(da)), aisd(static_cast<size_t>(da));
-    const double bl = params[static_cast<size_t>(d)];
-    const size_t f_w1 = static_cast<size_t>(d + 1);
-    const size_t f_b1 = f_w1 + static_cast<size_t>(H * d);
-    const size_t f_w2 = f_b1 + static_cast<size_t>(H);
-    for (int64_t a = 0; a < da; ++a) {
-        int64_t j = act[static_cast<size_t>(a)];
-        wl[static_cast<size_t>(a)] = params[static_cast<size_t>(j)];
-        amu[static_cast<size_t>(a)] = mu[j];
-        aisd[static_cast<size_t>(a)] = inv_sd[j];
-    }
-    for (int64_t j = 0; j < H; ++j) {
-        for (int64_t a = 0; a < da; ++a) {
-            W1[static_cast<size_t>(j * da + a)] = params[f_w1 + static_cast<size_t>(j * d + act[static_cast<size_t>(a)])];
-        }
-    }
-    const double* b1 = params + f_b1;
-    const double* w2 = params + f_w2;
-
-#ifdef _OPENMP
-    const int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
-    #pragma omp parallel num_threads(nt)
-#else
-    (void)n_threads;
-#endif
-    {
-        std::vector<double> zv(static_cast<size_t>(da));
-#ifdef _OPENMP
-        #pragma omp for schedule(static)
-#endif
-        for (int64_t k = 0; k < n_eval; ++k) {
-            int64_t r = idx[k];
-            const float* xb = X_base + r * d_b;
-            const float* xd = (d_d > 0 && X_dyn != nullptr) ? (X_dyn + r * d_d) : nullptr;
-            double logit = bl;
-            for (int64_t a = 0; a < da; ++a) {
-                int64_t j = act[static_cast<size_t>(a)];
-                double raw = (j < d_b) ? static_cast<double>(xb[j]) : static_cast<double>(xd[j - d_b]);
-                double v = std::clamp((raw - amu[static_cast<size_t>(a)]) * aisd[static_cast<size_t>(a)], -10.0, 10.0);
-                zv[static_cast<size_t>(a)] = v;
-                logit += wl[static_cast<size_t>(a)] * v;
-            }
-            for (int64_t j = 0; j < H; ++j) {
-                const double* wr = W1.data() + j * da;
-                double u = b1[j];
-                for (int64_t a = 0; a < da; ++a) u += wr[a] * zv[static_cast<size_t>(a)];
-                logit += w2[j] * (u * dia_mlp_detail::fast_sig(u));
-            }
-            out[static_cast<size_t>(k)] = logit;
-        }
-    }
-    return out;
-}
-
 // Strictly interior-permutation-invariant RT features per target precursor:
 // [20 AA counts, length, log(length), cterm_is_R, charge, irt, irt^2] (26 columns).
 inline std::vector<double> compute_pair_rt_features(
@@ -3605,8 +3225,8 @@ inline std::vector<double> compete_dia_fragments_cpp(
 }
 
 
-// Zero-copy OpenMP evaluator for flattened numerical scikit-learn HistGradientBoosting trees.
-// Evaluates static_cast<double>(x) <= thresh (exact parity with sklearn X_DTYPE_C); 1t == Nt bit-identical.
+// Zero-copy OpenMP evaluator for flattened numerical flat HistGBDT trees (hgb_core.hpp).
+// Evaluates static_cast<double>(x) <= thresh (matches hgb_core.hpp routing); 1t == Nt bit-identical.
 inline std::vector<double> score_hgb_trees_indexed(
     const float* X_base, int64_t d_b,
     const float* X_dyn, int64_t d_d,
@@ -3673,9 +3293,8 @@ inline std::vector<double> score_hgb_trees_indexed(
                 while (!tn[node].is_leaf) {
                     const CompactNode& nd = tn[node];
                     const double xv = static_cast<double>((nd.feat < d_b) ? xb[nd.feat] : xd[nd.feat - d_b]);
-                    if (xv <= nd.tv) node = nd.left;
-                    else if (xv > nd.tv) node = nd.right;
-                    else node = nd.miss_left ? nd.left : nd.right; // NaN
+                    if (!std::isfinite(xv)) node = nd.miss_left ? nd.left : nd.right;
+                    else node = (xv <= nd.tv) ? nd.left : nd.right;
                 }
                 acc += tn[node].tv;
             }
@@ -3697,9 +3316,8 @@ inline std::vector<double> score_hgb_trees_indexed(
             while (!is_leaf[base + node]) {
                 const int32_t f = feat_idx[base + node];
                 const double xv = static_cast<double>((f < d_b) ? xb[f] : xd[f - d_b]);
-                if (xv <= thresh[base + node]) node = left[base + node];
-                else if (xv > thresh[base + node]) node = right[base + node];
-                else node = miss_left[base + node] ? left[base + node] : right[base + node];
+                if (!std::isfinite(xv)) node = miss_left[base + node] ? left[base + node] : right[base + node];
+                else node = (xv <= thresh[base + node]) ? left[base + node] : right[base + node];
             }
             acc += value[base + node];
         }
@@ -3957,34 +3575,6 @@ inline void fill_dia_dyn_1run_cpp(
         row[2] = static_cast<float>(std::abs(lr));
         row[3] = static_cast<float>(lr);
     }
-}
-
-// Build canonical I/L-normalized sorted ordinal group IDs per target pair (exact match to engine.py).
-inline std::vector<uint64_t> build_pair_cv_gid_cpp(const std::vector<std::string>& pair_seqs) {
-    const size_t n = pair_seqs.size();
-    std::vector<uint64_t> out(n, 0);
-    if (n == 0) return out;
-    std::unordered_map<std::string, size_t> il_to_tmp;
-    il_to_tmp.reserve(n * 2 + 16);
-    std::vector<std::string> uniq;
-    uniq.reserve(n);
-    std::vector<size_t> codes(n);
-    std::string buf;
-    for (size_t i = 0; i < n; ++i) {
-        buf = pair_seqs[i];
-        for (char& c : buf) if (c == 'I') c = 'L';
-        auto [it, ins] = il_to_tmp.emplace(buf, uniq.size());
-        if (ins) uniq.push_back(std::move(buf));
-        codes[i] = it->second;
-    }
-    const size_t u = uniq.size();
-    std::vector<size_t> ord(u);
-    for (size_t i = 0; i < u; ++i) ord[i] = i;
-    std::sort(ord.begin(), ord.end(), [&](size_t a, size_t b) { return uniq[a] < uniq[b]; });
-    std::vector<uint64_t> remap(u);
-    for (size_t ni = 0; ni < u; ++ni) remap[ord[ni]] = static_cast<uint64_t>(ni);
-    for (size_t i = 0; i < n; ++i) out[i] = remap[codes[i]];
-    return out;
 }
 
 struct DiaIlProtCsr {

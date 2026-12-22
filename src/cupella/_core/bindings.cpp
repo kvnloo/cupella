@@ -5,6 +5,7 @@
 #include "chemistry.hpp"
 #include "dda_core.hpp"
 #include "dia_core.hpp"
+#include "hgb_core.hpp"
 #include "ptm_core.hpp"
 #include "lib_core.hpp"
 #include <cstring>
@@ -78,6 +79,7 @@ static SpectraRun build_run_from_arrays(
     r.iso_lower.assign(iso_lower.data(), iso_lower.data() + iso_lower.size());
     r.iso_upper.assign(iso_upper.data(), iso_upper.data() + iso_upper.size());
     r.precursor_charge.assign(precursor_charge.data(), precursor_charge.data() + precursor_charge.size());
+    canonicalize_run_order(r);
     return r;
 }
 
@@ -311,38 +313,6 @@ static constexpr py::ssize_t kDiaPackedNFeat = 108;
 static_assert(sizeof(kDiaPackedFeatNames) / sizeof(kDiaPackedFeatNames[0]) == kDiaPackedNFeat, "feat count mismatch");
 static_assert(kDiaPackedNFeat == kDiaPackedNFeatCore, "core feat count mismatch");
 
-static py::dict dia_hits_to_packed_dict(const std::vector<DiaPeakHit>& hits, double ms2_tol_ppm, double ms1_sig_ppm) {
-    const size_t n = hits.size();
-    const py::ssize_t sn = static_cast<py::ssize_t>(n);
-    py::array_t<int32_t> prec_idx(sn), peak_rank(sn), apex_scan_idx(sn);
-    py::array_t<float> rt_apex(sn), fwhm_scans(sn);
-    py::array_t<uint8_t> is_staggered(sn);
-    py::array_t<double> rank_score(sn);
-    py::array_t<float> frag_med_ppm(sn), frag_mad_ppm(sn), ms1_ppm(sn), ms1_area(sn), xic_area(sn);
-    py::array_t<float> frag_areas({sn, py::ssize_t(12)});
-    py::array_t<float> X_base({sn, kDiaPackedNFeat});
-    const double inv_ms2 = 1.0 / std::max(1.0, ms2_tol_ppm);
-    const double inv_ms1 = 1.0 / std::max(1.0, ms1_sig_ppm);
-    for (size_t i = 0; i < n; ++i) {
-        pack_dia_hit_row(
-            hits[i], i, inv_ms2, inv_ms1,
-            prec_idx.mutable_data(), peak_rank.mutable_data(), apex_scan_idx.mutable_data(),
-            rt_apex.mutable_data(), fwhm_scans.mutable_data(), is_staggered.mutable_data(),
-            rank_score.mutable_data(), frag_med_ppm.mutable_data(), frag_mad_ppm.mutable_data(),
-            ms1_ppm.mutable_data(), ms1_area.mutable_data(), xic_area.mutable_data(),
-            frag_areas.mutable_data(), X_base.mutable_data()
-        );
-    }
-    py::dict d;
-    d["prec_idx"] = prec_idx; d["peak_rank"] = peak_rank; d["apex_scan_idx"] = apex_scan_idx;
-    d["rt_apex"] = rt_apex; d["fwhm_scans"] = fwhm_scans; d["is_staggered"] = is_staggered;
-    d["rank_score"] = rank_score;
-    d["frag_med_ppm"] = frag_med_ppm; d["frag_mad_ppm"] = frag_mad_ppm;
-    d["ms1_ppm"] = ms1_ppm; d["ms1_area"] = ms1_area; d["xic_area"] = xic_area;
-    d["frag_areas"] = frag_areas;
-    d["X_base"] = X_base;
-    return d;
-}
 
 static py::dict packed_chunks_to_dict(std::vector<PackedDiaHits>& chunks, int n_threads) {
     const size_t ns = chunks.size();
@@ -1087,12 +1057,16 @@ PYBIND11_MODULE(_cupella_ext, m) {
               const std::vector<std::string>& prot_seqs,
               int min_len, int max_len, int max_missed, int n_decoys_per_target,
               bool var_ox_m, bool var_phospho_sty, bool var_pala,
-              int max_var_mods, bool static_carbam_c, bool tryptic_digest, int n_threads
+              int max_var_mods, bool static_carbam_c, bool tryptic_digest, int n_threads,
+              const std::vector<std::tuple<int, std::string, double>>& custom_var_mods,
+              const std::vector<std::pair<std::string, double>>& custom_static_mods,
+              int enzyme_code
           ) {
               (void)tryptic_digest;
               return build_digest_db(prot_names, prot_seqs, min_len, max_len, max_missed,
                                      n_decoys_per_target, var_ox_m, var_phospho_sty, var_pala,
-                                     max_var_mods, static_carbam_c, n_threads);
+                                     max_var_mods, static_carbam_c, n_threads,
+                                     custom_var_mods, custom_static_mods, enzyme_code);
           },
           py::arg("prot_names"), py::arg("prot_seqs"),
           py::arg("min_len"), py::arg("max_len"), py::arg("max_missed"),
@@ -1100,7 +1074,62 @@ PYBIND11_MODULE(_cupella_ext, m) {
           py::arg("var_ox_m"), py::arg("var_phospho_sty"), py::arg("var_pala"),
           py::arg("max_var_mods"), py::arg("static_carbam_c"), py::arg("tryptic_digest") = true,
           py::arg("n_threads") = 0,
+          py::arg("custom_var_mods") = std::vector<std::tuple<int, std::string, double>>{},
+          py::arg("custom_static_mods") = std::vector<std::pair<std::string, double>>{},
+          py::arg("enzyme_code") = 0,
           py::call_guard<py::gil_scoped_release>());
+
+    m.def("extract_tmt_reporters_cpp", [](
+              const SpectraRun& run,
+              py::array_t<int32_t, py::array::c_style | py::array::forcecast> spec_indices,
+              py::array_t<double, py::array::c_style | py::array::forcecast> rep_mzs,
+              double tol_ppm,
+              double tol_da_cap,
+              int n_threads
+          ) {
+              const py::ssize_t n_h = spec_indices.size();
+              const py::ssize_t n_ch = rep_mzs.size();
+              py::array_t<double> out({n_h, n_ch});
+              double* op = out.mutable_data();
+              const int32_t* sp = spec_indices.data();
+              const double* rmz = rep_mzs.data();
+              const double* mz = run.mz.data();
+              const float* inten = run.intensity.data();
+              const int64_t* off = run.offsets.data();
+              const int64_t n_spec = run.n_spectra;
+              {
+                  py::gil_scoped_release rel;
+#ifdef _OPENMP
+                  int nt = n_threads > 0 ? n_threads : omp_get_max_threads();
+                  #pragma omp parallel for num_threads(nt) schedule(static) if(nt > 1 && n_h > 256)
+#else
+                  (void)n_threads;
+#endif
+                  for (py::ssize_t i = 0; i < n_h; ++i) {
+                      double* row = op + i * n_ch;
+                      const int32_t si = sp[i];
+                      if (si < 0 || si >= n_spec) {
+                          for (py::ssize_t c = 0; c < n_ch; ++c) row[c] = 0.0;
+                          continue;
+                      }
+                      const int64_t lo = off[si];
+                      const int64_t hi = off[si + 1];
+                      for (py::ssize_t c = 0; c < n_ch; ++c) {
+                          const double target = rmz[c];
+                          const double tol = std::min(tol_da_cap, target * tol_ppm * 1e-6);
+                          const double* it = std::lower_bound(mz + lo, mz + hi, target - tol);
+                          double sum_i = 0.0;
+                          for (; it < mz + hi && *it <= target + tol; ++it) {
+                              sum_i += static_cast<double>(inten[it - mz]);
+                          }
+                          row[c] = sum_i;
+                      }
+                  }
+              }
+              return out;
+          },
+          py::arg("run"), py::arg("spec_indices"), py::arg("rep_mzs"),
+          py::arg("tol_ppm") = 20.0, py::arg("tol_da_cap") = 0.0025, py::arg("n_threads") = 0);
     m.def("analytical_irt", &analytical_irt);
     m.def("featurize_peptides_rt", [](const std::vector<std::string>& seqs, int n_threads) {
         py::ssize_t n = static_cast<py::ssize_t>(seqs.size());
@@ -1225,79 +1254,6 @@ PYBIND11_MODULE(_cupella_ext, m) {
         return build_ms1_inverted_index(run, ms1_scans.data(), static_cast<int64_t>(ms1_scans.size()));
     });
 
-    m.def("score_dia_window_indexed", [](
-        const SpectraRun& run,
-        py::array_t<int32_t, py::array::c_style | py::array::forcecast> win_scans,
-        py::array_t<int8_t, py::array::c_style | py::array::forcecast> win_parity,
-        const MzInvertedIndex& ms1_idx,
-        py::array_t<int32_t, py::array::c_style | py::array::forcecast> prec_global_idx,
-        py::array_t<double, py::array::c_style | py::array::forcecast> prec_mz,
-        py::array_t<int32_t, py::array::c_style | py::array::forcecast> prec_charge,
-        py::array_t<float, py::array::c_style | py::array::forcecast> rt_lo,
-        py::array_t<float, py::array::c_style | py::array::forcecast> rt_hi,
-        py::array_t<int64_t, py::array::c_style | py::array::forcecast> frag_offsets,
-        py::array_t<double, py::array::c_style | py::array::forcecast> frag_mz,
-        py::array_t<float, py::array::c_style | py::array::forcecast> frag_int,
-        double ms2_tol_ppm, double ms2_shift_ppm,
-        double ms1_tol_ppm, double ms1_shift_ppm,
-        double sigma_scans, int top_p, int n_threads, double raw_pick_mix,
-        py::array_t<int32_t, py::array::c_style | py::array::forcecast> prec_pair_id,
-        py::bytes seq_buf,
-        py::array_t<int32_t, py::array::c_style | py::array::forcecast> seq_off,
-        py::array_t<uint8_t, py::array::c_style | py::array::forcecast> use_xby,
-        bool run_nnls,
-        py::array_t<float, py::array::c_style | py::array::forcecast> prec_pred_rt,
-        double rt_sigma,
-        int min_frag_hits,
-        double ms1_sig_ppm,
-        bool pack_matrix,
-        double ms2_sig_ppm
-    ) {
-        const int64_t np = static_cast<int64_t>(prec_mz.size());
-        const int8_t* wp = (win_parity.size() == win_scans.size()) ? win_parity.data() : nullptr;
-        const int32_t* ppid = (prec_pair_id.size() == np) ? prec_pair_id.data() : nullptr;
-        const float* pprt = (prec_pred_rt.size() == np) ? prec_pred_rt.data() : nullptr;
-        char* sbuf_raw = nullptr; py::ssize_t sbuf_len = 0;
-        PYBIND11_BYTES_AS_STRING_AND_SIZE(seq_buf.ptr(), &sbuf_raw, &sbuf_len);
-        const char* sbuf = (seq_off.size() > 1 && sbuf_len > 0) ? sbuf_raw : nullptr;
-        const int32_t* soff = (sbuf != nullptr) ? seq_off.data() : nullptr;
-        const uint8_t* ux = (use_xby.size() == np && sbuf != nullptr) ? use_xby.data() : nullptr;
-        std::vector<DiaPeakHit> hits;
-        {
-            py::gil_scoped_release rel;
-            hits = score_dia_window_indexed(
-                run,
-                win_scans.data(), static_cast<int64_t>(win_scans.size()),
-                wp, ms1_idx, np,
-                prec_global_idx.data(), prec_mz.data(), prec_charge.data(),
-                rt_lo.data(), rt_hi.data(),
-                frag_offsets.data(), frag_mz.data(), frag_int.data(),
-                ms2_tol_ppm, ms2_shift_ppm, ms1_tol_ppm, ms1_shift_ppm,
-                sigma_scans, top_p, n_threads, raw_pick_mix,
-                ppid, sbuf, soff, ux, run_nnls, pprt, rt_sigma, min_frag_hits, ms2_sig_ppm
-            );
-        }
-        return pack_matrix ? dia_hits_to_packed_dict(hits, ms2_tol_ppm, ms1_sig_ppm) : dia_hits_to_dict(hits);
-    }, py::arg("run"), py::arg("win_scans"), py::arg("win_parity"), py::arg("ms1_idx"),
-       py::arg("prec_global_idx"), py::arg("prec_mz"), py::arg("prec_charge"),
-       py::arg("rt_lo"), py::arg("rt_hi"), py::arg("frag_offsets"),
-       py::arg("frag_mz"), py::arg("frag_int"),
-       py::arg("ms2_tol_ppm"), py::arg("ms2_shift_ppm"),
-       py::arg("ms1_tol_ppm"), py::arg("ms1_shift_ppm"),
-       py::arg("sigma_scans"), py::arg("top_p"), py::arg("n_threads") = 0,
-       py::arg("raw_pick_mix") = 0.25,
-       py::arg("prec_pair_id") = py::array_t<int32_t>(),
-       py::arg("seq_buf") = py::bytes(),
-       py::arg("seq_off") = py::array_t<int32_t>(),
-       py::arg("use_xby") = py::array_t<uint8_t>(),
-       py::arg("run_nnls") = true,
-       py::arg("prec_pred_rt") = py::array_t<float>(),
-       py::arg("rt_sigma") = 0.0,
-       py::arg("min_frag_hits") = 3,
-       py::arg("ms1_sig_ppm") = 5.0,
-       py::arg("pack_matrix") = false,
-       py::arg("ms2_sig_ppm") = 2.0);
-
     m.def("dia_packed_feature_names", []() {
         py::list out;
         for (py::ssize_t i = 0; i < kDiaPackedNFeat; ++i) out.append(std::string(kDiaPackedFeatNames[i]));
@@ -1357,59 +1313,7 @@ PYBIND11_MODULE(_cupella_ext, m) {
         return vec_to_np(out);
     });
 
-    m.def("fit_resmlp_indexed", [](
-        py::array_t<float, py::array::c_style | py::array::forcecast> X_base,
-        py::array_t<float, py::array::c_style | py::array::forcecast> X_dyn,
-        py::array_t<int32_t, py::array::c_style | py::array::forcecast> tr_idx,
-        py::array_t<float, py::array::c_style | py::array::forcecast> y_tr,
-        py::array_t<int32_t, py::array::c_style | py::array::forcecast> va_idx,
-        py::array_t<float, py::array::c_style | py::array::forcecast> y_va,
-        py::array_t<double, py::array::c_style | py::array::forcecast> mu,
-        py::array_t<double, py::array::c_style | py::array::forcecast> inv_sd,
-        py::array_t<double, py::array::c_style | py::array::forcecast> theta_lin,
-        int hidden, double neg_weight, double lr, double weight_decay,
-        int max_epochs, int patience, uint64_t seed, int n_threads
-    ) {
-        int64_t d_b = (X_base.ndim() == 2) ? static_cast<int64_t>(X_base.shape(1)) : 0;
-        int64_t d_d = (X_dyn.ndim() == 2) ? static_cast<int64_t>(X_dyn.shape(1)) : 0;
-        const float* xd = (d_d > 0) ? X_dyn.data() : nullptr;
-        ResMlpResult res;
-        {
-            py::gil_scoped_release rel;
-            res = fit_resmlp_indexed(
-                X_base.data(), d_b, xd, d_d,
-                tr_idx.data(), static_cast<int64_t>(tr_idx.size()), y_tr.data(),
-                va_idx.data(), static_cast<int64_t>(va_idx.size()), y_va.data(),
-                mu.data(), inv_sd.data(), theta_lin.data(),
-                hidden, neg_weight, lr, weight_decay, max_epochs, patience, seed, n_threads
-            );
-        }
-        return py::make_tuple(vec_to_np(res.params), res.base_val_loss, res.best_val_loss, res.best_epoch);
-    });
 
-    m.def("score_resmlp_indexed", [](
-        py::array_t<float, py::array::c_style | py::array::forcecast> X_base,
-        py::array_t<float, py::array::c_style | py::array::forcecast> X_dyn,
-        py::array_t<int32_t, py::array::c_style | py::array::forcecast> idx,
-        py::array_t<double, py::array::c_style | py::array::forcecast> mu,
-        py::array_t<double, py::array::c_style | py::array::forcecast> inv_sd,
-        py::array_t<double, py::array::c_style | py::array::forcecast> params,
-        int hidden, int n_threads
-    ) {
-        int64_t d_b = (X_base.ndim() == 2) ? static_cast<int64_t>(X_base.shape(1)) : 0;
-        int64_t d_d = (X_dyn.ndim() == 2) ? static_cast<int64_t>(X_dyn.shape(1)) : 0;
-        const float* xd = (d_d > 0) ? X_dyn.data() : nullptr;
-        std::vector<double> out;
-        {
-            py::gil_scoped_release rel;
-            out = score_resmlp_indexed(
-                X_base.data(), d_b, xd, d_d,
-                idx.data(), static_cast<int64_t>(idx.size()),
-                mu.data(), inv_sd.data(), params.data(), hidden, n_threads
-            );
-        }
-        return vec_to_np(out);
-    });
 
     m.def("compute_pair_rt_features", [](
         const std::vector<std::string>& seqs,
@@ -1424,6 +1328,28 @@ PYBIND11_MODULE(_cupella_ext, m) {
         py::array_t<double> arr({static_cast<py::ssize_t>(seqs.size()), py::ssize_t(26)});
         if (!flat.empty()) std::memcpy(arr.mutable_data(), flat.data(), flat.size() * sizeof(double));
         return arr;
+    });
+
+
+    m.def("build_xic_filtered_dia_ptm_run", [](
+        const SpectraRun& run,
+        const std::vector<int32_t>& req_spec_idx,
+        const std::vector<std::string>& req_seqs,
+        const std::vector<int32_t>& req_charges,
+        const std::vector<int32_t>& req_k_phospho,
+        const std::vector<std::vector<int32_t>>& req_fpos,
+        const std::vector<std::vector<double>>& req_fmass,
+        const std::vector<int32_t>& req_win_idx,
+        const std::vector<std::vector<int32_t>>& win_scans_list,
+        double tol_ppm, double shift_ppm, int half_w_scans,
+        bool include_pala, bool static_carbam_c, int n_threads
+    ) {
+        py::gil_scoped_release rel;
+        return build_xic_filtered_dia_ptm_run(
+            run, req_spec_idx, req_seqs, req_charges, req_k_phospho,
+            req_fpos, req_fmass, req_win_idx, win_scans_list, tol_ppm, shift_ppm,
+            half_w_scans, include_pala, static_carbam_c, n_threads
+        );
     });
 
     m.def("score_ptm_isomers", [](
@@ -1693,6 +1619,66 @@ PYBIND11_MODULE(_cupella_ext, m) {
         return vec_to_np(out);
     });
 
+
+    m.def("fit_hgb_indexed_cpp", [](
+        py::array_t<float, py::array::c_style | py::array::forcecast> X_base,
+        py::array_t<float, py::array::c_style | py::array::forcecast> X_dyn,
+        py::array_t<int32_t, py::array::c_style | py::array::forcecast> fit_idx,
+        py::array_t<float, py::array::c_style | py::array::forcecast> y_fit,
+        py::array_t<int32_t, py::array::c_style | py::array::forcecast> col_map,
+        int max_iter, double lr, double l2_reg,
+        int max_depth, int max_leaf_nodes, int min_samples_leaf,
+        uint64_t seed, int n_threads
+    ) {
+        int64_t d_b = (X_base.ndim() == 2) ? static_cast<int64_t>(X_base.shape(1)) : 0;
+        int64_t d_d = (X_dyn.ndim() == 2) ? static_cast<int64_t>(X_dyn.shape(1)) : 0;
+        const float* xd = (d_d > 0) ? X_dyn.data() : nullptr;
+        HgbModel mdl;
+        {
+            py::gil_scoped_release rel;
+            mdl = fit_hgb_indexed_cpp(
+                X_base.data(), d_b, xd, d_d,
+                fit_idx.data(), y_fit.data(), static_cast<int32_t>(fit_idx.size()),
+                col_map.data(), static_cast<int32_t>(col_map.size()),
+                max_iter, lr, l2_reg, max_depth, max_leaf_nodes, min_samples_leaf, seed, n_threads
+            );
+        }
+        return py::make_tuple(
+            vec_to_np(mdl.tree_off), vec_to_np(mdl.feat_idx), vec_to_np(mdl.thresh),
+            vec_to_np(mdl.value), vec_to_np(mdl.left), vec_to_np(mdl.right),
+            vec_to_np(mdl.is_leaf), vec_to_np(mdl.miss_left), mdl.baseline
+        );
+    });
+
+    m.def("fit_hgb_early_stop_indexed_cpp", [](
+        py::array_t<float, py::array::c_style | py::array::forcecast> X_base,
+        py::array_t<float, py::array::c_style | py::array::forcecast> X_dyn,
+        py::array_t<int32_t, py::array::c_style | py::array::forcecast> it_idx,
+        py::array_t<float, py::array::c_style | py::array::forcecast> y_it,
+        py::array_t<int32_t, py::array::c_style | py::array::forcecast> iv_idx,
+        py::array_t<float, py::array::c_style | py::array::forcecast> y_iv,
+        py::array_t<int32_t, py::array::c_style | py::array::forcecast> col_map,
+        int step, int cap, double lr, double l2_reg,
+        int max_depth, int max_leaf_nodes, int min_samples_leaf,
+        uint64_t seed, int n_threads
+    ) {
+        int64_t d_b = (X_base.ndim() == 2) ? static_cast<int64_t>(X_base.shape(1)) : 0;
+        int64_t d_d = (X_dyn.ndim() == 2) ? static_cast<int64_t>(X_dyn.shape(1)) : 0;
+        const float* xd = (d_d > 0) ? X_dyn.data() : nullptr;
+        int32_t best_it = step;
+        {
+            py::gil_scoped_release rel;
+            best_it = fit_hgb_early_stop_indexed_cpp(
+                X_base.data(), d_b, xd, d_d,
+                it_idx.data(), y_it.data(), static_cast<int32_t>(it_idx.size()),
+                iv_idx.data(), y_iv.data(), static_cast<int32_t>(iv_idx.size()),
+                col_map.data(), static_cast<int32_t>(col_map.size()),
+                step, cap, lr, l2_reg, max_depth, max_leaf_nodes, min_samples_leaf, seed, n_threads
+            );
+        }
+        return best_it;
+    });
+
     m.def("score_hgb_trees_indexed", [](
         py::array_t<float, py::array::c_style | py::array::forcecast> X_base,
         py::array_t<float, py::array::c_style | py::array::forcecast> X_dyn,
@@ -1806,22 +1792,6 @@ PYBIND11_MODULE(_cupella_ext, m) {
         );
     });
 
-    m.def("build_pair_cv_gid", [](const py::list& pair_seqs) {
-        const size_t n = pair_seqs.size();
-        std::vector<std::string> sv;
-        sv.reserve(n);
-        for (size_t i = 0; i < n; ++i) {
-            Py_ssize_t ln = 0;
-            const char* p = PyUnicode_AsUTF8AndSize(PyList_GET_ITEM(pair_seqs.ptr(), static_cast<Py_ssize_t>(i)), &ln);
-            sv.emplace_back(p ? p : "", p ? static_cast<size_t>(ln) : 0);
-        }
-        std::vector<uint64_t> out;
-        {
-            py::gil_scoped_release rel;
-            out = build_pair_cv_gid_cpp(sv);
-        }
-        return vec_to_np(out);
-    });
 
     m.def("build_dia_il_prot_csr", [](
         py::array_t<int32_t, py::array::c_style | py::array::forcecast> uniq_pids,

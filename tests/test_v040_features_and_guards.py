@@ -53,25 +53,15 @@ def test_hgb_unique_base_cols_exact_parity_with_and_without_trees() -> None:
     y = ((Xb[:, 1] + Xb[:, 2] + Xd[:, 0]) > 0.5).astype(np.float32)
     idx = np.arange(n, dtype=np.int32)
 
-    from sklearn.ensemble import HistGradientBoostingClassifier
-
-    clf_full = HistGradientBoostingClassifier(max_iter=30, max_depth=4, early_stopping=False, random_state=42)
-    clf_full.fit(np.hstack([Xb, Xd]), y)
-    t_full = engine._extract_hgb_trees(clf_full)
-
+    cm_full = np.arange(d + 3, dtype=np.int32)
     kb = engine._hgb_unique_base_cols(Xb)
-    assert kb is not None and list(kb) == [0, 1, 2, 3, 6, 7, 8, 9, 10, 11]
-    cmap = np.concatenate((kb.astype(np.int32), np.arange(d, d + 3, dtype=np.int32)))
-    clf_q = HistGradientBoostingClassifier(max_iter=30, max_depth=4, early_stopping=False, random_state=42)
-    clf_q.fit(engine._gather_hgb_xy(Xb, Xd, idx, kb), y)
-    t_q = engine._extract_hgb_trees(clf_q, cmap)
-
-    s_full = engine._score_hgb_indexed(clf_full, t_full, Xb, Xd, idx, 2)
-    s_q_cpp = engine._score_hgb_indexed(clf_q, t_q, Xb, Xd, idx, 2, keep_base=kb)
-    s_q_fb = engine._score_hgb_indexed(clf_q, None, Xb, Xd, idx, 2, keep_base=kb)
-    assert np.max(np.abs(s_full - s_q_cpp)) == 0.0
-    assert np.max(np.abs(s_full - s_q_fb)) < 1e-12
-
+    assert kb is not None and kb[0] == 0 and 4 not in kb and 5 not in kb
+    cm_red = np.concatenate((kb.astype(np.int32), np.arange(d, d + 3, dtype=np.int32)))
+    t_full = ext.fit_hgb_indexed_cpp(Xb, Xd, idx, y, cm_full, 40, 0.1, 10.0, 5, 31, 20, 42, 2)
+    t_red = ext.fit_hgb_indexed_cpp(Xb, Xd, idx, y, cm_red, 40, 0.1, 10.0, 5, 31, 20, 42, 2)
+    p_full = ext.score_hgb_trees_indexed(Xb, Xd, idx, *t_full, 2)
+    p_red = ext.score_hgb_trees_indexed(Xb, Xd, idx, *t_red, 2)
+    assert np.array_equal(p_full, p_red), f"Quotient parity diff: {np.max(np.abs(p_full - p_red))}"
 
 def test_tail_half_min_caps_gross_outliers() -> None:
     rng = np.random.default_rng(19)

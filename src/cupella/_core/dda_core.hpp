@@ -154,45 +154,6 @@ inline void build_cell_index(const double* mz, int n, int32_t* cell_off) {
     cell_off[DDA_IDX_SZ] = n;
 }
 
-// Kept for direct/internal compatibility
-inline void score_ms1_envelope(
-    const SpectraRun& run,
-    int32_t ms1_idx,
-    double mono_mz,
-    int32_t charge,
-    double neutral_mass,
-    double pre_tol_ppm,
-    double& out_cos,
-    double& out_ppm,
-    double& out_log_int
-) {
-    out_cos = 0.0;
-    out_ppm = 0.0;
-    out_log_int = 0.0;
-    if (ms1_idx < 0 || charge <= 0 || mono_mz <= 0.0) return;
-    int64_t lo = run.offsets[static_cast<size_t>(ms1_idx)];
-    int64_t hi = run.offsets[static_cast<size_t>(ms1_idx + 1)];
-    if (lo >= hi) return;
-    double step = MASS_C13_DIFF / static_cast<double>(charge);
-    double obs[3] = {0.0, 0.0, 0.0};
-    for (int k = 0; k < 3; ++k) {
-        double tmz = mono_mz + k * step;
-        double tol = std::max(0.002, tmz * pre_tol_ppm * 1e-6);
-        int64_t p = find_best_peak(run.mz.data(), run.intensity.data(), lo, hi, tmz, tol);
-        if (p >= 0) {
-            obs[k] = static_cast<double>(run.intensity[static_cast<size_t>(p)]);
-            if (k == 0) out_ppm = 1e6 * (run.mz[static_cast<size_t>(p)] - tmz) / tmz;
-        }
-    }
-    double sum_obs = obs[0] + obs[1] + obs[2];
-    if (sum_obs <= 0.0) return;
-    out_log_int = std::log1p(sum_obs);
-    double nobs = std::sqrt(obs[0]*obs[0] + obs[1]*obs[1] + obs[2]*obs[2]);
-    if (nobs <= 0.0) return;
-    auto theo = averagine_envelope3(neutral_mass);
-    out_cos = (obs[0]*theo[0] + obs[1]*theo[1] + obs[2]*theo[2]) / nobs;
-}
-
 // Integrate MS1 XIC peak area around MS2 retention time via local hill-climb + valley peak-following.
 // Eliminates DDA trigger-shoulder intensity compression while avoiding jumping across valleys onto
 // co-eluting isobaric interferences.
@@ -454,7 +415,11 @@ inline std::vector<PsmHit> search_dda(
     int max_spectra = 0,
     bool compute_ms1 = true
 ) {
-    const auto& aa = aa_mass_table(static_carbam_c);
+    (void)static_carbam_c;
+    const auto& aa = db.aa_table;
+    const double static_nterm_mass = db.static_nterm_mass;
+    const double static_cterm_mass = db.static_cterm_mass;
+    const auto& vm_mass = db.var_mod_mass;
     const int64_t n_spec = run.n_spectra;
     const int64_t n_pf = static_cast<int64_t>(db.peptidoforms.size());
     if (n_spec == 0 || n_pf == 0) return {};
@@ -505,7 +470,7 @@ inline std::vector<PsmHit> search_dda(
     constexpr double SQRT_2_OVER_PI = 0.7978845608028654;
     const double sh_scale = 1.0 + frag_shift_ppm * 1e-6;
     const double frag_ppm_scale = frag_tol_ppm * 1e-6;
-    const bool tbl_shift_ok = (std::abs(frag_shift_da) < 0.9 && std::abs(frag_shift_ppm) < 5000.0);
+    const bool tbl_shift_ok = (!db.has_neg_mod) && (std::abs(frag_shift_da) < 0.9 && std::abs(frag_shift_ppm) < 5000.0);
 
     // Precomputed lgamma(n+1) table and Student-t(df=4) precursor LL LUT
     static const std::array<double, 4097> log_cell_tbl = []() {
@@ -548,7 +513,8 @@ inline std::vector<PsmHit> search_dda(
     constexpr double INV_Y_QUANT = 1.0 / Y_QUANT;
 
     uint32_t aa_fp[128] = {};
-    uint32_t mod_fp[4] = {0U, 0U, 0U, 0U};
+    uint32_t mod_fp[256] = {};
+    uint32_t nterm_fp = 0U;
     uint32_t h_fp = 0U, h2_fp = 0U, h2o_h_fp = 0U;
     const double sh_fp_scale = sh_scale * FP_SCALE;
     const double y_fp_off = (MASS_PROTON * sh_scale + frag_shift_da) * FP_SCALE + 0.5;
@@ -559,12 +525,15 @@ inline std::vector<PsmHit> search_dda(
                 aa_fp[c] = static_cast<uint32_t>(std::llround(aa[static_cast<size_t>(c)] * sh_scale * FP_SCALE));
             }
         }
-        for (uint8_t m = 1; m <= 3; ++m) {
-            mod_fp[m] = static_cast<uint32_t>(std::llround(mod_type_mass(m) * sh_scale * FP_SCALE));
+        for (int m = 1; m < 256; ++m) {
+            if (vm_mass[static_cast<size_t>(m)] > 0.0) {
+                mod_fp[m] = static_cast<uint32_t>(std::llround(vm_mass[static_cast<size_t>(m)] * sh_scale * FP_SCALE));
+            }
         }
+        nterm_fp = static_cast<uint32_t>(std::llround(static_nterm_mass * sh_scale * FP_SCALE));
         h_fp = static_cast<uint32_t>(std::llround((MASS_PROTON * sh_scale + frag_shift_da) * FP_SCALE));
         h2_fp = static_cast<uint32_t>(std::llround((2.0 * MASS_PROTON * sh_scale + 2.0 * frag_shift_da) * FP_SCALE));
-        h2o_h_fp = static_cast<uint32_t>(std::llround(((MASS_H2O + MASS_PROTON) * sh_scale + frag_shift_da) * FP_SCALE));
+        h2o_h_fp = static_cast<uint32_t>(std::llround(((MASS_H2O + static_cterm_mass + MASS_PROTON) * sh_scale + frag_shift_da) * FP_SCALE));
     }
 
     const int64_t n_mbins = static_cast<int64_t>(DigestDB::MASS_BIN_HI - DigestDB::MASS_BIN_LO);
@@ -993,7 +962,7 @@ inline std::vector<PsmHit> search_dda(
                 }
 
                 b_mass.resize(L);
-                double acc = 0.0;
+                double acc = static_nterm_mass;
                 uint8_t phos_st_prefix[128];
                 uint8_t phos_st_cnt = 0;
                 for (size_t k = 0; k < L; ++k) {
@@ -1001,14 +970,14 @@ inline std::vector<PsmHit> search_dda(
                     acc += aa[static_cast<unsigned char>(ch)];
                     for (uint8_t m = 0; m < pf.n_mods; ++m) {
                         if (pf.mod_pos[m] == static_cast<int8_t>(k)) {
-                            acc += mod_type_mass(pf.mod_type[m]);
+                            acc += vm_mass[pf.mod_type[m]];
                             if (pf.mod_type[m] == 2 && (ch == 'S' || ch == 'T')) ++phos_st_cnt;
                         }
                     }
                     b_mass[k] = acc;
                     if (k < 128) phos_st_prefix[k] = phos_st_cnt;
                 }
-                double total_res = acc;
+                double total_res = acc + static_cterm_mass;
 
                 int n_b = 0, n_y = 0, n_b2 = 0, n_y2 = 0, n_theo = 0;
                 double matched_i = 0.0;
@@ -1154,7 +1123,7 @@ inline std::vector<PsmHit> search_dda(
                     }
                 }
                 {
-                    double y1 = aa[static_cast<unsigned char>(seq_p[L - 1])] + MASS_H2O + MASS_PROTON;
+                    double y1 = aa[static_cast<unsigned char>(seq_p[L - 1])] + static_cterm_mass + MASS_H2O + MASS_PROTON;
                     check_ion(y1, false, 1, false);
                 }
 
@@ -1271,7 +1240,7 @@ inline std::vector<PsmHit> search_dda(
                         const size_t mp1 = (nm >= 2) ? static_cast<size_t>(ff.mod_pos[1]) : 999U;
                         const uint32_t dm1 = (nm >= 2) ? mod_fp[ff.mod_type[1]] : 0U;
 
-                        uint32_t acc = aa_fp[static_cast<unsigned char>(sp[0])];
+                        uint32_t acc = nterm_fp + aa_fp[static_cast<unsigned char>(sp[0])];
                         if (nm > 0) {
                             if (mp0 == 0U) acc += dm0;
                             if (mp1 == 0U) acc += dm1;
@@ -1454,14 +1423,13 @@ inline std::vector<PsmHit> search_dda(
                 const char* sp = pf_chars + ff.seq_off;
                 double calc_m = sm_data[pi];
                 double dz = static_cast<double>(z);
-                double tn = (corr_pmz - MASS_PROTON) * dz - static_cast<double>(iso) * MASS_C13_DIFF;
                 uint32_t ty = static_cast<uint32_t>(calc_m * sh_fp_scale + y_fp_off);
                 const uint8_t nm = ff.n_mods;
                 const size_t mp0 = (nm >= 1) ? static_cast<size_t>(ff.mod_pos[0]) : 999U;
                 const uint32_t dm0 = (nm >= 1) ? mod_fp[ff.mod_type[0]] : 0U;
                 const size_t mp1 = (nm >= 2) ? static_cast<size_t>(ff.mod_pos[1]) : 999U;
                 const uint32_t dm1 = (nm >= 2) ? mod_fp[ff.mod_type[1]] : 0U;
-                uint32_t acc = aa_fp[static_cast<unsigned char>(sp[0])];
+                uint32_t acc = nterm_fp + aa_fp[static_cast<unsigned char>(sp[0])];
                 if (nm > 0) { if (mp0 == 0U) acc += dm0; if (mp1 == 0U) acc += dm1; }
                 uint32_t v0 = tp_ro[(ty - acc) >> TBL_SHIFT];
                 uint32_t sw = v0 & 0xFFU, sy = v0 >> 8, hb = 0U, hy = (sw != 0U) ? 1U : 0U, h_cln = (v0 != 0U) ? 1U : 0U;
@@ -1522,7 +1490,6 @@ inline std::vector<PsmHit> search_dda(
                     double pz = (1e6 * (corr_pmz - calc_mz) / calc_mz) * inv_pre_sig_eff;
                     ll_p = -2.5 * std::log1p(0.25 * pz * pz);
                 }
-                (void)tn;
                 return hs_u + static_cast<double>(sw) * INV_W_QUANT + xc_u + ll_p + ip + 1e-4;
             };
 
@@ -1679,21 +1646,21 @@ inline std::vector<PsmHit> search_dda(
                 const size_t L = seq.size();
                 if (L < 3) continue;
                 b_mass.resize(L);
-                double acc = 0.0;
+                double acc = static_nterm_mass;
                 uint8_t h2o_pre[128], nh3_pre[128];
                 uint8_t ch2o = 0, cnh3 = 0;
                 for (size_t k = 0; k < L; ++k) {
                     char c = seq[k];
                     acc += aa[static_cast<unsigned char>(c)];
                     for (uint8_t m = 0; m < pf.n_mods; ++m) {
-                        if (pf.mod_pos[m] == static_cast<int8_t>(k)) acc += mod_type_mass(pf.mod_type[m]);
+                        if (pf.mod_pos[m] == static_cast<int8_t>(k)) acc += vm_mass[pf.mod_type[m]];
                     }
                     b_mass[k] = acc;
                     if (c == 'S' || c == 'T' || c == 'E' || c == 'D') ++ch2o;
                     if (c == 'R' || c == 'K' || c == 'Q' || c == 'N') ++cnh3;
                     if (k < 128) { h2o_pre[k] = ch2o; nh3_pre[k] = cnh3; }
                 }
-                double tot_r = acc;
+                double tot_r = acc + static_cterm_mass;
                 double nl_s = 0.0;
                 if (L >= 3) eval_nl_ion(b_mass[1] - MASS_CO + MASS_PROTON, nl_s);
                 for (size_t k = 1; k + 1 < L && k < 128; ++k) {
@@ -1731,7 +1698,7 @@ inline std::vector<PsmHit> search_dda(
                 const size_t L = seq.size();
                 if (L < 3) return;
                 b_mass.resize(L);
-                double acc = 0.0;
+                double acc = static_nterm_mass;
                 uint8_t phos_st_prefix[128];
                 uint8_t phos_st_cnt = 0;
                 for (size_t k = 0; k < L; ++k) {
@@ -1739,14 +1706,14 @@ inline std::vector<PsmHit> search_dda(
                     acc += aa[static_cast<unsigned char>(ch)];
                     for (uint8_t m = 0; m < pf.n_mods; ++m) {
                         if (pf.mod_pos[m] == static_cast<int8_t>(k)) {
-                            acc += mod_type_mass(pf.mod_type[m]);
+                            acc += vm_mass[pf.mod_type[m]];
                             if (pf.mod_type[m] == 2 && (ch == 'S' || ch == 'T')) ++phos_st_cnt;
                         }
                     }
                     b_mass[k] = acc;
                     if (k < 128) phos_st_prefix[k] = phos_st_cnt;
                 }
-                double tot_r = acc;
+                double tot_r = acc + static_cterm_mass;
                 err_ppm.clear();
                 err_da.clear();
                 auto rec_ion = [&](double theo_mz) {
@@ -1779,7 +1746,7 @@ inline std::vector<PsmHit> search_dda(
                         }
                     }
                 }
-                rec_ion(aa[static_cast<unsigned char>(seq[L - 1])] + MASS_H2O + MASS_PROTON);
+                rec_ion(aa[static_cast<unsigned char>(seq[L - 1])] + static_cterm_mass + MASS_H2O + MASS_PROTON);
                 if (!err_ppm.empty()) {
                     size_t mid = err_ppm.size() / 2;
                     std::nth_element(err_ppm.begin(), err_ppm.begin() + static_cast<std::ptrdiff_t>(mid), err_ppm.end());

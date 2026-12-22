@@ -48,7 +48,7 @@ class CupellaBuildExt(build_ext):
             if sys.platform == "win32":
                 ext.extra_compile_args = ["/std:c++20", "/O2"]
             else:
-                ext.extra_compile_args = ["-std=c++20", "-O3", "-fvisibility=hidden", *omp_c]
+                ext.extra_compile_args = ["-std=c++20", "-O3", "-ffp-contract=off", "-fvisibility=hidden", *omp_c]
                 ext.extra_link_args = [*omp_l]
                 if sys.platform == "darwin":
                     ext.extra_compile_args.append("-mmacosx-version-min=11.0")

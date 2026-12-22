@@ -34,6 +34,109 @@ struct SpectraRun {
     std::vector<int32_t> precursor_charge;
 };
 
+
+// Canonicalize spectrum order strictly by physical content (RT, ms_level, isolation window,
+// precursor m/z & charge, peak count, and exact peak-content hash; independent of file position
+// and scan_num). Fast-path checks order in O(N) with zero copies on already-canonical runs.
+inline void canonicalize_run_order(SpectraRun& run) {
+    const int64_t n = run.n_spectra;
+    if (n <= 1) return;
+    auto dbl_ord = [](double v) noexcept -> double {
+        return std::isnan(v) ? std::numeric_limits<double>::infinity() : v;
+    };
+    auto flt_ord = [](float v) noexcept -> float {
+        return std::isnan(v) ? std::numeric_limits<float>::infinity() : v;
+    };
+    auto peak_hash = [&](int64_t i) noexcept -> uint64_t {
+        uint64_t h = 14695981039346656037ULL;
+        const int64_t lo = run.offsets[static_cast<size_t>(i)];
+        const int64_t hi = run.offsets[static_cast<size_t>(i + 1)];
+        for (int64_t k = lo; k < hi; ++k) {
+            uint64_t mb = 0;
+            std::memcpy(&mb, &run.mz[static_cast<size_t>(k)], sizeof(uint64_t));
+            uint32_t ib = 0;
+            std::memcpy(&ib, &run.intensity[static_cast<size_t>(k)], sizeof(uint32_t));
+            h ^= mb; h *= 1099511628211ULL;
+            h ^= static_cast<uint64_t>(ib); h *= 1099511628211ULL;
+        }
+        return h;
+    };
+    auto hdr_cmp = [&](int64_t a, int64_t b) noexcept -> int {
+        const size_t ua = static_cast<size_t>(a), ub = static_cast<size_t>(b);
+        float ra = flt_ord(run.rt_min[ua]), rb = flt_ord(run.rt_min[ub]);
+        if (ra != rb) return ra < rb ? -1 : 1;
+        if (run.ms_level[ua] != run.ms_level[ub]) return run.ms_level[ua] < run.ms_level[ub] ? -1 : 1;
+        double la = dbl_ord(run.iso_lower[ua]), lb = dbl_ord(run.iso_lower[ub]);
+        if (la != lb) return la < lb ? -1 : 1;
+        double ha = dbl_ord(run.iso_upper[ua]), hb = dbl_ord(run.iso_upper[ub]);
+        if (ha != hb) return ha < hb ? -1 : 1;
+        double pa = dbl_ord(run.precursor_mz[ua]), pb = dbl_ord(run.precursor_mz[ub]);
+        if (pa != pb) return pa < pb ? -1 : 1;
+        if (run.precursor_charge[ua] != run.precursor_charge[ub]) return run.precursor_charge[ua] < run.precursor_charge[ub] ? -1 : 1;
+        int64_t na = run.offsets[ua + 1] - run.offsets[ua];
+        int64_t nb = run.offsets[ub + 1] - run.offsets[ub];
+        if (na != nb) return na < nb ? -1 : 1;
+        return 0;
+    };
+
+    bool sorted = true;
+    for (int64_t i = 0; i + 1 < n; ++i) {
+        int c = hdr_cmp(i, i + 1);
+        if (c > 0) { sorted = false; break; }
+        if (c == 0 && peak_hash(i) > peak_hash(i + 1)) { sorted = false; break; }
+    }
+    if (sorted) return;
+
+    std::vector<uint64_t> ph(static_cast<size_t>(n), 0ULL);
+    std::vector<int64_t> perm(static_cast<size_t>(n));
+    for (int64_t i = 0; i < n; ++i) perm[static_cast<size_t>(i)] = i;
+    // Compute peak hashes only for spectra needed (full pass is linear and fast)
+    for (int64_t i = 0; i < n; ++i) ph[static_cast<size_t>(i)] = peak_hash(i);
+
+    std::stable_sort(perm.begin(), perm.end(), [&](int64_t a, int64_t b) {
+        int c = hdr_cmp(a, b);
+        if (c != 0) return c < 0;
+        return ph[static_cast<size_t>(a)] < ph[static_cast<size_t>(b)];
+    });
+
+    SpectraRun out;
+    out.n_spectra = n;
+    out.offsets.resize(static_cast<size_t>(n) + 1, 0);
+    out.mz.resize(run.mz.size());
+    out.intensity.resize(run.intensity.size());
+    out.scan_num.resize(static_cast<size_t>(n));
+    out.ms_level.resize(static_cast<size_t>(n));
+    out.rt_min.resize(static_cast<size_t>(n));
+    out.precursor_mz.resize(static_cast<size_t>(n));
+    out.iso_target.resize(static_cast<size_t>(n));
+    out.iso_lower.resize(static_cast<size_t>(n));
+    out.iso_upper.resize(static_cast<size_t>(n));
+    out.precursor_charge.resize(static_cast<size_t>(n));
+    int64_t pos = 0;
+    for (int64_t oi = 0; oi < n; ++oi) {
+        const size_t uo = static_cast<size_t>(oi);
+        const size_t ui = static_cast<size_t>(perm[uo]);
+        const int64_t lo = run.offsets[ui];
+        const int64_t len = run.offsets[ui + 1] - lo;
+        out.offsets[uo] = pos;
+        if (len > 0) {
+            std::memcpy(out.mz.data() + pos, run.mz.data() + lo, static_cast<size_t>(len) * sizeof(double));
+            std::memcpy(out.intensity.data() + pos, run.intensity.data() + lo, static_cast<size_t>(len) * sizeof(float));
+        }
+        pos += len;
+        out.scan_num[uo] = run.scan_num[ui];
+        out.ms_level[uo] = run.ms_level[ui];
+        out.rt_min[uo] = run.rt_min[ui];
+        out.precursor_mz[uo] = run.precursor_mz[ui];
+        out.iso_target[uo] = run.iso_target[ui];
+        out.iso_lower[uo] = run.iso_lower[ui];
+        out.iso_upper[uo] = run.iso_upper[ui];
+        out.precursor_charge[uo] = run.precursor_charge[ui];
+    }
+    out.offsets[static_cast<size_t>(n)] = pos;
+    run = std::move(out);
+}
+
 namespace detail {
 
 inline const uint8_t* b64_table() {
@@ -453,6 +556,7 @@ inline SpectraRun read_mzml(const std::string& path, int n_threads = 0) {
         run.iso_upper[ui] = (r.iso_target > 0.0 && r.iso_upper_off > 0.0) ? (r.iso_target + r.iso_upper_off) : 0.0;
         run.precursor_charge[ui] = r.precursor_charge;
     }
+    canonicalize_run_order(run);
     return run;
 }
 
@@ -610,6 +714,7 @@ inline SpectraRun read_mgf(const std::string& path) {
     }
     if (in_ions) throw std::runtime_error("Truncated MGF: missing END IONS");
     if (run.n_spectra == 0) throw std::runtime_error("MGF file contains zero spectra");
+    canonicalize_run_order(run);
     return run;
 }
 

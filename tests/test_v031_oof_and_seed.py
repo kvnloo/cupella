@@ -11,9 +11,9 @@ from cupella import engine, library
 
 
 def test_version_and_search_signature() -> None:
-    assert cupella.__version__ == "0.4.0"
+    assert cupella.__version__ == "0.6.0"
     params = list(inspect.signature(cupella.search).parameters.keys())
-    assert len(params) == 8, f"Expected 8-arg cupella.search API, got {params}"
+    assert len(params) == 9, f"Expected 9-arg cupella.search API, got {params}"
 
 
 def test_decoy_seed_changes_decoys_not_targets(tmp_path: Path) -> None:
@@ -59,7 +59,7 @@ def test_derived_anchor_tail_rt_window() -> None:
 
 def test_inner_oof_gid_disjointness_guard(monkeypatch) -> None:
     """Verify inner 2-fold OOF HGB fits never mix paired targets/decoys across halves or include val_idx."""
-    import sklearn.ensemble as ske
+    from cupella import _cupella_ext as _ext
     rng = np.random.default_rng(42)
     n_pairs = 900
     m = 3
@@ -86,14 +86,13 @@ def test_inner_oof_gid_disjointness_guard(monkeypatch) -> None:
     rt_mod = engine._DiaRTModel(base=None)
     fnames = [f"f{i}" for i in range(6)]
     seen_inner: list[tuple[int, set[int]]] = []
-    Orig = ske.HistGradientBoostingClassifier
-    class SpyHGB(Orig):
-        def fit(self, X_in, y_in, *a, **kw):
-            rs = int(self.random_state or 0)
-            if rs >= 142:  # inner OOF fits use 42 + f + 100*_hit + 10*_inf
-                seen_inner.append((rs, set(int(round(v)) for v in X_in[:, 5])))
-            return super().fit(X_in, y_in, *a, **kw)
-    monkeypatch.setattr(ske, "HistGradientBoostingClassifier", SpyHGB)
+    orig_fit = _ext.fit_hgb_indexed_cpp
+    def spy_fit(Xb, Xd, fit_idx, y_fit, col_map, max_iter, lr, l2, md, ml, msl, seed, nt):
+        rs = int(seed)
+        if rs >= 142:  # inner OOF fits use 42 + f + 100*_hit + 10*_inf
+            seen_inner.append((rs, set(int(round(v)) for v in Xb[fit_idx, 5])))
+        return orig_fit(Xb, Xd, fit_idx, y_fit, col_map, max_iter, lr, l2, md, ml, msl, seed, nt)
+    monkeypatch.setattr(_ext, "fit_hgb_indexed_cpp", spy_fit)
     _, _, _, diag = engine._dia_group_cv_rescore_and_pick(
         X, drp, fnames, np.zeros(n, dtype=bool), base, ist, pid, ek, pr, ridx, rt, fw,
         irt, np.zeros((n_pairs, 2), dtype=np.float64), [(0.0, 60.0)], [rt_mod], [3.0], m, 1,

@@ -1,6 +1,7 @@
 """Unified zero-tuning proteomics engine (DDA, DIA, PTM localization, MaxLFQ quant)."""
 
 from __future__ import annotations
+import math
 
 import hashlib
 import os
@@ -328,8 +329,27 @@ def _tail_align_multirun_scores(
         sc_r = scores[idx_r]
         dec_r = ~is_target[idx_r]
         f_r = folds[idx_r]
-        if int(dec_r.sum()) < 30:
-            out[idx_r] = sc_r
+        n_dec_r = int(dec_r.sum())
+        if n_dec_r == 0:
+            out[idx_r] = 0.0
+            continue
+        if n_dec_r < 30:
+            pid_r = pair_id[idx_r]
+            ds_s = np.sort(sc_r[dec_r])
+            n_ge_all = ds_s.size - np.searchsorted(ds_s, sc_r, side="left")
+            n_dec_own = np.zeros(idx_r.size, dtype=np.int64)
+            n_ge_own = np.zeros(idx_r.size, dtype=np.int64)
+            for _dp, _dv in zip(pid_r[dec_r], sc_r[dec_r]):
+                _sp = pid_r == _dp
+                n_dec_own += _sp
+                n_ge_own += _sp & (_dv >= sc_r)
+            n_dec_oth = ds_s.size - n_dec_own
+            n_ge_oth = n_ge_all - n_ge_own
+            out[idx_r] = np.where(
+                n_dec_oth > 0,
+                -np.log((n_ge_oth.astype(np.float64) + 1.0) / (n_dec_oth.astype(np.float64) + 1.0)),
+                0.0,
+            )
             continue
         mapped = np.empty(idx_r.size, dtype=np.float64)
         for fld in range(3):
@@ -389,16 +409,77 @@ def _label_free_dda_rerank_order(
     ))
 
 
-def _parse_modifications(modifications: Sequence[str] | None) -> tuple[bool, bool, bool, bool]:
-    """Parse biological modification list into (ox_m, phospho_sty, pala_decoy, static_carbam_c)."""
+_TMT_KITS = {
+    "tmt10": (
+        229.162932,
+        [
+            ("126", 126.127726), ("127N", 127.124761), ("127C", 127.131081),
+            ("128N", 128.128116), ("128C", 128.134436), ("129N", 129.131471),
+            ("129C", 129.137790), ("130N", 130.134825), ("130C", 130.141145),
+            ("131", 131.138180),
+        ],
+    ),
+    "tmt11": (
+        229.162932,
+        [
+            ("126", 126.127726), ("127N", 127.124761), ("127C", 127.131081),
+            ("128N", 128.128116), ("128C", 128.134436), ("129N", 129.131471),
+            ("129C", 129.137790), ("130N", 130.134825), ("130C", 130.141145),
+            ("131N", 131.138180), ("131C", 131.144499),
+        ],
+    ),
+    "tmtpro": (
+        304.207146,
+        [
+            ("126", 126.127726), ("127N", 127.124761), ("127C", 127.131081),
+            ("128N", 128.128116), ("128C", 128.134436), ("129N", 129.131471),
+            ("129C", 129.137790), ("130N", 130.134825), ("130C", 130.141145),
+            ("131N", 131.138180), ("131C", 131.144499), ("132N", 132.141535),
+            ("132C", 132.147855), ("133N", 133.144890), ("133C", 133.151210),
+            ("134N", 134.148245),
+        ],
+    ),
+}
+_TMT_KITS["tmt16"] = _TMT_KITS["tmtpro"]
+
+_BUILTIN_VAR_MODS: dict[str, tuple[int, str, float]] = {
+    "acetyl@n-term": (1, "", 42.010565),
+    "acetylation@n-term": (1, "", 42.010565),
+    "acetyl@k": (0, "K", 42.010565),
+    "deamidation@nq": (0, "NQ", 0.984016),
+    "deamidated@nq": (0, "NQ", 0.984016),
+    "deamidation@n": (0, "N", 0.984016),
+    "deamidation@q": (0, "Q", 0.984016),
+    "carbamyl@n-term": (1, "", 43.005814),
+    "carbamylation@n-term": (1, "", 43.005814),
+    "glygly@k": (0, "K", 114.042927),
+    "ubiquitin@k": (0, "K", 114.042927),
+    "methyl@kr": (0, "KR", 14.015650),
+    "methyl@k": (0, "K", 14.015650),
+    "dimethyl@kr": (0, "KR", 28.031300),
+    "dimethyl@k": (0, "K", 28.031300),
+    "pyroglu@q": (1, "Q", -17.026549),
+    "pyroglu@e": (1, "E", -18.010565),
+}
+_VALID_AA_CHARS = set("ACDEFGHIKLMNPQRSTVWY")
+
+
+def _parse_modifications_ext(
+    modifications: Sequence[str] | None,
+) -> tuple[bool, bool, bool, bool, list[tuple[int, str, float]], list[tuple[str, float]], str | None]:
+    """Parse biological modification list into built-in flags, custom variable/static specs, and optional TMT kit."""
     if modifications is None:
-        return True, False, False, True
+        return True, False, False, True, [], [], None
     ox_m = False
     phos = False
     pala = False
     carbam = True
+    cvar: list[tuple[int, str, float]] = []
+    cstat: list[tuple[str, float]] = []
+    tmt_kit: str | None = None
     for m in modifications:
-        tok = m.strip().lower()
+        raw = str(m).strip()
+        tok = raw.lower()
         if tok in ("oxidation@m", "ox@m", "oxidation"):
             ox_m = True
         elif tok in ("phospho@sty", "phospho", "phosphorylation"):
@@ -409,8 +490,105 @@ def _parse_modifications(modifications: Sequence[str] | None) -> tuple[bool, boo
             carbam = False
         elif tok in ("carbamidomethyl@c", "carbamidomethyl"):
             carbam = True
+        elif tok in _TMT_KITS:
+            if tmt_kit is not None:
+                raise ValueError(f"Duplicate or conflicting TMT kit specified: {tmt_kit} vs {m}")
+            tmt_kit = "tmtpro" if tok == "tmt16" else tok
+            mass_tag = _TMT_KITS[tmt_kit][0]
+            cstat.append(("K", mass_tag))
+            cstat.append(("N-term", mass_tag))
+        elif tok in _BUILTIN_VAR_MODS:
+            cvar.append(_BUILTIN_VAR_MODS[tok])
+        elif "@" in raw and ":" in raw.split("@", 1)[1]:
+            is_static = tok.startswith("static:")
+            body = raw[7:].strip() if is_static else raw
+            _, rhs = body.split("@", 1)
+            tgt_raw, mass_s = rhs.rsplit(":", 1)
+            tgt_raw = tgt_raw.strip()
+            try:
+                mass_v = float(mass_s.strip())
+            except ValueError as exc:
+                raise ValueError(f"Invalid modification mass in specification: {m}") from exc
+            if not math.isfinite(mass_v) or abs(mass_v) > 2000.0 or mass_v == 0.0:
+                raise ValueError(f"Out-of-range modification mass in specification: {m}")
+            tl = tgt_raw.lower()
+            if is_static:
+                if tl in ("n-term", "nterm"):
+                    cstat.append(("N-term", mass_v))
+                elif tl in ("c-term", "cterm"):
+                    cstat.append(("C-term", mass_v))
+                else:
+                    res = tgt_raw.upper()
+                    if not res or not set(res).issubset(_VALID_AA_CHARS):
+                        raise ValueError(f"Invalid static modification residues in specification: {m}")
+                    cstat.append((res, mass_v))
+            else:
+                if tl in ("n-term", "nterm"):
+                    cvar.append((1, "", mass_v))
+                elif tl in ("c-term", "cterm"):
+                    cvar.append((2, "", mass_v))
+                elif tl.startswith("n-term:"):
+                    res = tgt_raw.split(":", 1)[1].strip().upper()
+                    if not res or not set(res).issubset(_VALID_AA_CHARS):
+                        raise ValueError(f"Invalid N-term modification residues in specification: {m}")
+                    cvar.append((1, res, mass_v))
+                elif tl.startswith("c-term:"):
+                    res = tgt_raw.split(":", 1)[1].strip().upper()
+                    if not res or not set(res).issubset(_VALID_AA_CHARS):
+                        raise ValueError(f"Invalid C-term modification residues in specification: {m}")
+                    cvar.append((2, res, mass_v))
+                else:
+                    res = tgt_raw.upper()
+                    if not res or not set(res).issubset(_VALID_AA_CHARS):
+                        raise ValueError(f"Invalid variable modification residues in specification: {m}")
+                    cvar.append((0, res, mass_v))
         else:
             raise ValueError(f"Unknown modification specification: {m}")
+    return ox_m, phos, pala, carbam, cvar, cstat, tmt_kit
+
+
+
+_ENZYME_TABLE: dict[str, tuple[str, int, int, int, int]] = {
+    "trypsin": ("trypsin", 0, 7, 35, 2),
+    "semi-tryptic": ("semi-tryptic", 1, 7, 35, 2),
+    "semitryptic": ("semi-tryptic", 1, 7, 35, 2),
+    "lysc": ("lysc", 2, 7, 35, 2),
+    "lys-c": ("lysc", 2, 7, 35, 2),
+    "chymotrypsin": ("chymotrypsin", 3, 7, 35, 2),
+    "gluc": ("gluc", 4, 7, 35, 2),
+    "glu-c": ("gluc", 4, 7, 35, 2),
+    "nonspecific": ("nonspecific", 5, 8, 15, 0),
+    "non-specific": ("nonspecific", 5, 8, 15, 0),
+    "hla": ("nonspecific", 5, 8, 15, 0),
+    "hla-i": ("nonspecific", 5, 8, 15, 0),
+}
+
+
+def _parse_enzyme(enzyme: str | None) -> tuple[str, int, int, int, int]:
+    """Parse protease/digestion assay into (canonical_name, code, min_len, max_len, max_missed)."""
+    if enzyme is None:
+        return _ENZYME_TABLE["trypsin"]
+    tok = str(enzyme).strip().lower()
+    if tok not in _ENZYME_TABLE:
+        raise ValueError(
+            f"Unknown enzyme specification: {enzyme!r}. "
+            "Supported: trypsin, semi-tryptic, lysc, chymotrypsin, gluc, nonspecific (hla)."
+        )
+    return _ENZYME_TABLE[tok]
+
+
+def _phospho_mod_codes(cvar: Sequence[tuple[int, str, float]]) -> np.ndarray:
+    """Return all uint8 mod_type codes corresponding to phosphorylation (built-in 2/3 + matching custom mods)."""
+    codes = [2, 3]
+    for i, (site, res, mass) in enumerate(cvar):
+        if site == 0 and abs(float(mass) - 79.966331) <= 0.002 and any(c in "STYA" for c in res):
+            codes.append(4 + i)
+    return np.asarray(codes, dtype=np.int32)
+
+
+def _parse_modifications(modifications: Sequence[str] | None) -> tuple[bool, bool, bool, bool]:
+    """Backward-compatible 4-tuple wrapper around _parse_modifications_ext."""
+    ox_m, phos, pala, carbam, _, _, _ = _parse_modifications_ext(modifications)
     return ox_m, phos, pala, carbam
 
 
@@ -426,15 +604,22 @@ def _search_dda_pipeline(
     n_threads: int,
     design: pd.DataFrame | None,
     first_run: Any | None = None,
+    custom_var_mods: list[tuple[int, str, float]] | None = None,
+    custom_static_mods: list[tuple[str, float]] | None = None,
+    tmt_kit: str | None = None,
+    enzyme: str = "trypsin",
 ) -> CupellaResult:
     t0 = time.perf_counter()
     names, seqs = read_fasta(fasta_path)
     # Single uniform digestion rule: tryptic digest (7..35 aa, <=2 missed cleavages) plus intact
     # admission of any FASTA entry <= 35 aa (deduplicated per shard in chemistry.hpp).
-    max_var = 2 if (ox_m or phos or pala) else 0
+    cvar = list(custom_var_mods or ())
+    cstat = list(custom_static_mods or ())
+    max_var = 2 if (ox_m or phos or pala or cvar) else 0
+    enz_name, enz_code, min_len, max_len, max_missed = _parse_enzyme(enzyme)
     db = ext.build_digest_db(
-        names, seqs, 7, 35, 2, _N_DECOYS_PER_TARGET,
-        ox_m, phos, pala, max_var, carbam, True, n_threads,
+        names, seqs, min_len, max_len, max_missed, _N_DECOYS_PER_TARGET,
+        ox_m, phos, pala, max_var, carbam, enz_code == 0, n_threads, cvar, cstat, enz_code,
     )
     off_p, ids_p = db.pep_prot_csr()
     pnames = db.protein_names
@@ -544,7 +729,8 @@ def _search_dda_pipeline(
         rt_min_v = float(np.min(meta["rt_min"])) if meta["rt_min"].size else 0.0
         rt_max_v = float(np.max(meta["rt_min"])) if meta["rt_min"].size else 1.0
         n_ox_m = ((p2["mod_type0"] == 1).astype(np.int32) + (p2["mod_type1"] == 1).astype(np.int32))
-        n_phos_m = ((p2["mod_type0"] >= 2).astype(np.int32) + (p2["mod_type1"] >= 2).astype(np.int32))
+        _ph_rt_codes = _phospho_mod_codes(cvar)
+        n_phos_m = (np.isin(p2["mod_type0"], _ph_rt_codes).astype(np.int32) + np.isin(p2["mod_type1"], _ph_rt_codes).astype(np.int32))
         uniq_rt_feat = ext.featurize_peptides_rt(uniq_seqs, n_threads) if int(rt_anch.sum()) >= 180 else None
         rt_pred, rt_sig, rt_valid = fit_oof_ridge_rt(
             hit_seqs, rts, irts, n_ox_m, n_phos_m, p2["charge"].astype(np.int32),
@@ -553,7 +739,7 @@ def _search_dda_pipeline(
         )
         if rt_valid:
             rt_z_all = np.abs(rts - rt_pred) / max(0.1, rt_sig)
-            # Smooth heavy-tailed Student-t (df=4) RT log-likelihood for top-1 selection among top-5 candidates
+            # Smooth heavy-tailed RT log-likelihood penalty (-2.0 * log(1 + (z/2)^2)) for top-1 selection among top-5 candidates
             ll_rt = -2.0 * np.log1p(0.25 * rt_z_all * rt_z_all)
         else:
             rt_z_all = np.zeros(n_h, dtype=np.float64)
@@ -679,17 +865,46 @@ def _search_dda_pipeline(
         })
         raw_r: list[dict[str, Any]] = []
         # Keep run reference only when PTM localization is requested (localize per run below)
-        if phos:
+        if tmt_kit is not None and n_h > 0:
+            _tmt_chs = _TMT_KITS[tmt_kit][1]
+            _shift_tmt = float(cal.frag_shift_ppm) if cal.is_high_res_ms2 else 0.0
+            _tmt_mzs = np.asarray([mz_c * (1.0 + _shift_tmt * 1e-6) for _, mz_c in _tmt_chs], dtype=np.float64)
+            _rep_tol = min(20.0, float(cal.frag_tol_ppm)) if cal.is_high_res_ms2 else 20.0
+            _rep_mat = np.asarray(
+                ext.extract_tmt_reporters_cpp(run, p2["spec_idx"], _tmt_mzs, _rep_tol, 0.0025, n_threads),
+                dtype=np.float64,
+            )
+            for _ci, (_cnm, _) in enumerate(_tmt_chs):
+                df_r[f"tmt_{_cnm}"] = _rep_mat[:, _ci]
+
+        _ph_codes = _phospho_mod_codes(cvar)
+        _ph_code_set = set(_ph_codes.tolist())
+        if phos or len(_ph_code_set) > 2:
             # Store compact pending PTM requests for rank-0 phospho-bearing hits
-            m_phos = (p2["mod_type0"] >= 2) | (p2["mod_type1"] >= 2)
+            _mt0, _mt1 = p2["mod_type0"], p2["mod_type1"]
+            m_phos = np.isin(_mt0, _ph_codes) | np.isin(_mt1, _ph_codes)
             idx_p = np.flatnonzero(m_phos)
             reqs = []
             for j in idx_p.tolist():
-                k_ph = int(p2["mod_type0"][j] >= 2) + int(p2["mod_type1"][j] >= 2)
+                k_ph = int(int(_mt0[j]) in _ph_code_set) + int(int(_mt1[j]) in _ph_code_set)
                 fpos, fmass = [], []
-                for mp, mt in ((p2["mod_pos0"][j], p2["mod_type0"][j]), (p2["mod_pos1"][j], p2["mod_type1"][j])):
+                seq_j = hit_seqs[j]
+                for mp, mt in ((p2["mod_pos0"][j], _mt0[j]), (p2["mod_pos1"][j], _mt1[j])):
                     if mt == 1:
                         fpos.append(int(mp)); fmass.append(15.99491461957)
+                    elif mt >= 4 and int(mt) not in _ph_code_set and (int(mt) - 4) < len(cvar):
+                        fpos.append(int(mp)); fmass.append(float(cvar[int(mt) - 4][2]))
+                if cstat and seq_j:
+                    for st_tgt, st_dm in cstat:
+                        low_st = st_tgt.lower()
+                        if low_st in ("n-term", "nterm", "^"):
+                            fpos.append(0); fmass.append(float(st_dm))
+                        elif low_st in ("c-term", "cterm", "$"):
+                            fpos.append(len(seq_j) - 1); fmass.append(float(st_dm))
+                        else:
+                            for ri_s, ch_s in enumerate(seq_j):
+                                if ch_s in st_tgt:
+                                    fpos.append(ri_s); fmass.append(float(st_dm))
                 reqs.append({
                     "run_id": run_id,
                     "spec_idx": int(p2["spec_idx"][j]),
@@ -821,8 +1036,37 @@ def _search_dda_pipeline(
     psms["protein_q"] = psms["protein_group"].map(lambda g: pg_q_map.get(g, 1.0))
 
     # MaxLFQ protein quantification from MS1 precursor log-intensity across runs (using peptide_q <= fdr & protein_q <= fdr)
-    conf = psms[(psms["is_target"]) & (psms["spectrum_q"] <= fdr) & (psms["protein_q"] <= fdr) & (psms["ms1_log_int"] > 0.0)].copy()
-    prot_mat, cnt_mat, norm_shifts = _quantify_dda_proteins(conf, run_ids)
+    if tmt_kit is not None:
+        _tmt_chs = _TMT_KITS[tmt_kit][1]
+        _tmt_cols = [f"tmt_{cnm}" for cnm, _ in _tmt_chs]
+        conf_t = psms[(psms["is_target"]) & (psms["spectrum_q"] <= fdr) & (psms["protein_q"] <= fdr)]
+        _pvals: dict[str, list[float]] = {}
+        _pcnts: dict[str, list[int]] = {}
+        _out_cols = [cnm for cnm, _ in _tmt_chs] if len(run_ids) == 1 else [f"{rid}__{cnm}" for rid in run_ids for cnm, _ in _tmt_chs]
+        if len(conf_t) > 0 and all(c in conf_t.columns for c in _tmt_cols):
+            for pg, grp in conf_t.groupby("protein_group", sort=True):
+                row_v: list[float] = []
+                row_c: list[int] = []
+                for ri in range(len(run_ids)):
+                    sub = grp[grp["run_idx"] == ri] if len(run_ids) > 1 else grp
+                    arr = sub[_tmt_cols].to_numpy(dtype=np.float64) if len(sub) > 0 else np.zeros((0, len(_tmt_cols)))
+                    for ci in range(len(_tmt_cols)):
+                        col_v = arr[:, ci]
+                        pos = col_v[col_v > 0.0]
+                        row_c.append(int(pos.size))
+                        row_v.append(float(np.log2(np.sum(pos))) if pos.size > 0 else float("nan"))
+                _pvals[str(pg)] = row_v
+                _pcnts[str(pg)] = row_c
+        prot_mat = pd.DataFrame.from_dict(_pvals, orient="index", columns=_out_cols)
+        prot_mat.index.name = "protein_group"
+        cnt_mat = pd.DataFrame.from_dict(_pcnts, orient="index", columns=_out_cols)
+        cnt_mat.index.name = "protein_group"
+        if len(prot_mat) > 0:
+            prot_mat, _tmt_sh = delayed_normalize_runs(prot_mat)
+        norm_shifts = {rid: 0.0 for rid in run_ids}
+    else:
+        conf = psms[(psms["is_target"]) & (psms["spectrum_q"] <= fdr) & (psms["protein_q"] <= fdr) & (psms["ms1_log_int"] > 0.0)].copy()
+        prot_mat, cnt_mat, norm_shifts = _quantify_dda_proteins(conf, run_ids)
 
     run_obs = pd.DataFrame(run_meta_rows).set_index("run_id")
     run_obs["norm_shift_log2"] = run_obs.index.map(lambda r: norm_shifts.get(r, 0.0))
@@ -830,7 +1074,18 @@ def _search_dda_pipeline(
 
     # Finalize PTM localization strictly post-FDR using canonical run tags for rename-invariant tie-breaking
     if ptm_rows_all:
-        key_q = dict(zip(zip(psms["run_idx"].tolist(), psms["spec_idx"].tolist()), zip(psms["spectrum_q"].tolist(), psms["score"].tolist())))
+        # Fu & Qian (2014) subgroup Multi-Knockoff+ FDR on phospho-bearing PSMs so large
+        # unmodified pools cannot subsidize false phospho calls into 1% FLR.
+        _ph_codes_all = _phospho_mod_codes(cvar)
+        _ph_m = np.isin(psms["mod_type0"].to_numpy(), _ph_codes_all) | np.isin(psms["mod_type1"].to_numpy(), _ph_codes_all)
+        _ph_df = psms[_ph_m]
+        _q_sub = _spectrum_level_mk_qvalues(
+            _ph_df["score"].to_numpy(dtype=np.float64),
+            _ph_df["is_target"].to_numpy(dtype=bool),
+            _N_DECOYS_PER_TARGET,
+        )
+        _q_eff = np.maximum(_ph_df["spectrum_q"].to_numpy(dtype=np.float64), _q_sub)
+        key_q = dict(zip(zip(_ph_df["run_idx"].tolist(), _ph_df["spec_idx"].tolist()), zip(_q_eff.tolist(), _ph_df["score"].tolist())))
         for rec in ptm_rows_all:
             sq_v, sc_v = key_q.get((rec["row"]["_canon_ri"], rec["row"]["spec_idx"]), (1.0, 0.0))
             rec["row"]["spectrum_q"] = float(sq_v)
@@ -848,7 +1103,8 @@ def _search_dda_pipeline(
     nan_cnt = int(np.isnan(psms["score"].to_numpy()).sum() + np.isnan(psms["spectrum_q"].to_numpy()).sum())
     diag = {
         "mode": "dda",
-        "tryptic_digest": True,
+        "enzyme": enz_name,
+        "tryptic_digest": bool(enz_code == 0),
         "n_decoys_per_target": _N_DECOYS_PER_TARGET,
         "n_target_pairs": int(db.n_pairs),
         "n_peptidoforms": int(db.n_peptidoforms()),
@@ -1218,7 +1474,7 @@ def _fast_collapse_and_fdr(
 def _hgb_unique_base_cols(X_f32: np.ndarray) -> np.ndarray | None:
     """Return sorted column indices keeping col 0 and removing exact-constant or exact-bitwise-duplicate
     earlier columns across all rows of float32 X_f32 (returns None if all columns are retained).
-    Keeping col 0 preserves sklearn's root histogram sum; bitwise uint32 comparison keeps +/-0.0 distinct."""
+    Keeping col 0 preserves the root histogram sum; bitwise uint32 comparison keeps +/-0.0 distinct."""
     n, d = X_f32.shape
     if n < 2 or d < 2 or not X_f32.flags.c_contiguous or X_f32.dtype != np.float32:
         return None
@@ -1245,50 +1501,6 @@ def _hgb_unique_base_cols(X_f32: np.ndarray) -> np.ndarray | None:
     return np.asarray(keep, dtype=np.intp)
 
 
-def _gather_hgb_xy(X_f32: np.ndarray, X_dyn: np.ndarray, idx: np.ndarray, kb: np.ndarray | None) -> np.ndarray:
-    """Gather selected rows of X_f32 (optionally projected to kb) and X_dyn in bounded 262k-row chunks."""
-    db = X_f32.shape[1] if kb is None else int(kb.size)
-    dd = X_dyn.shape[1]
-    out = np.empty((idx.size, db + dd), dtype=np.float32)
-    for cs in range(0, idx.size, 262144):
-        sl = idx[cs : cs + 262144]
-        out[cs : cs + sl.size, :db] = X_f32[sl] if kb is None else X_f32[sl][:, kb]
-    if dd > 0:
-        out[:, db:] = X_dyn[idx]
-    return out
-
-
-def _extract_hgb_trees(clf: Any, col_map: np.ndarray | None = None) -> tuple[Any, ...] | None:
-    preds = getattr(clf, "_predictors", None)
-    if not preds:
-        return None
-    node_arrs = []
-    for row in preds:
-        if len(row) != 1:
-            return None
-        nd = getattr(row[0], "nodes", None)
-        if nd is None or bool(nd["is_categorical"].any()):
-            return None
-        node_arrs.append(nd)
-    lens = np.fromiter((nd.size for nd in node_arrs), dtype=np.int32, count=len(node_arrs))
-    tree_off = np.empty(len(node_arrs) + 1, dtype=np.int32)
-    tree_off[0] = 0
-    np.cumsum(lens, out=tree_off[1:])
-    all_nd = np.concatenate(node_arrs)
-    baseline = float(np.ravel(clf._baseline_prediction)[0])
-    return (
-        tree_off,
-        np.ascontiguousarray(np.where(all_nd["feature_idx"] >= 0, col_map[np.maximum(all_nd["feature_idx"], 0)], all_nd["feature_idx"]) if col_map is not None else all_nd["feature_idx"], dtype=np.int32),
-        np.ascontiguousarray(all_nd["num_threshold"], dtype=np.float64),
-        np.ascontiguousarray(all_nd["value"], dtype=np.float64),
-        np.ascontiguousarray(all_nd["left"], dtype=np.int32),
-        np.ascontiguousarray(all_nd["right"], dtype=np.int32),
-        np.ascontiguousarray(all_nd["is_leaf"], dtype=np.uint8),
-        np.ascontiguousarray(all_nd["missing_go_to_left"], dtype=np.uint8),
-        baseline,
-    )
-
-
 def _score_hgb_indexed(
     clf: Any,
     trees: tuple[Any, ...] | None,
@@ -1298,16 +1510,12 @@ def _score_hgb_indexed(
     n_threads: int,
     keep_base: np.ndarray | None = None,
 ) -> np.ndarray:
-    if trees is not None:
-        return np.asarray(ext.score_hgb_trees_indexed(
-            X_f32, X_dyn, np.ascontiguousarray(idx, dtype=np.int32), *trees, int(n_threads),
-        ), dtype=np.float64)
-    out = np.empty(idx.size, dtype=np.float64)
-    for cs in range(0, idx.size, 262144):
-        sl = idx[cs : cs + 262144]
-        xb_c = _gather_hgb_xy(X_f32, X_dyn, sl, keep_base)
-        out[cs : cs + sl.size] = clf.decision_function(xb_c)
-    return out
+    del clf, keep_base
+    if trees is None:
+        raise ValueError("_score_hgb_indexed requires compiled C++20 HistGBDT trees")
+    return np.asarray(ext.score_hgb_trees_indexed(
+        X_f32, X_dyn, np.ascontiguousarray(idx, dtype=np.int32), *trees, int(n_threads),
+    ), dtype=np.float64)
 
 
 def _build_pa_large_str(items: Sequence[str]) -> Any:
@@ -1368,8 +1576,11 @@ def _fast_pass1_oof_anchors(
             X_f32[:, i_cos_coel].astype(np.float64)
             * X_f32[:, i_coel_p].astype(np.float64)
         )
-        if rt_z1 is not None:
-            sc_coel = sc_coel - 0.1 * np.minimum(rt_z1, 12.0)
+        if rt_z1 is not None and sc_coel.size > 0:
+            _mad_c = robust_mad(sc_coel, floor=1e-4)
+            _mad_r = robust_mad(h1["rank_score"].astype(np.float64), floor=0.1)
+            _rt_w_c = 1.5 * (_mad_c / _mad_r)
+            sc_coel = sc_coel - _rt_w_c * np.minimum(rt_z1, 12.0)
 
     q0, bm0 = _fast_collapse_and_fdr(sc0, is_t1, pid1, pidx1, m, _ne_u, _np_u)
     a0_01 = bm0 & is_t1 & (q0 <= 0.01)
@@ -1504,6 +1715,7 @@ def _dia_group_cv_rescore_and_pick(
         "n_features_raw": int(d_base + d_dyn),
         "n_features_active": 0,
         "used_rescoring": False,
+        "rescorer_backend": "base",
         "converged": True,
         "hgb_cap_hit": False,
         "selected_lambdas": [],
@@ -1779,241 +1991,145 @@ def _dia_group_cv_rescore_and_pick(
             diag["oof_rt_sigma_min"].append([round(float(rm.sigma_rt), 4) for rm in cur_rt_mods])
 
             # Deterministic nonlinear second-stage rescorer (strictly inside outer I/L-grouped fold,
-            # scores all held-out peaks for nonlinear peak re-picking). Uses optional scikit-learn
-            # HistGradientBoostingClassifier (fixed-binning, 1t == Nt bit-identical) with a clean
-            # zero-dependency fallback to our deterministic 64-block C++20 ResMLP ensemble.
+            # scores all held-out peaks for nonlinear peak re-picking). Uses built-in standalone
+            # C++20 HistGBDT (hgb_core.hpp; zero scikit-learn runtime dependency, 1t == Nt exact).
             use_nl = (pos_idx.size >= 200 and neg_idx.size >= 500)
             sc_val = None
             if use_nl:
-                _hgb_cls = None
-                try:
-                    from sklearn.ensemble import HistGradientBoostingClassifier as _hgb_cls  # type: ignore
-                except ImportError:
-                    _hgb_cls = None
-
                 neg_nl = neg_idx if max_fit_neg <= 0 else neg_idx[:: max(1, neg_idx.size // max_fit_neg)]
                 neg_stat_m = neg_idx[:: max(1, neg_idx.size // 200000)]
 
-                if _hgb_cls is not None:
-                    # Fit strictly on outer training fold with deterministic I/L-grouped paired-SE early
-                    # stopping (zero outer leakage; early_stopping=False inside sklearn keeps deterministic
-                    # fixed-binning parity across thread counts and input orderings).
-                    from contextlib import nullcontext
-                    try:
-                        from threadpoolctl import threadpool_limits as _tp_lim  # type: ignore
-                        _ctx = _tp_lim(limits=n_threads)
-                    except ImportError:
-                        _ctx = nullcontext()
-                    _n_pos_nl = int(pos_idx.size)
-                    _n_neg_nl = int(neg_nl.size)
-                    _neg_step = max(1, _n_neg_nl // 80000)
-                    _es_idx = np.concatenate((pos_idx, neg_nl[::_neg_step])).astype(np.int32)
-                    _mg_h = gid_src[_es_idx].astype(np.uint64)
-                    _iv_h = (((_mg_h * np.uint64(0x94D049BB133111EB)) >> np.uint64(32)) % np.uint64(5)) == np.uint64(0)
-                    _it_h = ~_iv_h
-                    _y_es = np.empty(_es_idx.size, dtype=np.float32)
-                    _y_es[:_n_pos_nl] = 1.0
-                    _y_es[_n_pos_nl:] = 0.0
-                    _use_es = (
-                        int(_y_es[_iv_h].sum()) >= 20
-                        and int((1.0 - _y_es[_iv_h]).sum()) >= 50
-                        and int(_y_es[_it_h].sum()) >= 50
-                    )
-                    with _ctx:
-                        _kb = _hgb_unique_base_cols(X_f32)
-                        _col_map = np.concatenate((_kb.astype(np.int32), np.arange(d_base, d_base + d_dyn, dtype=np.int32))) if _kb is not None else None
-                        _best_it = 200
-                        if _use_es:
-                            _it_idx = _es_idx[_it_h]
-                            _X_it = _gather_hgb_xy(X_f32, X_dyn, _it_idx, _kb)
-                            _y_it = np.ascontiguousarray(_y_es[_it_h])
-                            _iv_idx = _es_idx[_iv_h]
-                            _X_iv = _gather_hgb_xy(X_f32, X_dyn, _iv_idx, _kb)
-                            _y_iv = np.ascontiguousarray(_y_es[_iv_h])
-                            _pos_iv = _y_iv > 0.5
-                            _neg_iv = ~_pos_iv
-                            _clf_es = _hgb_cls(
-                                max_iter=50,
-                                max_depth=5,
-                                learning_rate=0.05,
-                                min_samples_leaf=40,
-                                l2_regularization=10.0,
-                                early_stopping=False,
-                                warm_start=True,
-                                random_state=42 + f,
-                            )
-                            _prev_lp = None
-                            _prev_ln = None
-                            _best_it = 50
-                            for _it_cap in range(50, 601, 50):
-                                _clf_es.set_params(max_iter=_it_cap)
-                                _clf_es.fit(_X_it, _y_it)
-                                _zv = _clf_es.decision_function(_X_iv)
-                                _lp = np.logaddexp(0.0, -_zv[_pos_iv])
-                                _ln = np.logaddexp(0.0, _zv[_neg_iv])
-                                if _prev_lp is not None:
-                                    _dp = _prev_lp - _lp
-                                    _dn = _prev_ln - _ln
-                                    _dmean = 0.5 * (float(np.mean(_dp)) + float(np.mean(_dn)))
-                                    _dse = 0.5 * float(np.sqrt(
-                                        np.var(_dp) / max(1, _dp.size) + np.var(_dn) / max(1, _dn.size)
-                                    ))
-                                    if _dmean < 2.0 * _dse:
-                                        break
-                                _best_it = _it_cap
-                                _prev_lp, _prev_ln = _lp, _ln
-                            del _X_it, _y_it, _X_iv, _y_iv, _clf_es
-                        diag.setdefault("hgb_selected_iters", []).append(int(_best_it))
-                        if _best_it >= 600:
-                            diag["hgb_cap_hit"] = True
-                        # Strictly inner 2-fold I/L-family-grouped OOF peak re-picking and RT refit inside tr_idx:
-                        # val_idx never enters tr_idx, and every target + paired decoys stay in the same inner half.
-                        _pos_cur = pos_idx
-                        _tb_cur = tr_best
-                        _prev_pos_set = None
-                        _salt_f = np.uint64(0x9E3779B97F4A7C15 ^ (0x517CC1B727220A95 + np.uint64(f)))
-                        _tr_h_map = ((gid_src[tr_idx].astype(np.uint64) * _salt_f) >> np.uint64(33)) & np.uint64(1)
-                        _tr_oof_sc = np.full(tr_idx.size, -1e9, dtype=np.float64)
-                        _in_iters = max(100, _best_it // 4)
-                        _oof_rounds_done = 0
-                        for _hit in range(1, 5):
-                            _in_ok = True
-                            for _inf in (0, 1):
-                                _inf_va_loc = np.flatnonzero(_tr_h_map == _inf).astype(np.int32)
-                                if _inf_va_loc.size == 0:
-                                    continue
-                                _inf_tr_p_m = (((gid_src[_pos_cur].astype(np.uint64) * _salt_f) >> np.uint64(33)) & np.uint64(1)) != _inf
-                                _inf_tr_n_m = (((gid_src[_tb_cur].astype(np.uint64) * _salt_f) >> np.uint64(33)) & np.uint64(1)) != _inf
-                                _p_in = _pos_cur[_inf_tr_p_m]
-                                _neg_c = _tb_cur[_inf_tr_n_m & (~is_target[_tb_cur])]
-                                if _p_in.size < 100 or _neg_c.size < 250:
-                                    _in_ok = False
-                                    break
-                                _n_in = _neg_c if max_fit_neg <= 0 else _neg_c[:: max(1, _neg_c.size // max_fit_neg)]
-                                _all_in = np.concatenate((_p_in, _n_in)).astype(np.int32)
-                                _y_in = np.empty(_all_in.size, dtype=np.float32)
-                                _y_in[: _p_in.size] = 1.0
-                                _y_in[_p_in.size :] = 0.0
-                                _X_in = _gather_hgb_xy(X_f32, X_dyn, _all_in, _kb)
-                                _clf_in = _hgb_cls(
-                                    max_iter=_in_iters,
-                                    max_depth=5,
-                                    learning_rate=0.20,
-                                    min_samples_leaf=40,
-                                    l2_regularization=10.0,
-                                    early_stopping=False,
-                                    random_state=42 + f + 100 * _hit + 10 * _inf,
-                                )
-                                _clf_in.fit(_X_in, _y_in)
-                                del _X_in
-                                _t_in = _extract_hgb_trees(_clf_in, _col_map)
-                                _tr_oof_sc[_inf_va_loc] = _score_hgb_indexed(_clf_in, _t_in, X_f32, X_dyn, tr_idx[_inf_va_loc], n_threads, keep_base=_kb)
-                            if not _in_ok:
-                                break
-                            _tb_new_loc = _best_peak_indices(
-                                np.arange(tr_idx.size, dtype=np.int32),
-                                _tr_oof_sc,
-                                peak_rank[tr_idx],
-                                entity_key[tr_idx],
-                                contiguous=contiguous_entities,
-                            )
-                            _tb_new = tr_idx[_tb_new_loc]
-                            _q_new, _w_new = _fast_mk_qvalues(
-                                _tr_oof_sc[_tb_new_loc], is_target[_tb_new], pair_id[_tb_new], n_decoys_per_target, n_pairs_dense
-                            )
-                            _pos_new = _tb_new[_w_new & is_target[_tb_new] & (_q_new <= 0.01)]
-                            if _pos_new.size < 200:
-                                break
-                            _oof_rounds_done += 1
-                            _tb_cur = _tb_new
-                            _pos_cur = _pos_new
-                            if n_runs == 1 and _pos_cur.size >= 40:
-                                _pp2 = rt_idx_src[_pos_cur]
-                                _rm2 = _fit_dia_rt_model(pair_irt[_pp2], rt_apex[_pos_cur], rt_bounds[0][0], rt_bounds[0][1], pair_rt_feats[_pp2])
-                                if _rm2.valid:
-                                    cur_rt_mods = [_rm2]
-                                    cur_fwhm_meds = [max(1.0, float(np.median(fwhm_scans[_pos_cur])))]
-                                    _fill_dyn(cur_rt_mods, cur_fwhm_meds, target_idx=tr_idx, rt_z_buf=None, repredict=True)
-                            if _prev_pos_set is not None:
-                                _rel_g = (_pos_new.size - _prev_pos_set.size) / max(1, _prev_pos_set.size)
-                                if _rel_g < 0.005:
-                                    break
-                            _prev_pos_set = _pos_new
-                        diag.setdefault("hgb_oof_rounds", []).append(int(_oof_rounds_done))
-                        _neg_c = _tb_cur[~is_target[_tb_cur]]
-                        _neg_fin = _neg_c if max_fit_neg <= 0 else _neg_c[:: max(1, _neg_c.size // max_fit_neg)]
-                        _all_fin = np.concatenate((_pos_cur, _neg_fin)).astype(np.int32)
-                        _y_fin = np.empty(_all_fin.size, dtype=np.float32)
-                        _y_fin[: _pos_cur.size] = 1.0
-                        _y_fin[_pos_cur.size :] = 0.0
-                        _X_fin = _gather_hgb_xy(X_f32, X_dyn, _all_fin, _kb)
-                        clf = _hgb_cls(
-                            max_iter=_best_it,
-                            max_depth=5,
-                            learning_rate=0.05,
-                            min_samples_leaf=40,
-                            l2_regularization=10.0,
-                            early_stopping=False,
-                            random_state=42 + f,
-                        )
-                        clf.fit(_X_fin, _y_fin)
-                        del _X_fin
-                        hgb_trees = _extract_hgb_trees(clf, _col_map)
-                        neg_stat_m = _neg_c[:: max(1, _neg_c.size // 200000)]
-                        if n_runs == 1:
-                            _fill_dyn(cur_rt_mods, cur_fwhm_meds, target_idx=val_idx, rt_z_buf=rt_z_final, repredict=False)
-                        rv_m = _score_hgb_indexed(clf, hgb_trees, X_f32, X_dyn, val_idx, n_threads, keep_base=_kb)
-                        rd_m = _score_hgb_indexed(clf, hgb_trees, X_f32, X_dyn, neg_stat_m, n_threads, keep_base=_kb)
-                    dm_m = float(np.median(rd_m))
-                    dd_m = max(1e-3, 1.4826 * float(np.median(np.abs(rd_m - dm_m))))
-                    sc_hgb = (rv_m - dm_m) / dd_m
-                    raw_lin = ext.score_linear_indexed(X_f32, X_dyn, val_idx, mu_final, inv_sd_final, theta_final, n_threads)
-                    sc_lin = (raw_lin - d_med_final) / d_mad_final
-                    # Blend HGB (nonlinear interactions) with IRLS (smooth tail extrapolation)
-                    sc_val = 0.8 * sc_hgb + 0.2 * sc_lin
-                    diag["nonlinear_backend"] = "hgb+irls"
-                else:
-                    mlp_h = 48
-                    neg_mlp = neg_idx[:: max(1, neg_idx.size // 240000)]
-                    mlp_nw = float(neg_idx.size) / float(neg_mlp.size)
-                    mlp_all = np.concatenate((pos_idx, neg_mlp)).astype(np.int32)
-                    mlp_y = np.empty(mlp_all.size, dtype=np.float32)
-                    mlp_y[: pos_idx.size] = 1.0
-                    mlp_y[pos_idx.size :] = 0.0
-                    mg = gid_src[mlp_all].astype(np.uint64)
-                    ih_m = (((mg * np.uint64(0x94D049BB133111EB)) >> np.uint64(32)) % np.uint64(5)).astype(np.int32)
-                    ens_acc = np.zeros(val_idx.size, dtype=np.float64)
-                    n_ens = 0
-                    for s_i, seed_v in enumerate((101, 202, 303)):
-                        iv = ih_m == (s_i % 5)
-                        it_m = ~iv
-                        if int(mlp_y[iv].sum()) < 20 or int((1.0 - mlp_y[iv]).sum()) < 50:
+                _n_pos_nl = int(pos_idx.size)
+                _n_neg_nl = int(neg_nl.size)
+                _neg_step = max(1, _n_neg_nl // 80000)
+                _es_idx = np.concatenate((pos_idx, neg_nl[::_neg_step])).astype(np.int32)
+                _mg_h = gid_src[_es_idx].astype(np.uint64)
+                _iv_h = (((_mg_h * np.uint64(0x94D049BB133111EB)) >> np.uint64(32)) % np.uint64(5)) == np.uint64(0)
+                _it_h = ~_iv_h
+                _y_es = np.empty(_es_idx.size, dtype=np.float32)
+                _y_es[:_n_pos_nl] = 1.0
+                _y_es[_n_pos_nl:] = 0.0
+                _use_es = (
+                    int(_y_es[_iv_h].sum()) >= 20
+                    and int((1.0 - _y_es[_iv_h]).sum()) >= 50
+                    and int(_y_es[_it_h].sum()) >= 50
+                )
+                _kb = _hgb_unique_base_cols(X_f32)
+                _cmap = np.ascontiguousarray(
+                    np.concatenate((_kb.astype(np.int32), np.arange(d_base, d_base + d_dyn, dtype=np.int32)))
+                    if _kb is not None
+                    else np.arange(d_base + d_dyn, dtype=np.int32),
+                    dtype=np.int32,
+                )
+                _best_it = 200
+                if _use_es:
+                    _it_idx = np.ascontiguousarray(_es_idx[_it_h], dtype=np.int32)
+                    _y_it = np.ascontiguousarray(_y_es[_it_h], dtype=np.float32)
+                    _iv_idx = np.ascontiguousarray(_es_idx[_iv_h], dtype=np.int32)
+                    _y_iv = np.ascontiguousarray(_y_es[_iv_h], dtype=np.float32)
+                    _best_it = int(ext.fit_hgb_early_stop_indexed_cpp(
+                        X_f32, X_dyn, _it_idx, _y_it, _iv_idx, _y_iv, _cmap,
+                        50, 600, 0.05, 10.0, 5, 31, 40, int(42 + f), int(n_threads),
+                    ))
+                diag.setdefault("hgb_selected_iters", []).append(int(_best_it))
+                if _best_it >= 600:
+                    diag["hgb_cap_hit"] = True
+                # Strictly inner 2-fold I/L-family-grouped OOF peak re-picking and RT refit inside tr_idx:
+                # val_idx never enters tr_idx, and every target + paired decoys stay in the same inner half.
+                _pos_cur = pos_idx
+                _tb_cur = tr_best
+                _prev_pos_set = None
+                _salt_f = np.uint64(0x9E3779B97F4A7C15 ^ (0x517CC1B727220A95 + np.uint64(f)))
+                _tr_h_map = ((gid_src[tr_idx].astype(np.uint64) * _salt_f) >> np.uint64(33)) & np.uint64(1)
+                _tr_oof_sc = np.full(tr_idx.size, -1e9, dtype=np.float64)
+                _in_iters = max(100, _best_it // 4)
+                _oof_rounds_done = 0
+                for _hit in range(1, 5):
+                    _in_ok = True
+                    for _inf in (0, 1):
+                        _inf_va_loc = np.flatnonzero(_tr_h_map == _inf).astype(np.int32)
+                        if _inf_va_loc.size == 0:
                             continue
-                        th_in, _, _ = ext.fit_l2_logistic_irls_indexed(
-                            X_f32, X_dyn, mlp_all[it_m], mlp_y[it_m], mu_final, inv_sd_final,
-                            best_lam_final, theta_final, 8, n_threads, mlp_nw,
+                        _inf_tr_p_m = (((gid_src[_pos_cur].astype(np.uint64) * _salt_f) >> np.uint64(33)) & np.uint64(1)) != _inf
+                        _inf_tr_n_m = (((gid_src[_tb_cur].astype(np.uint64) * _salt_f) >> np.uint64(33)) & np.uint64(1)) != _inf
+                        _p_in = _pos_cur[_inf_tr_p_m]
+                        _neg_c = _tb_cur[_inf_tr_n_m & (~is_target[_tb_cur])]
+                        if _p_in.size < 100 or _neg_c.size < 250:
+                            _in_ok = False
+                            break
+                        _n_in = _neg_c if max_fit_neg <= 0 else _neg_c[:: max(1, _neg_c.size // max_fit_neg)]
+                        _all_in = np.ascontiguousarray(np.concatenate((_p_in, _n_in)), dtype=np.int32)
+                        _y_in = np.empty(_all_in.size, dtype=np.float32)
+                        _y_in[: _p_in.size] = 1.0
+                        _y_in[_p_in.size :] = 0.0
+                        _t_in = ext.fit_hgb_indexed_cpp(
+                            X_f32, X_dyn, _all_in, _y_in, _cmap,
+                            int(_in_iters), 0.20, 10.0, 5, 31, 40,
+                            int(42 + f + 100 * _hit + 10 * _inf), int(n_threads),
                         )
-                        pm, bvl, best_vl, bep = ext.fit_resmlp_indexed(
-                            X_f32, X_dyn, mlp_all[it_m], mlp_y[it_m], mlp_all[iv], mlp_y[iv],
-                            mu_final, inv_sd_final, th_in,
-                            mlp_h, mlp_nw, 0.008, 0.015, 40, 5, int(seed_v + 17 * f), n_threads,
-                        )
-                        if bep > 0 and best_vl < bvl:
-                            rv_m = ext.score_resmlp_indexed(X_f32, X_dyn, val_idx, mu_final, inv_sd_final, pm, mlp_h, n_threads)
-                            rd_m = ext.score_resmlp_indexed(X_f32, X_dyn, neg_stat_m, mu_final, inv_sd_final, pm, mlp_h, n_threads)
-                        else:
-                            rv_m = ext.score_linear_indexed(X_f32, X_dyn, val_idx, mu_final, inv_sd_final, th_in, n_threads)
-                            rd_m = ext.score_linear_indexed(X_f32, X_dyn, neg_stat_m, mu_final, inv_sd_final, th_in, n_threads)
-                        dm_m = float(np.median(rd_m))
-                        dd_m = max(1e-3, 1.4826 * float(np.median(np.abs(rd_m - dm_m))))
-                        ens_acc += (rv_m - dm_m) / dd_m
-                        n_ens += 1
-                    if n_ens > 0:
-                        sc_val = ens_acc / float(n_ens)
-                        diag["nonlinear_backend"] = "resmlp"
+                        _tr_oof_sc[_inf_va_loc] = _score_hgb_indexed(None, _t_in, X_f32, X_dyn, tr_idx[_inf_va_loc], n_threads, keep_base=_kb)
+                    if not _in_ok:
+                        break
+                    _tb_new_loc = _best_peak_indices(
+                        np.arange(tr_idx.size, dtype=np.int32),
+                        _tr_oof_sc,
+                        peak_rank[tr_idx],
+                        entity_key[tr_idx],
+                        contiguous=contiguous_entities,
+                    )
+                    _tb_new = tr_idx[_tb_new_loc]
+                    _q_new, _w_new = _fast_mk_qvalues(
+                        _tr_oof_sc[_tb_new_loc], is_target[_tb_new], pair_id[_tb_new], n_decoys_per_target, n_pairs_dense
+                    )
+                    _pos_new = _tb_new[_w_new & is_target[_tb_new] & (_q_new <= 0.01)]
+                    if _pos_new.size < 200:
+                        break
+                    _oof_rounds_done += 1
+                    _tb_cur = _tb_new
+                    _pos_cur = _pos_new
+                    if n_runs == 1 and _pos_cur.size >= 40:
+                        _pp2 = rt_idx_src[_pos_cur]
+                        _rm2 = _fit_dia_rt_model(pair_irt[_pp2], rt_apex[_pos_cur], rt_bounds[0][0], rt_bounds[0][1], pair_rt_feats[_pp2])
+                        if _rm2.valid:
+                            cur_rt_mods = [_rm2]
+                            cur_fwhm_meds = [max(1.0, float(np.median(fwhm_scans[_pos_cur])))]
+                            _fill_dyn(cur_rt_mods, cur_fwhm_meds, target_idx=tr_idx, rt_z_buf=None, repredict=True)
+                    if _prev_pos_set is not None:
+                        _rel_g = (_pos_new.size - _prev_pos_set.size) / max(1, _prev_pos_set.size)
+                        if _rel_g < 0.005:
+                            break
+                    _prev_pos_set = _pos_new
+                diag.setdefault("hgb_oof_rounds", []).append(int(_oof_rounds_done))
+                _neg_c = _tb_cur[~is_target[_tb_cur]]
+                _neg_fin = _neg_c if max_fit_neg <= 0 else _neg_c[:: max(1, _neg_c.size // max_fit_neg)]
+                _all_fin = np.ascontiguousarray(np.concatenate((_pos_cur, _neg_fin)), dtype=np.int32)
+                _y_fin = np.empty(_all_fin.size, dtype=np.float32)
+                _y_fin[: _pos_cur.size] = 1.0
+                _y_fin[_pos_cur.size :] = 0.0
+                hgb_trees = ext.fit_hgb_indexed_cpp(
+                    X_f32, X_dyn, _all_fin, _y_fin, _cmap,
+                    int(_best_it), 0.05, 10.0, 5, 31, 40, int(42 + f), int(n_threads),
+                )
+                neg_stat_m = _neg_c[:: max(1, _neg_c.size // 200000)]
+                if n_runs == 1:
+                    _fill_dyn(cur_rt_mods, cur_fwhm_meds, target_idx=val_idx, rt_z_buf=rt_z_final, repredict=False)
+                rv_m = _score_hgb_indexed(None, hgb_trees, X_f32, X_dyn, val_idx, n_threads, keep_base=_kb)
+                rd_m = _score_hgb_indexed(None, hgb_trees, X_f32, X_dyn, neg_stat_m, n_threads, keep_base=_kb)
+                dm_m = float(np.median(rd_m))
+                dd_m = max(1e-3, 1.4826 * float(np.median(np.abs(rd_m - dm_m))))
+                sc_hgb = (rv_m - dm_m) / dd_m
+                raw_lin = ext.score_linear_indexed(X_f32, X_dyn, val_idx, mu_final, inv_sd_final, theta_final, n_threads)
+                sc_lin = (raw_lin - d_med_final) / d_mad_final
+                # Blend HGB (nonlinear interactions) with IRLS (smooth tail extrapolation)
+                sc_val = 0.8 * sc_hgb + 0.2 * sc_lin
+                diag["nonlinear_backend"] = "hgb+irls"
+                diag["hgb_backend"] = "cpp20_flat"
+                diag["rescorer_backend"] = "hgb+lin"
             if sc_val is None:
                 raw_val = ext.score_linear_indexed(X_f32, X_dyn, val_idx, mu_final, inv_sd_final, theta_final, n_threads)
                 sc_val = (raw_val - d_med_final) / d_mad_final
+                if diag.get("rescorer_backend") == "base":
+                    diag["rescorer_backend"] = "lin"
             tmp_scores[val_idx] = sc_val
             vb_idx = _best_peak_indices(val_idx, tmp_scores, peak_rank, entity_key, contiguous=contiguous_entities)
             v_pos = np.searchsorted(val_idx, vb_idx)
@@ -2070,7 +2186,7 @@ def _run_dia_symmetric_mbr(
     - Computes leave-one-run-out inverse-variance-weighted aligned RT predictions and reloads each run once to
       extract narrow-window Pass-3 features & fragment areas on ONLY the candidate set.
     - Accumulates fixed-width (R-independent) cross-run summary statistics and scores with strictly
-      I/L-peptide-grouped 3-fold CV HGB (evaluated via deterministic C++ tree kernel; IRLS fallback).
+      I/L-peptide-grouped 3-fold CV HGB (evaluated via deterministic C++20 HistGBDT kernel).
     """
     t_mbr = time.perf_counter()
     n_runs = len(dia_runs)
@@ -2390,18 +2506,6 @@ def _run_dia_symmetric_mbr(
     folds = (((pair_cv_gid[pid_cand] * np.uint64(0x9E3779B97F4A7C15)) >> np.uint64(32)) % np.uint64(3)).astype(np.int32)
     gmax = G_s[:, 0].astype(np.float64)
     oof = np.zeros(n_cand, dtype=np.float64)
-    _hgb_cls = None
-    try:
-        from sklearn.ensemble import HistGradientBoostingClassifier as _hgb_cls  # type: ignore
-    except ImportError:
-        _hgb_cls = None
-    from contextlib import nullcontext
-    try:
-        from threadpoolctl import threadpool_limits as _tp_lim  # type: ignore
-        _ctx = _tp_lim(limits=n_threads)
-    except ImportError:
-        _ctx = nullcontext()
-
     empty_dyn = np.empty((n_cand, 0), dtype=np.float32)
     ok_cv = True
     for f in range(3):
@@ -2420,26 +2524,13 @@ def _run_dia_symmetric_mbr(
         y_f = np.empty(fit_i.size, dtype=np.float32)
         y_f[: pos.size] = 1.0
         y_f[pos.size :] = 0.0
-        if _hgb_cls is not None:
-            clf = _hgb_cls(
-                max_iter=250, max_depth=5, learning_rate=0.05,
-                min_samples_leaf=40, l2_regularization=20.0,
-                early_stopping=False, random_state=42 + f,
-            )
-            with _ctx:
-                clf.fit(X_joint[fit_i], y_f)
-                trees = _extract_hgb_trees(clf)
-                rv = _score_hgb_indexed(clf, trees, X_joint, empty_dyn, vi, n_threads)
-                rd = _score_hgb_indexed(clf, trees, X_joint, empty_dyn, neg, n_threads)
-        else:
-            mu = np.mean(X_joint[ti], axis=0, dtype=np.float64)
-            sd = np.std(X_joint[ti], axis=0, dtype=np.float64)
-            with np.errstate(divide="ignore", invalid="ignore"):
-                inv_sd = np.ascontiguousarray(np.where(sd > 1e-8, 1.0 / sd, 0.0), dtype=np.float64)
-            th0 = np.zeros(X_joint.shape[1] + 1, dtype=np.float64)
-            th, _, _ = ext.fit_l2_logistic_irls_indexed(X_joint, empty_dyn, fit_i, y_f, mu, inv_sd, 50.0, th0, 50, n_threads, 1.0)
-            rv = ext.score_linear_indexed(X_joint, empty_dyn, vi, mu, inv_sd, th, n_threads)
-            rd = ext.score_linear_indexed(X_joint, empty_dyn, neg, mu, inv_sd, th, n_threads)
+        _j_cmap = np.arange(X_joint.shape[1], dtype=np.int32)
+        trees = ext.fit_hgb_indexed_cpp(
+            X_joint, empty_dyn, fit_i, y_f, _j_cmap,
+            250, 0.05, 20.0, 5, 31, 40, int(42 + f), int(n_threads),
+        )
+        rv = _score_hgb_indexed(None, trees, X_joint, empty_dyn, vi, n_threads)
+        rd = _score_hgb_indexed(None, trees, X_joint, empty_dyn, neg, n_threads)
         dm_v = float(np.median(rd))
         dd_v = max(1e-3, 1.4826 * float(np.median(np.abs(rd - dm_v))))
         oof[vi] = (rv - dm_v) / dd_v
@@ -2587,10 +2678,23 @@ def _search_dia_pipeline(
         rt_max_v = float(rts.max()) if rts.size else 1.0
         offs_a = np.asarray(meta["offsets"])
         med_ms2_peaks = float(np.median(offs_a[ms2_scans + 1] - offs_a[ms2_scans])) if ms2_scans.size else 100.0
-        # Dimensionless Student-t(df=4) signal vs Poisson-density background tolerance multiplier:
-        # tau* = 2 * sigma * sqrt((rho_ref / rho)^0.4); sparse spectra tolerate wider tails,
-        # while hyper-dense wide-window spectra stay tighter to reject chimeric interferences.
-        ms2_rho_mult = float(np.clip(2.0 * np.sqrt((2.5e5 / max(50.0, med_ms2_peaks)) ** 0.4), 4.5, 9.0))
+        # Exact Student-t(df=4) peak density p_t4(0) = 3/8 vs empirical Poisson MS2 peak density lambda_ppm:
+        # f_t4(tau; sig) = (3/(8*sig)) * (1 + (tau/(2*sig))^2)^(-5/2) = lambda_ppm
+        #   => tau* / sig = 2 * sqrt((3 / (8 * sig * lambda_ppm))^(2/5) - 1)
+        _samp_mzs = []
+        if ms2_scans.size:
+            _step_s = max(1, int(ms2_scans.size) // 256)
+            for _si in ms2_scans[::_step_s]:
+                _smz, _ = run.spectrum_peaks(int(_si))
+                if _smz.size:
+                    _samp_mzs.append(_smz)
+        if _samp_mzs:
+            _all_smz = np.concatenate(_samp_mzs)
+            _mz_lo, _mz_hi = float(np.percentile(_all_smz, 1)), float(np.percentile(_all_smz, 99))
+            _mz_span_ppm = 1e6 * math.log(max(_mz_hi, _mz_lo + 1.0) / max(_mz_lo, 50.0))
+        else:
+            _mz_span_ppm = 1e6 * math.log(1800.0 / 150.0)
+        ms2_lambda_ppm = (0.98 * max(1.0, med_ms2_peaks)) / max(1e5, _mz_span_ppm)
 
         # Group MS2 scans into deterministic isolation windows (0.1 Da key)
         lo_a = np.asarray(meta["iso_lower"])[ms2_scans]
@@ -2748,7 +2852,8 @@ def _search_dia_pipeline(
                 if tol_used >= 20.0 and fp.size >= 40:
                     ms2_sig_wide = max(ms2_sig_wide, sig_ind)
                 ms2_sig = max(1.8, sig_ind, ms2_sig_wide)
-                ms2_tol = float(np.clip(ms2_rho_mult * ms2_sig, 8.5, 35.0))
+                _tau_s = 2.0 * math.sqrt(max(0.0, (0.375 / max(1e-12, ms2_sig * ms2_lambda_ppm)) ** 0.4 - 1.0))
+                ms2_tol = float(np.clip(_tau_s * ms2_sig, 8.5, 35.0))
             mp = h_c["ms1_ppm"][anch_c].astype(np.float64)
             mp = mp[np.isfinite(mp) & (h_c["ms1_area"][anch_c] > 0.0)]
             if mp.size >= 15:
@@ -2774,7 +2879,7 @@ def _search_dia_pipeline(
             (110000, 16.0, 10.0, 1.8, 5.5, False),
         )
         for c_rd, (n_cal_tgt, def_ms2, def_ms1, def_sig, n_sig_rt, sh_inv) in enumerate(cal_schedule):
-            if c_rd == 2 and (n_anch < 40 or not rt_mod.valid or n_anch >= 1000):
+            if c_rd == 2 and n_anch >= 1000:
                 break
             if n_pairs_u == 0:
                 break
@@ -2896,11 +3001,15 @@ def _search_dia_pipeline(
             _sc_coel2 = None
             _drp_coel2 = None
             if _icc2 >= 0 and _icp2 >= 0 and n_peaks_r > 0:
-                _sc_coel2 = (
+                _sc_c2_raw = (
                     h2["X_base"][:, _icc2].astype(np.float64)
                     * h2["X_base"][:, _icp2].astype(np.float64)
-                    - 0.1 * np.minimum(rt_z2, 12.0)
                 )
+                _rt_w_c2 = 1.5 * (
+                    robust_mad(_sc_c2_raw, floor=1e-4)
+                    / robust_mad(h2["rank_score"].astype(np.float64), floor=0.1)
+                )
+                _sc_coel2 = _sc_c2_raw - _rt_w_c2 * np.minimum(rt_z2, 12.0)
                 _drp_coel2 = _delta_rank_peak_contiguous(_sc_coel2, ek2)
             pass2_seed_info = {"mode": "dual_union_infold"}
             drp2 = _delta_rank_peak_contiguous(base_s2, ek2)
@@ -3011,6 +3120,7 @@ def _search_dia_pipeline(
                 req_j = {
                     "run_id": run_id,
                     "prec_idx": pi_v,
+                    "prec_mz": float(library.precursor_mz[pi_v]),
                     "spec_idx": s_ap,
                     "scan_num": int(scan_nums_r[s_ap]),
                     "sequence": seq_v,
@@ -3034,12 +3144,48 @@ def _search_dia_pipeline(
                 m_reqs_d = [it[2] for it in items_p if it[3] <= q_anch_d]
                 if len(m_reqs_d) < 20:
                     m_reqs_d = [it[2] for it in items_p if it[3] <= max(q_anch_d, 0.05)]
+                # Chromatographic XIC co-elution weighting across calibrated apex window (isomer-blind!)
+                _hw_ptm = max(2, min(5, int(math.ceil(2.0 * max(1.0, float(sigma_sc))))))
+                _win_sc_l = [w_sc.astype(np.int32).tolist() for _, _, w_sc, _ in strips]
+                _win_sc_sets = [set(ws) for ws in _win_sc_l]
+                _req_widx: list[int] = []
+                for _rq in reqs_d:
+                    _pmz_q = float(_rq["prec_mz"])
+                    _sp_q = int(_rq["spec_idx"])
+                    _w_best = -1
+                    _best_mid = 1e18
+                    for _wi_q, (_wlo_q, _whi_q, _, _) in enumerate(strips):
+                        if float(_wlo_q) <= _pmz_q <= float(_whi_q) and _sp_q in _win_sc_sets[_wi_q]:
+                            _d_mid = abs(_pmz_q - 0.5 * (float(_wlo_q) + float(_whi_q)))
+                            if _d_mid < _best_mid:
+                                _best_mid = _d_mid
+                                _w_best = _wi_q
+                    _req_widx.append(_w_best)
+                _xic_run = ext.build_xic_filtered_dia_ptm_run(
+                    run,
+                    [int(r["spec_idx"]) for r in reqs_d],
+                    [str(r["sequence"]) for r in reqs_d],
+                    [int(r["charge"]) for r in reqs_d],
+                    [int(r["k_phospho"]) for r in reqs_d],
+                    [[int(x) for x in r["fixed_var_pos"]] for r in reqs_d],
+                    [[float(x) for x in r["fixed_var_mass"]] for r in reqs_d],
+                    _req_widx,
+                    _win_sc_l,
+                    float(ms2_tol), float(ms2_shift), int(_hw_ptm),
+                    bool(pala_req), bool(carbam_req), int(n_threads),
+                )
+                _reqs_xic = [dict(r, spec_idx=i) for i, r in enumerate(reqs_d)]
+                _m_set = {id(r) for r in m_reqs_d}
+                _m_reqs_xic = [_reqs_xic[i] for i, r in enumerate(reqs_d) if id(r) in _m_set]
                 raw_ptm_r = score_phospho_psms_raw(
-                    ext, run, reqs_d, float(ms2_tol), 0.0015,
+                    ext, _xic_run, _reqs_xic, float(ms2_tol), 0.0015,
                     float(ms2_shift), 0.0,
                     include_pala_decoy=pala_req, static_carbam_c=carbam_req,
-                    model_psms=m_reqs_d,
+                    model_psms=_m_reqs_xic,
                 )
+                for _pr_item in raw_ptm_r:
+                    _req_pos = int(_pr_item["row"]["spec_idx"])
+                    _pr_item["row"]["spec_idx"] = int(reqs_d[_req_pos]["spec_idx"])
         dia_runs.append({
             "fp": run_fp, "name": p.name, "path_str": str(p), "path": p, "fp_h": run_fp_h, "run_id": run_id,
             "win": win_part_r, "rdiag": rdiag_r, "meta": meta_entry, "cal": cal_entry, "ptm": raw_ptm_r,
@@ -3303,7 +3449,18 @@ def _search_dia_pipeline(
 
     ptm_beta = 1.0
     if ptm_rows_dia:
-        key_q_d = dict(zip(zip(ridx_c.tolist(), pidx_c.tolist()), zip(prec_q.tolist(), global_scores.tolist())))
+        # Fu & Qian (2014) subgroup Multi-Knockoff+ FDR on phospho-bearing DIA precursors
+        _ph_pids = np.fromiter(pair_phos_info.keys(), dtype=np.int64, count=len(pair_phos_info))
+        _pid_d = np.asarray(precs_dict["pair_id"], dtype=np.int64)
+        _ph_m_d = np.isin(_pid_d, _ph_pids)
+        if bool(np.any(_ph_m_d)):
+            _q_ph_d, _ = collapse_and_fdr(
+                global_scores[_ph_m_d], ist_c[_ph_m_d], _pid_d[_ph_m_d], pidx_c[_ph_m_d].astype(np.int64), m
+            )
+            _q_eff_d = np.maximum(prec_q[_ph_m_d], _q_ph_d)
+            key_q_d = dict(zip(zip(ridx_c[_ph_m_d].tolist(), pidx_c[_ph_m_d].tolist()), zip(_q_eff_d.tolist(), global_scores[_ph_m_d].tolist())))
+        else:
+            key_q_d = {}
         for rec in ptm_rows_dia:
             sq_v, sc_v = key_q_d.get((rec["row"]["_canon_ri"], rec["row"]["prec_idx"]), (1.0, 0.0))
             rec["row"]["spectrum_q"] = float(sq_v)
@@ -3449,7 +3606,7 @@ def _quantify_dia_proteins(
 
 _EMPTY_PSM_COLS = ["run_id", "scan_num", "sequence", "charge", "score", "spectrum_q", "peptide_q", "protein_q", "is_target", "decoy_rank", "proteins"]
 _EMPTY_DIA_PSM_COLS = ["run_id", "run_idx", "prec_idx", "pair_id", "sequence", "mod_sequence", "charge", "rt_apex", "score", "precursor_q", "run_precursor_q", "spectrum_q", "peptide_q", "protein_q", "run_protein_q", "is_target", "decoy_rank", "proteins", "protein_group"]
-_EMPTY_PEP_COLS = ["run_id", "sequence", "score", "peptide_q", "is_target", "decoy_rank", "proteins"]
+_EMPTY_PEP_COLS = ["run_id", "sequence", "score", "peptide_q", "protein_q", "run_protein_q", "is_target", "decoy_rank", "proteins"]
 _EMPTY_PROT_COLS = ["group_id", "protein_group", "leading_protein", "is_target", "decoy_rank", "score", "protein_q", "is_picked_winner", "n_peptides", "n_razor_peptides"]
 _EMPTY_PTM_COLS = ["run_id", "scan_num", "sequence", "localized_sites_1based", "localized_residues", "site_prob", "n_isomers", "is_target", "is_pala_decoy", "spectrum_q", "lflr", "global_flr", "passes_flr", "beta"]
 _EMPTY_META_COLS = ["run_id", "file", "mode", "n_spectra"]
@@ -3474,9 +3631,12 @@ def _normalize_design(design: pd.DataFrame | str | Path | None) -> pd.DataFrame 
     if (
         pd.api.types.is_bool_dtype(check_col)
         or pd.api.types.is_float_dtype(check_col)
-        or (check_col.dtype == object and any(isinstance(v, (bool, np.bool_, float, np.floating)) for v in check_col))
+        or pd.api.types.is_complex_dtype(check_col)
+        or pd.api.types.is_datetime64_any_dtype(check_col)
+        or pd.api.types.is_timedelta64_dtype(check_col)
+        or (check_col.dtype == object and any(isinstance(v, (bool, np.bool_, float, np.floating, complex, np.complexfloating, pd.Timestamp, pd.Timedelta)) for v in check_col))
     ):
-        raise ValueError("Design table 'run_id' must be string or integer dtype, not float or bool")
+        raise ValueError("Design table 'run_id' must be string or integer dtype, not float or bool (or complex, datetime, timedelta)")
     df["run_id"] = rcol.astype(str)
     if (df["run_id"].str.strip() == "").any():
         raise ValueError("Design table contains empty or whitespace-only 'run_id' entries")
@@ -3530,6 +3690,7 @@ def search(
     *,
     library: str | Path | SpectralLibrary | None = None,
     modifications: Sequence[str] | None = None,
+    enzyme: str = "trypsin",
     design: pd.DataFrame | str | Path | None = None,
     fdr: float = 0.01,
     flr: float = 0.01,
@@ -3571,9 +3732,20 @@ def search(
         m0 = first_run.metadata()
         mode = detect_acquisition_mode(m0)
 
-    ox_m, phos, pala, carbam = _parse_modifications(modifications)
+    enz_name, enz_code, _, _, _ = _parse_enzyme(enzyme)
+    ox_m, phos, pala, carbam, cvar_mods, cstat_mods, tmt_kit = _parse_modifications_ext(modifications)
     if mode == "dia":
+        if enz_code != 0:
+            raise ValueError(
+                f"enzyme={enz_name!r} is supported only in DDA mode; DIA spectral libraries carry pre-digested precursors."
+            )
+        if cvar_mods or cstat_mods or tmt_kit is not None:
+            raise ValueError(
+                "Custom modifications and TMT kits are supported only in DDA mode; pass modified precursors in the DIA spectral library."
+            )
         if isinstance(library, SpectralLibrary):
+            if int(library.n_decoys_per_target) != _N_DECOYS_PER_TARGET:
+                raise ValueError(f"SpectralLibrary must have n_decoys_per_target={_N_DECOYS_PER_TARGET}, got {library.n_decoys_per_target}")
             lib_obj = library
         elif library is not None:
             lib_obj = load_tsv_library(library, n_decoys_per_target=_N_DECOYS_PER_TARGET, n_threads=n_threads)
@@ -3593,4 +3765,7 @@ def search(
         )
 
     assert fasta_path is not None
-    return _search_dda_pipeline(paths, fasta_path, ox_m, phos, pala, carbam, fdr, flr, n_threads, design_df, first_run=first_run)
+    return _search_dda_pipeline(
+        paths, fasta_path, ox_m, phos, pala, carbam, fdr, flr, n_threads, design_df,
+        first_run=first_run, custom_var_mods=cvar_mods, custom_static_mods=cstat_mods, tmt_kit=tmt_kit, enzyme=enzyme,
+    )

@@ -110,6 +110,7 @@ struct Peptidoform {
     uint8_t missed = 0;
     double  neutral_mass = 0.0;
 };
+static_assert(sizeof(Peptidoform) == 32, "Peptidoform must stay 32 bytes");
 
 inline double mod_type_mass(uint8_t code) {
     switch (code) {
@@ -138,14 +139,6 @@ inline double compute_neutral_mass(
 
 // Compute analytical hydrophobicity iRT proxy (Kyte-Doolittle + length + basicity, dimensionless)
 inline double analytical_irt(const std::string& seq) {
-    static const std::array<double, 128> kd = []() {
-        std::array<double, 128> t{};
-        t['I'] = 4.5; t['V'] = 4.2; t['L'] = 3.8; t['F'] = 2.8; t['C'] = 2.5;
-        t['M'] = 1.9; t['A'] = 1.8; t['G'] = -0.4; t['T'] = -0.7; t['S'] = -0.8;
-        t['W'] = -0.9; t['Y'] = -1.3; t['P'] = -1.6; t['H'] = -3.2; t['E'] = -3.5;
-        t['Q'] = -3.5; t['D'] = -3.5; t['N'] = -3.5; t['K'] = -3.9; t['R'] = -4.5;
-        return t;
-    }();
     // SSRCalc-like retention coefficients (Krokhin 2006 / retention scale for RP-C18)
     static const std::array<double, 128> rc = []() {
         std::array<double, 128> t{};
@@ -155,7 +148,6 @@ inline double analytical_irt(const std::string& seq) {
         t['G'] = -0.9; t['N'] = -1.2; t['R'] = -1.3; t['H'] = -1.3; t['K'] = -1.9;
         return t;
     }();
-    (void)kd;
     const size_t n = seq.size();
     if (n == 0) return 0.0;
     double s = 0.0;
@@ -200,6 +192,15 @@ struct DigestDB {
     std::vector<std::string> target_peps_il;
     int32_t n_pairs = 0;
     int32_t n_decoys_per_target = 1;
+    std::array<double, 128> aa_table = aa_mass_table(true);
+    double static_nterm_mass = 0.0;
+    double static_cterm_mass = 0.0;
+    std::array<double, 256> var_mod_mass = []() {
+        std::array<double, 256> m{};
+        m[1] = MASS_OX_M; m[2] = MASS_PHOSPHO; m[3] = MASS_PHOSPHO;
+        return m;
+    }();
+    bool has_neg_mod = false;
 
     inline size_t n_sequences() const {
         return seq_off.empty() ? 0 : (seq_off.size() - 1);
@@ -303,12 +304,19 @@ inline bool generate_paired_decoys_fast(
     const std::string& seq,
     int m,
     const FlatILSet& forbidden,
-    char* out_flat
+    char* out_flat,
+    bool fix_nterm = false,
+    bool fix_cterm = false,
+    int enzyme_code = 0
 ) {
     const size_t n = seq.size();
     if (n < 3 || m <= 0) return false;
-    bool keep_cterm = (seq.back() == 'K' || seq.back() == 'R');
+    const char cb = seq.back();
+    bool enz_cterm = (enzyme_code != 0) ? true : (cb == 'K' || cb == 'R');
+    bool keep_cterm = fix_cterm || enz_cterm;
+    size_t start = fix_nterm ? 1 : 0;
     size_t end = keep_cterm ? (n - 1) : n;
+    if (end <= start + 1) return false;
 
     char seq_il_buf[128];
     char cand_buf[128];
@@ -348,8 +356,8 @@ inline bool generate_paired_decoys_fast(
         bool placed = false;
         for (int attempt = 0; attempt < 32; ++attempt) {
             std::memcpy(cand, seq.data(), n);
-            for (size_t i = end - 1; i > 0; --i) {
-                size_t j = static_cast<size_t>(splitmix64(seed) % (i + 1));
+            for (size_t i = end - 1; i > start; --i) {
+                size_t j = start + static_cast<size_t>(splitmix64(seed) % (i - start + 1));
                 std::swap(cand[i], cand[j]);
             }
             normalize_il_buf(cand, n, cand_il);
@@ -389,11 +397,50 @@ inline DigestDB build_digest_db(
     bool var_pala,
     int max_var_mods,
     bool static_carbam_c,
-    int n_threads = 0
+    int n_threads = 0,
+    const std::vector<std::tuple<int, std::string, double>>& custom_var_mods = {},
+    const std::vector<std::pair<std::string, double>>& custom_static_mods = {},
+    int enzyme_code = 0
 ) {
-    const auto& aa = aa_mass_table(static_carbam_c);
     DigestDB db;
     db.n_decoys_per_target = n_decoys_per_target;
+    db.aa_table = aa_mass_table(static_carbam_c);
+    for (const auto& sm : custom_static_mods) {
+        const std::string& tgt = sm.first;
+        const double dm = sm.second;
+        if (tgt == "N-term" || tgt == "nterm") {
+            db.static_nterm_mass += dm;
+            if (db.static_nterm_mass < 0.0) db.has_neg_mod = true;
+        } else if (tgt == "C-term" || tgt == "cterm") {
+            db.static_cterm_mass += dm;
+            if (db.static_cterm_mass < 0.0) db.has_neg_mod = true;
+        } else {
+            for (unsigned char c : tgt) {
+                if (c < 128 && db.aa_table[c] > 0.0) {
+                    db.aa_table[c] += dm;
+                    if (db.aa_table[c] <= 0.0) db.has_neg_mod = true;
+                }
+            }
+        }
+    }
+    struct CustomVarSpec { uint8_t code; int site; uint8_t res_mask[128]; double mass; };
+    std::vector<CustomVarSpec> cvar;
+    cvar.reserve(custom_var_mods.size());
+    for (size_t i = 0; i < custom_var_mods.size() && i < 250; ++i) {
+        CustomVarSpec sp{};
+        sp.code = static_cast<uint8_t>(4 + i);
+        sp.site = std::get<0>(custom_var_mods[i]);
+        sp.mass = std::get<2>(custom_var_mods[i]);
+        const auto& rstr = std::get<1>(custom_var_mods[i]);
+        if (rstr.empty()) sp.res_mask[0] = 1;
+        for (unsigned char c : rstr) {
+            if (c < 128) sp.res_mask[c] = 1;
+        }
+        db.var_mod_mass[sp.code] = sp.mass;
+        if (sp.mass < 0.0) db.has_neg_mod = true;
+        cvar.push_back(sp);
+    }
+    const auto& aa = db.aa_table;
 
 #ifdef _OPENMP
     int nt = n_threads > 0 ? n_threads : omp_get_max_threads();
@@ -444,13 +491,6 @@ inline DigestDB build_digest_db(
             const std::string& seq = prot_seqs[order[static_cast<size_t>(pid)]];
             const size_t n = seq.size();
             if (n < static_cast<size_t>(min_len)) continue;
-            cuts.clear();
-            cuts.push_back(0);
-            for (size_t i = 0; i + 1 < n; ++i) {
-                char c = seq[i];
-                if ((c == 'K' || c == 'R') && seq[i + 1] != 'P') cuts.push_back(i + 1);
-            }
-            cuts.push_back(n);
             auto add_occ = [&](size_t s0, size_t s1, uint8_t mc) {
                 size_t len = s1 - s0;
                 if (len < static_cast<size_t>(min_len) || len > static_cast<size_t>(max_len) || len > 65535) return;
@@ -462,18 +502,54 @@ inline DigestDB build_digest_db(
                 size_t sh = static_cast<size_t>((h >> 24) & (N_SHARDS - 1));
                 my_shards[sh].push_back(RawOcc{h, pid, static_cast<uint32_t>(s0), static_cast<uint16_t>(len), mc});
             };
-            for (size_t i = 0; i + 1 < cuts.size(); ++i) {
-                for (int mc = 0; mc <= max_missed; ++mc) {
-                    if (i + 1 + static_cast<size_t>(mc) >= cuts.size()) break;
-                    add_occ(cuts[i], cuts[i + 1 + static_cast<size_t>(mc)], static_cast<uint8_t>(mc));
-                    if (i == 0 && seq[0] == 'M' && cuts[i + 1 + static_cast<size_t>(mc)] > 1) {
-                        add_occ(1, cuts[i + 1 + static_cast<size_t>(mc)], static_cast<uint8_t>(mc));
+            if (enzyme_code == 5) {
+                // Non-specific / HLA-I immunopeptidomics: all contiguous windows [min_len, max_len]
+                for (size_t s0 = 0; s0 + static_cast<size_t>(min_len) <= n; ++s0) {
+                    const size_t lim = std::min(n, s0 + static_cast<size_t>(max_len));
+                    for (size_t s1 = s0 + static_cast<size_t>(min_len); s1 <= lim; ++s1) {
+                        add_occ(s0, s1, 0);
                     }
                 }
-            }
-            if (n <= static_cast<size_t>(max_len)) {
-                uint8_t n_int = static_cast<uint8_t>(std::min<size_t>(254, cuts.size() >= 2 ? cuts.size() - 2 : 0));
-                add_occ(0, n, n_int);
+            } else {
+                auto is_cut = [&](size_t i) -> bool {
+                    const char c = seq[i], nxt = seq[i + 1];
+                    if (enzyme_code == 2) return (c == 'K') && nxt != 'P';
+                    if (enzyme_code == 3) return (c == 'F' || c == 'W' || c == 'Y' || c == 'L') && nxt != 'P';
+                    if (enzyme_code == 4) return (c == 'E' || c == 'D') && nxt != 'P';
+                    return (c == 'K' || c == 'R') && nxt != 'P';
+                };
+                cuts.clear();
+                cuts.push_back(0);
+                for (size_t i = 0; i + 1 < n; ++i) {
+                    if (is_cut(i)) cuts.push_back(i + 1);
+                }
+                cuts.push_back(n);
+                for (size_t i = 0; i + 1 < cuts.size(); ++i) {
+                    for (int mc = 0; mc <= max_missed; ++mc) {
+                        if (i + 1 + static_cast<size_t>(mc) >= cuts.size()) break;
+                        const size_t s0 = cuts[i], s1 = cuts[i + 1 + static_cast<size_t>(mc)];
+                        add_occ(s0, s1, static_cast<uint8_t>(mc));
+                        if (i == 0 && seq[0] == 'M' && s1 > 1) {
+                            add_occ(1, s1, static_cast<uint8_t>(mc));
+                        }
+                        if (enzyme_code == 1) {
+                            // Semi-tryptic: ragged C-terminus from tryptic N-term s0, and ragged N-terminus to tryptic C-term s1
+                            const size_t len_full = s1 - s0;
+                            if (len_full > static_cast<size_t>(min_len)) {
+                                for (size_t e = s0 + static_cast<size_t>(min_len); e < s1; ++e) {
+                                    add_occ(s0, e, static_cast<uint8_t>(mc));
+                                }
+                                for (size_t b = s0 + 1; b + static_cast<size_t>(min_len) <= s1; ++b) {
+                                    add_occ(b, s1, static_cast<uint8_t>(mc));
+                                }
+                            }
+                        }
+                    }
+                }
+                if (n <= static_cast<size_t>(max_len)) {
+                    uint8_t n_int = static_cast<uint8_t>(std::min<size_t>(254, cuts.size() >= 2 ? cuts.size() - 2 : 0));
+                    add_occ(0, n, n_int);
+                }
             }
         }
     }
@@ -592,7 +668,7 @@ inline DigestDB build_digest_db(
 
     // Step 3: Parallel paired-decoy generation into a single flat char arena + exact deterministic prefix-sum layout
     const int32_t n_u = static_cast<int32_t>(n_uniq);
-    const bool has_var = (max_var_mods > 0 && (var_ox_m || var_phospho_sty || var_pala));
+    const bool has_var = (max_var_mods > 0 && (var_ox_m || var_phospho_sty || var_pala || !cvar.empty()));
     const size_t stride_d = static_cast<size_t>(std::max(0, n_decoys_per_target));
     std::vector<uint64_t> dec_char_offs(static_cast<size_t>(n_u) + 1, 0);
     uint64_t tot_dec_chars = 0;
@@ -606,33 +682,63 @@ inline DigestDB build_digest_db(
     std::vector<uint32_t> pf_counts(static_cast<size_t>(n_u), 0);
     std::vector<double> base_masses(static_cast<size_t>(n_u), 0.0);
 
+    auto collect_sites = [&](std::string_view s, int8_t* spos, uint8_t* stype) -> size_t {
+        size_t ns = 0;
+        const size_t slen = std::min<size_t>(s.size(), 120);
+        for (const auto& cv : cvar) {
+            if (cv.site == 1 && slen > 0 && ns < 256) {
+                if (cv.res_mask[static_cast<unsigned char>(s[0])] || cv.res_mask[0]) {
+                    spos[ns] = 0; stype[ns] = cv.code; ++ns;
+                }
+            } else if (cv.site == 2 && slen > 0 && ns < 256) {
+                if (cv.res_mask[static_cast<unsigned char>(s[slen - 1])] || cv.res_mask[0]) {
+                    spos[ns] = static_cast<int8_t>(slen - 1); stype[ns] = cv.code; ++ns;
+                }
+            }
+        }
+        for (size_t i = 0; i < slen && ns < 256; ++i) {
+            unsigned char c = static_cast<unsigned char>(s[i]);
+            if (var_ox_m && c == 'M' && ns < 256) { spos[ns] = static_cast<int8_t>(i); stype[ns] = 1; ++ns; }
+            if (var_phospho_sty && (c == 'S' || c == 'T' || c == 'Y') && ns < 256) { spos[ns] = static_cast<int8_t>(i); stype[ns] = 2; ++ns; }
+            if (var_pala && c == 'A' && ns < 256) { spos[ns] = static_cast<int8_t>(i); stype[ns] = 3; ++ns; }
+            for (const auto& cv : cvar) {
+                if (cv.site == 0 && c < 128 && cv.res_mask[c] && ns < 256) {
+                    spos[ns] = static_cast<int8_t>(i); stype[ns] = cv.code; ++ns;
+                }
+            }
+        }
+        return ns;
+    };
+
     auto count_forms = [&](std::string_view s, double base_m) -> uint32_t {
         if (base_m < 400.0 || base_m > 6000.0) return 0;
         uint32_t cnt = 1;
         if (!has_var) return cnt;
-        uint8_t stype[120];
-        size_t ns = 0;
-        for (size_t i = 0; i < s.size() && i < 120; ++i) {
-            char c = s[i];
-            if (var_ox_m && c == 'M') stype[ns++] = 1;
-            if (var_phospho_sty && (c == 'S' || c == 'T' || c == 'Y')) stype[ns++] = 2;
-            if (var_pala && c == 'A') stype[ns++] = 3;
-        }
+        int8_t spos[256];
+        uint8_t stype[256];
+        size_t ns = collect_sites(s, spos, stype);
         for (size_t i = 0; i < ns; ++i) {
-            if (base_m + mod_type_mass(stype[i]) <= 6000.0) ++cnt;
+            double m1 = base_m + db.var_mod_mass[stype[i]];
+            if (m1 >= 400.0 && m1 <= 6000.0) ++cnt;
         }
         if (max_var_mods >= 2 && ns <= 12) {
             for (size_t i = 0; i < ns; ++i) {
-                double m1 = base_m + mod_type_mass(stype[i]);
+                double m1 = base_m + db.var_mod_mass[stype[i]];
                 for (size_t j = i + 1; j < ns; ++j) {
-                    if (m1 + mod_type_mass(stype[j]) <= 6000.0) ++cnt;
+                    double m2 = m1 + db.var_mod_mass[stype[j]];
+                    if (m2 >= 400.0 && m2 <= 6000.0) ++cnt;
                 }
             }
         }
         return cnt;
     };
 
-    const uint32_t mult_g = static_cast<uint32_t>(1 + n_decoys_per_target);
+    bool fix_nterm_decoy = false;
+    bool fix_cterm_decoy = false;
+    for (const auto& cv : cvar) {
+        if (cv.site == 1 && !cv.res_mask[0]) fix_nterm_decoy = true;
+        if (cv.site == 2 && !cv.res_mask[0]) fix_cterm_decoy = true;
+    }
 #ifdef _OPENMP
     #pragma omp parallel for num_threads(nt) schedule(dynamic, 1024)
 #endif
@@ -644,15 +750,22 @@ inline DigestDB build_digest_db(
         } else {
             ok = detail::generate_paired_decoys_fast(
                 pa.raw_seq, n_decoys_per_target, forbidden_il,
-                decoy_chars.data() + dec_char_offs[static_cast<size_t>(new_id)]
+                decoy_chars.data() + dec_char_offs[static_cast<size_t>(new_id)],
+                fix_nterm_decoy, fix_cterm_decoy, enzyme_code
             );
         }
         if (ok) {
             pair_ok[static_cast<size_t>(new_id)] = 1;
-            double bm = compute_neutral_mass(pa.raw_seq, aa);
+            double bm = compute_neutral_mass(pa.raw_seq, aa) + db.static_nterm_mass + db.static_cterm_mass;
             base_masses[static_cast<size_t>(new_id)] = bm;
-            // Every decoy is an exact AA permutation of pa.raw_seq, so mod-site multiplicity is identical
-            pf_counts[static_cast<size_t>(new_id)] = count_forms(pa.raw_seq, bm) * mult_g;
+            // Exact sum over target and every decoy so allocation never overflows or leaves phantom records
+            size_t cnt_sum = count_forms(pa.raw_seq, bm);
+            const size_t slen = pa.raw_seq.size();
+            const char* dec_base = decoy_chars.data() + dec_char_offs[static_cast<size_t>(new_id)];
+            for (int k = 0; k < n_decoys_per_target; ++k) {
+                cnt_sum += count_forms(std::string_view(dec_base + static_cast<size_t>(k) * slen, slen), bm);
+            }
+            pf_counts[static_cast<size_t>(new_id)] = cnt_sum;
         }
     }
 
@@ -694,22 +807,16 @@ inline DigestDB build_digest_db(
         pf.neutral_mass = base_m;
         db.peptidoforms[wp++] = pf;
         if (!has_var) return;
-        int8_t spos[120];
-        uint8_t stype[120];
-        size_t ns = 0;
-        for (size_t i = 0; i < s.size() && i < 120; ++i) {
-            char c = s[i];
-            if (var_ox_m && c == 'M') { spos[ns] = static_cast<int8_t>(i); stype[ns] = 1; ++ns; }
-            if (var_phospho_sty && (c == 'S' || c == 'T' || c == 'Y')) { spos[ns] = static_cast<int8_t>(i); stype[ns] = 2; ++ns; }
-            if (var_pala && c == 'A') { spos[ns] = static_cast<int8_t>(i); stype[ns] = 3; ++ns; }
-        }
+        int8_t spos[256];
+        uint8_t stype[256];
+        size_t ns = collect_sites(s, spos, stype);
         for (size_t i = 0; i < ns; ++i) {
             Peptidoform p1 = pf;
             p1.n_mods = 1;
             p1.mod_pos[0] = spos[i];
             p1.mod_type[0] = stype[i];
-            p1.neutral_mass = base_m + mod_type_mass(stype[i]);
-            if (p1.neutral_mass <= 6000.0) db.peptidoforms[wp++] = p1;
+            p1.neutral_mass = base_m + db.var_mod_mass[stype[i]];
+            if (p1.neutral_mass >= 400.0 && p1.neutral_mass <= 6000.0) db.peptidoforms[wp++] = p1;
         }
         if (max_var_mods >= 2 && ns <= 12) {
             for (size_t i = 0; i < ns; ++i) {
@@ -720,8 +827,8 @@ inline DigestDB build_digest_db(
                     p2.mod_type[0] = stype[i];
                     p2.mod_pos[1] = spos[j];
                     p2.mod_type[1] = stype[j];
-                    p2.neutral_mass = base_m + mod_type_mass(stype[i]) + mod_type_mass(stype[j]);
-                    if (p2.neutral_mass <= 6000.0) db.peptidoforms[wp++] = p2;
+                    p2.neutral_mass = base_m + db.var_mod_mass[stype[i]] + db.var_mod_mass[stype[j]];
+                    if (p2.neutral_mass >= 400.0 && p2.neutral_mass <= 6000.0) db.peptidoforms[wp++] = p2;
                 }
             }
         }

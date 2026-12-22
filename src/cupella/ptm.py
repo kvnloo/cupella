@@ -240,7 +240,7 @@ def score_phospho_psms_raw(
     anchors = model_psms if model_psms is not None else [r for r in psms if r.get("is_target", True)]
     anchors_sorted = sorted(
         anchors,
-        key=lambda r: (str(r.get("run_id", "")), int(r.get("scan_num", 0)), int(r["spec_idx"]), str(r["sequence"])),
+        key=lambda r: (str(r.get("run_id", "")), int(r["spec_idx"]), str(r["sequence"])),
     )
     if anchors_sorted:
         frag_model = ext.estimate_ptm_frag_model(
@@ -326,7 +326,6 @@ def finalize_phospho_localization(
         raw_records,
         key=lambda rec: (
             str(rec["row"].get("run_id", "")),
-            int(rec["row"].get("scan_num", 0)),
             int(rec["row"].get("spec_idx", 0)),
             str(rec["row"].get("sequence", "")),
             int(rec["row"].get("decoy_rank", 0)),

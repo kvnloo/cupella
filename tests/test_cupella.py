@@ -50,9 +50,9 @@ def _write_synthetic_mgf(path: Path, n_spec: int, seed: int = 1, plant_seq: str 
 
 
 def test_version_and_api_contract() -> None:
-    assert cupella.__version__ == "0.4.0"
+    assert cupella.__version__ == "0.6.0"
     params = set(inspect.signature(cupella.search).parameters.keys())
-    assert params == {"spectra", "fasta", "library", "modifications", "design", "fdr", "flr", "threads"}
+    assert params == {"spectra", "fasta", "library", "modifications", "enzyme", "design", "fdr", "flr", "threads"}
 
 
 def test_twin_averagine_and_bennett_and_nnls() -> None:
@@ -703,7 +703,7 @@ def test_mgf_rejects_hex_pepmass(tmp_path: Path) -> None:
         assert cli.main(["search", str(mgf), "--fasta", str(fa), "--out", str(tmp_path / f"o_{name}")]) == 2, name
 
 
-def test_resmlp_fallback_finite() -> None:
+def test_cpp20_hgb_nonlinear_finite() -> None:
     rng = np.random.default_rng(2028)
     n, d = 600, 12
     X = rng.normal(0.0, 1.0, size=(n, d)).astype(np.float32)
@@ -713,21 +713,14 @@ def test_resmlp_fallback_finite() -> None:
     X[:200, 1] += np.where(X[:200, 2] > 0.0, 1.5, -1.5)
     tr_idx = np.concatenate([np.arange(0, 150), np.arange(200, 500)]).astype(np.int32)
     va_idx = np.concatenate([np.arange(150, 200), np.arange(500, 600)]).astype(np.int32)
-    mu = X[tr_idx].mean(axis=0).astype(np.float64)
-    sd = X[tr_idx].std(axis=0).astype(np.float64)
-    inv_sd = np.where(sd > 1e-6, 1.0 / sd, 0.0)
-    xd = np.empty((0, 0), dtype=np.float32)
-    th0, ok, _ = ext.fit_l2_logistic_irls_indexed(X, xd, tr_idx, y[tr_idx], mu, inv_sd, 10.0, np.empty(0, dtype=np.float64), 20, 1, 1.0)
-    assert ok
-    p1, bvl1, vl1, ep1 = ext.fit_resmlp_indexed(X, xd, tr_idx, y[tr_idx], va_idx, y[va_idx], mu, inv_sd, th0, 16, 1.0, 0.01, 0.01, 25, 6, 42, 1)
-    p4, bvl4, vl4, ep4 = ext.fit_resmlp_indexed(X, xd, tr_idx, y[tr_idx], va_idx, y[va_idx], mu, inv_sd, th0, 16, 1.0, 0.01, 0.01, 25, 6, 42, 4)
-    assert np.all(np.isfinite(p1)) and math.isfinite(bvl1) and math.isfinite(vl1) and ep1 >= 0
-    assert np.array_equal(p1, p4) and bvl1 == bvl4 and vl1 == vl4 and ep1 == ep4
-    s1 = ext.score_resmlp_indexed(X, xd, va_idx, mu, inv_sd, p1, 16, 1)
-    s4 = ext.score_resmlp_indexed(X, xd, va_idx, mu, inv_sd, p4, 16, 4)
+    xd = np.empty((n, 0), dtype=np.float32)
+    cm = np.arange(d, dtype=np.int32)
+    t1 = ext.fit_hgb_indexed_cpp(X, xd, tr_idx, y[tr_idx], cm, 40, 0.1, 10.0, 5, 31, 20, 42, 1)
+    t4 = ext.fit_hgb_indexed_cpp(X, xd, tr_idx, y[tr_idx], cm, 40, 0.1, 10.0, 5, 31, 20, 42, 4)
+    s1 = ext.score_hgb_trees_indexed(X, xd, va_idx, *t1, 1)
+    s4 = ext.score_hgb_trees_indexed(X, xd, va_idx, *t4, 4)
     assert np.all(np.isfinite(s1)) and np.array_equal(s1, s4)
     assert float(np.mean(s1[:50])) > float(np.mean(s1[50:]))
-
 
 def test_sequence_hash_cv_fold_stability() -> None:
     base_names = [f"B{i}" for i in range(6)]
@@ -1083,24 +1076,18 @@ def test_fast_dia_kernels_exact_parity_and_determinism() -> None:
     ok = np.isfinite(ref_q)
     assert np.allclose(ref_q[ok], got_q[ok], rtol=1e-12, atol=1e-12)
 
-    # Compact HGB tree evaluator parity (when scikit-learn is available)
-    try:
-        from sklearn.ensemble import HistGradientBoostingClassifier
-    except ImportError:
-        return
+    # Built-in C++20 HistGBDT fit + compact tree evaluator 1t == 4t parity (zero scikit-learn)
     Xb = rng.normal(size=(1500, 20)).astype(np.float32)
     Xd = rng.normal(size=(1500, 5)).astype(np.float32)
     Xb[3, 4] = np.nan
-    Xa = np.hstack([Xb, Xd])
-    y = (Xa[:, 0] - Xa[:, 21] > 0).astype(np.float32)
-    clf = HistGradientBoostingClassifier(max_iter=15, max_depth=4, early_stopping=False, random_state=3).fit(Xa, y)
-    tr = engine._extract_hgb_trees(clf)
-    assert tr is not None
+    y = (Xb[:, 0] - Xd[:, 1] > 0).astype(np.float32)
     idx = np.arange(1500, dtype=np.int32)
-    g1 = engine._score_hgb_indexed(clf, tr, Xb, Xd, idx, 1)
-    g4 = engine._score_hgb_indexed(clf, tr, Xb, Xd, idx, 4)
+    cm = np.arange(25, dtype=np.int32)
+    tr1 = ext.fit_hgb_indexed_cpp(Xb, Xd, idx, y, cm, 15, 0.05, 10.0, 4, 15, 20, 3, 1)
+    tr4 = ext.fit_hgb_indexed_cpp(Xb, Xd, idx, y, cm, 15, 0.05, 10.0, 4, 15, 20, 3, 4)
+    g1 = engine._score_hgb_indexed(None, tr1, Xb, Xd, idx, 1)
+    g4 = engine._score_hgb_indexed(None, tr4, Xb, Xd, idx, 4)
     assert np.array_equal(g1, g4)
-    assert np.max(np.abs(g1 - clf.decision_function(Xa))) < 1e-12
 
 
 def test_spectrum_order_and_peak_order_shuffle_invariance(tmp_path: Path) -> None:
