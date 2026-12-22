@@ -12,7 +12,10 @@
 #include <cctype>
 #include <charconv>
 #include <cstdlib>
+#include <cmath>
 #include <limits>
+#include <stdexcept>
+#include <string>
 #include <string_view>
 #ifdef __unix__
 #include <fcntl.h>
@@ -26,6 +29,95 @@
 
 namespace py = pybind11;
 using namespace cupella;
+
+template <typename T> using ArrC = py::array_t<T, py::array::c_style | py::array::forcecast>;
+struct HgbMat { const float *xb, *xd; int64_t d_b, d_d, n_rows; };
+
+static HgbMat validate_hgb_matrices(const ArrC<float>& X_base, const ArrC<float>& X_dyn, const char* fn) {
+    if (X_base.ndim() != 2) throw std::invalid_argument(std::string(fn) + ": X_base must be 2D");
+    const int64_t n_rows = static_cast<int64_t>(X_base.shape(0)), d_b = static_cast<int64_t>(X_base.shape(1));
+    int64_t d_d = 0;
+    if (X_dyn.ndim() == 2) {
+        d_d = static_cast<int64_t>(X_dyn.shape(1));
+        if (d_d > 0 && static_cast<int64_t>(X_dyn.shape(0)) != n_rows)
+            throw std::invalid_argument(std::string(fn) + ": X_dyn row count must match X_base");
+    } else if (!(X_dyn.ndim() == 1 && X_dyn.size() == 0)) {
+        throw std::invalid_argument(std::string(fn) + ": X_dyn must be 2D or empty");
+    }
+    return {(d_b > 0) ? X_base.data() : nullptr, (d_d > 0) ? X_dyn.data() : nullptr, d_b, d_d, n_rows};
+}
+
+static void validate_hgb_row_idx(const ArrC<int32_t>& idx, int64_t n_rows, bool i32_len, const char* name, const char* fn) {
+    if (idx.ndim() != 1) throw std::invalid_argument(std::string(fn) + ": " + name + " must be 1D");
+    const int64_t n = static_cast<int64_t>(idx.size());
+    if (i32_len && n > std::numeric_limits<int32_t>::max())
+        throw std::invalid_argument(std::string(fn) + ": " + name + " exceeds int32 length");
+    const int32_t* p = idx.data();
+    for (int64_t i = 0; i < n; ++i)
+        if (p[i] < 0 || static_cast<int64_t>(p[i]) >= n_rows)
+            throw std::invalid_argument(std::string(fn) + ": " + name + " row index out of bounds");
+}
+
+static void validate_hgb_1d_len(const py::array& a, int64_t expected, const char* name, const char* fn) {
+    if (a.ndim() != 1 || static_cast<int64_t>(a.size()) != expected)
+        throw std::invalid_argument(std::string(fn) + ": " + name + " must be 1D with matching length");
+}
+
+static void validate_hgb_trees(
+    const ArrC<int32_t>& tree_off, const ArrC<int32_t>& feat_idx, const ArrC<double>& thresh,
+    const ArrC<double>& value, const ArrC<int32_t>& left, const ArrC<int32_t>& right,
+    const ArrC<uint8_t>& is_leaf, const ArrC<uint8_t>& miss_left, int64_t d_tot, const char* fn
+) {
+    if (tree_off.ndim() != 1 || tree_off.size() < 1)
+        throw std::invalid_argument(std::string(fn) + ": tree_off must be a non-empty 1D array");
+    const int64_t n_nodes = static_cast<int64_t>(feat_idx.size());
+    validate_hgb_1d_len(feat_idx, n_nodes, "feat_idx", fn);
+    validate_hgb_1d_len(thresh, n_nodes, "thresh", fn);
+    validate_hgb_1d_len(value, n_nodes, "value", fn);
+    validate_hgb_1d_len(left, n_nodes, "left", fn);
+    validate_hgb_1d_len(right, n_nodes, "right", fn);
+    validate_hgb_1d_len(is_leaf, n_nodes, "is_leaf", fn);
+    validate_hgb_1d_len(miss_left, n_nodes, "miss_left", fn);
+    const int32_t* toff = tree_off.data();
+    const int64_t n_trees = static_cast<int64_t>(tree_off.size()) - 1;
+    if (toff[0] != 0 || static_cast<int64_t>(toff[n_trees]) > n_nodes)
+        throw std::invalid_argument(std::string(fn) + ": malformed tree_off bounds");
+    const int32_t *fi = feat_idx.data(), *lf = left.data(), *rt = right.data();
+    const uint8_t* il = is_leaf.data();
+    for (int64_t t = 0; t < n_trees; ++t) {
+        const int32_t base = toff[t], end = toff[t + 1];
+        if (end <= base || static_cast<int64_t>(end) > n_nodes)
+            throw std::invalid_argument(std::string(fn) + ": tree_off must be strictly increasing within node arrays");
+        const int32_t tlen = end - base;
+        bool preorder = true;
+        for (int32_t u = 0; u < tlen; ++u) {
+            if (il[base + u] != 0) continue;
+            const int32_t f = fi[base + u], lc = lf[base + u], rc = rt[base + u];
+            if (f < 0 || static_cast<int64_t>(f) >= d_tot)
+                throw std::invalid_argument(std::string(fn) + ": internal node feat_idx out of bounds");
+            if (lc < 0 || lc >= tlen || rc < 0 || rc >= tlen)
+                throw std::invalid_argument(std::string(fn) + ": internal node child index out of bounds");
+            if (lc <= u || rc <= u) preorder = false;
+        }
+        if (!preorder) {
+            std::vector<uint8_t> color(static_cast<size_t>(tlen), 0);
+            std::vector<std::pair<int32_t, uint8_t>> stk;
+            stk.reserve(static_cast<size_t>(tlen));
+            stk.emplace_back(0, uint8_t{0});
+            color[0] = 1;
+            while (!stk.empty()) {
+                const int32_t u = stk.back().first;
+                const uint8_t st = stk.back().second;
+                if (il[base + u] != 0 || st == 2) { color[static_cast<size_t>(u)] = 2; stk.pop_back(); continue; }
+                stk.back().second = static_cast<uint8_t>(st + 1);
+                const int32_t nxt = (st == 0) ? lf[base + u] : rt[base + u];
+                if (color[static_cast<size_t>(nxt)] == 1)
+                    throw std::invalid_argument(std::string(fn) + ": cycle detected in tree topology");
+                if (color[static_cast<size_t>(nxt)] == 0) { color[static_cast<size_t>(nxt)] = 1; stk.emplace_back(nxt, uint8_t{0}); }
+            }
+        }
+    }
+}
 
 template <typename T>
 static py::array_t<T> vec_to_np(const std::vector<T>& v) {
@@ -1630,14 +1722,16 @@ PYBIND11_MODULE(_cupella_ext, m) {
         int max_depth, int max_leaf_nodes, int min_samples_leaf,
         uint64_t seed, int n_threads
     ) {
-        int64_t d_b = (X_base.ndim() == 2) ? static_cast<int64_t>(X_base.shape(1)) : 0;
-        int64_t d_d = (X_dyn.ndim() == 2) ? static_cast<int64_t>(X_dyn.shape(1)) : 0;
-        const float* xd = (d_d > 0) ? X_dyn.data() : nullptr;
+        const auto mv = validate_hgb_matrices(X_base, X_dyn, "fit_hgb_indexed_cpp");
+        validate_hgb_row_idx(fit_idx, mv.n_rows, true, "fit_idx", "fit_hgb_indexed_cpp");
+        validate_hgb_1d_len(y_fit, static_cast<int64_t>(fit_idx.size()), "y_fit", "fit_hgb_indexed_cpp");
+        if (col_map.ndim() != 1 || col_map.size() > std::numeric_limits<int32_t>::max())
+            throw std::invalid_argument("fit_hgb_indexed_cpp: col_map must be 1D");
         HgbModel mdl;
         {
             py::gil_scoped_release rel;
             mdl = fit_hgb_indexed_cpp(
-                X_base.data(), d_b, xd, d_d,
+                mv.xb, mv.d_b, mv.xd, mv.d_d,
                 fit_idx.data(), y_fit.data(), static_cast<int32_t>(fit_idx.size()),
                 col_map.data(), static_cast<int32_t>(col_map.size()),
                 max_iter, lr, l2_reg, max_depth, max_leaf_nodes, min_samples_leaf, seed, n_threads
@@ -1662,14 +1756,18 @@ PYBIND11_MODULE(_cupella_ext, m) {
         int max_depth, int max_leaf_nodes, int min_samples_leaf,
         uint64_t seed, int n_threads
     ) {
-        int64_t d_b = (X_base.ndim() == 2) ? static_cast<int64_t>(X_base.shape(1)) : 0;
-        int64_t d_d = (X_dyn.ndim() == 2) ? static_cast<int64_t>(X_dyn.shape(1)) : 0;
-        const float* xd = (d_d > 0) ? X_dyn.data() : nullptr;
+        const auto mv = validate_hgb_matrices(X_base, X_dyn, "fit_hgb_early_stop_indexed_cpp");
+        validate_hgb_row_idx(it_idx, mv.n_rows, true, "it_idx", "fit_hgb_early_stop_indexed_cpp");
+        validate_hgb_1d_len(y_it, static_cast<int64_t>(it_idx.size()), "y_it", "fit_hgb_early_stop_indexed_cpp");
+        validate_hgb_row_idx(iv_idx, mv.n_rows, true, "iv_idx", "fit_hgb_early_stop_indexed_cpp");
+        validate_hgb_1d_len(y_iv, static_cast<int64_t>(iv_idx.size()), "y_iv", "fit_hgb_early_stop_indexed_cpp");
+        if (col_map.ndim() != 1 || col_map.size() > std::numeric_limits<int32_t>::max())
+            throw std::invalid_argument("fit_hgb_early_stop_indexed_cpp: col_map must be 1D");
         int32_t best_it = step;
         {
             py::gil_scoped_release rel;
             best_it = fit_hgb_early_stop_indexed_cpp(
-                X_base.data(), d_b, xd, d_d,
+                mv.xb, mv.d_b, mv.xd, mv.d_d,
                 it_idx.data(), y_it.data(), static_cast<int32_t>(it_idx.size()),
                 iv_idx.data(), y_iv.data(), static_cast<int32_t>(iv_idx.size()),
                 col_map.data(), static_cast<int32_t>(col_map.size()),
@@ -1693,15 +1791,15 @@ PYBIND11_MODULE(_cupella_ext, m) {
         py::array_t<uint8_t, py::array::c_style | py::array::forcecast> miss_left,
         double baseline, int n_threads
     ) {
-        int64_t d_b = (X_base.ndim() == 2) ? static_cast<int64_t>(X_base.shape(1)) : 0;
-        int64_t d_d = (X_dyn.ndim() == 2) ? static_cast<int64_t>(X_dyn.shape(1)) : 0;
-        const float* xd = (d_d > 0) ? X_dyn.data() : nullptr;
+        const auto mv = validate_hgb_matrices(X_base, X_dyn, "score_hgb_trees_indexed");
+        validate_hgb_row_idx(idx, mv.n_rows, false, "idx", "score_hgb_trees_indexed");
+        validate_hgb_trees(tree_off, feat_idx, thresh, value, left, right, is_leaf, miss_left, mv.d_b + mv.d_d, "score_hgb_trees_indexed");
         int64_t n_trees = static_cast<int64_t>(tree_off.size()) - 1;
         std::vector<double> out;
         {
             py::gil_scoped_release rel;
             out = score_hgb_trees_indexed(
-                X_base.data(), d_b, xd, d_d, idx.data(), static_cast<int64_t>(idx.size()),
+                mv.xb, mv.d_b, mv.xd, mv.d_d, idx.data(), static_cast<int64_t>(idx.size()),
                 tree_off.data(), n_trees, feat_idx.data(), thresh.data(), value.data(),
                 left.data(), right.data(), is_leaf.data(), miss_left.data(), baseline, n_threads
             );
