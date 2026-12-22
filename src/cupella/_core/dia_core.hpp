@@ -3269,11 +3269,12 @@ inline std::vector<double> score_hgb_trees_indexed(
     if (fits_i16) {
         std::vector<CompactNode> nodes(static_cast<size_t>(tot_nodes));
         for (int32_t i = 0; i < tot_nodes; ++i) {
+            const bool leaf = (is_leaf[i] != 0);
             nodes[static_cast<size_t>(i)] = CompactNode{
-                is_leaf[i] ? value[i] : thresh[i],
-                static_cast<int16_t>(feat_idx[i]),
-                static_cast<int16_t>(left[i]),
-                static_cast<int16_t>(right[i]),
+                leaf ? value[i] : thresh[i],
+                leaf ? int16_t{-1} : static_cast<int16_t>(feat_idx[i]),
+                leaf ? int16_t{-1} : static_cast<int16_t>(left[i]),
+                leaf ? int16_t{-1} : static_cast<int16_t>(right[i]),
                 is_leaf[i],
                 miss_left[i]
             };
@@ -3284,7 +3285,7 @@ inline std::vector<double> score_hgb_trees_indexed(
 #endif
         for (int64_t k = 0; k < n_eval; ++k) {
             const int64_t r = idx[k];
-            const float* __restrict__ xb = X_base + r * d_b;
+            const float* __restrict__ xb = (d_b > 0) ? (X_base + r * d_b) : nullptr;
             const float* __restrict__ xd = (d_d > 0) ? (X_dyn + r * d_d) : nullptr;
             double acc = baseline;
             for (int64_t t = 0; t < n_trees; ++t) {
@@ -3307,7 +3308,7 @@ inline std::vector<double> score_hgb_trees_indexed(
 #endif
     for (int64_t k = 0; k < n_eval; ++k) {
         const int64_t r = idx[k];
-        const float* __restrict__ xb = X_base + r * d_b;
+        const float* __restrict__ xb = (d_b > 0) ? (X_base + r * d_b) : nullptr;
         const float* __restrict__ xd = (d_d > 0) ? (X_dyn + r * d_d) : nullptr;
         double acc = baseline;
         for (int64_t t = 0; t < n_trees; ++t) {

@@ -22,6 +22,7 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <vector>
 #ifdef _OPENMP
 #include <omp.h>
@@ -784,6 +785,30 @@ struct FlatForest {
     }
 };
 
+inline void validate_hgb_fit_params(
+    const float* X_base, int64_t d_base, const float* X_dyn, int64_t d_dyn,
+    const int32_t* col_map, int32_t d_use, bool need_rows,
+    double lr, double l2_reg, int max_depth, int max_leaf_nodes, int min_samples_leaf, const char* fn
+) {
+    if (d_base < 0 || d_dyn < 0 || (need_rows && ((d_base > 0 && !X_base) || (d_dyn > 0 && !X_dyn))))
+        throw std::invalid_argument(std::string(fn) + ": invalid feature matrix pointer/dimension");
+    if (d_use < 1 || !col_map) throw std::invalid_argument(std::string(fn) + ": col_map must be non-empty");
+    const int64_t d_tot = d_base + d_dyn;
+    for (int32_t j = 0; j < d_use; ++j)
+        if (col_map[j] < 0 || static_cast<int64_t>(col_map[j]) >= d_tot)
+            throw std::invalid_argument(std::string(fn) + ": col_map index out of bounds");
+    if (!std::isfinite(lr) || lr <= 0.0 || !std::isfinite(l2_reg) || l2_reg < 0.0)
+        throw std::invalid_argument(std::string(fn) + ": lr must be finite > 0 and l2_reg finite >= 0");
+    if (max_depth < 2 || max_depth > kMaxDepthHard || max_leaf_nodes != (1 << max_depth) - 1 || min_samples_leaf < 1)
+        throw std::invalid_argument(std::string(fn) + ": invalid max_depth/max_leaf_nodes/min_samples_leaf");
+}
+
+inline void validate_finite_labels(const float* y, int32_t n, const char* fn) {
+    if (n > 0 && !y) throw std::invalid_argument(std::string(fn) + ": null label pointer");
+    for (int32_t i = 0; i < n; ++i)
+        if (!std::isfinite(y[i])) throw std::invalid_argument(std::string(fn) + ": labels must be finite");
+}
+
 } // namespace hgb_detail
 
 inline double compute_logistic_baseline(const float* y, int32_t n) noexcept {
@@ -804,11 +829,9 @@ inline HgbModel fit_hgb_indexed_cpp(
     int max_depth, int max_leaf_nodes, int min_samples_leaf,
     uint64_t seed, int n_threads
 ) {
-    if (n_fit < 2 || d_use < 1 || max_iter < 1) throw std::invalid_argument("Invalid HGB input dimensions");
-    if (max_depth < 2 || max_depth > hgb_detail::kMaxDepthHard ||
-        max_leaf_nodes != (1 << max_depth) - 1 || min_samples_leaf < 1) {
-        throw std::invalid_argument("HGB expects max_depth in [2, 6], max_leaf_nodes == (1 << max_depth) - 1, and min_samples_leaf >= 1");
-    }
+    if (n_fit < 2 || max_iter < 1 || !fit_idx) throw std::invalid_argument("Invalid HGB input dimensions");
+    hgb_detail::validate_hgb_fit_params(X_base, d_base, X_dyn, d_dyn, col_map, d_use, true, lr, l2_reg, max_depth, max_leaf_nodes, min_samples_leaf, "fit_hgb_indexed_cpp");
+    hgb_detail::validate_finite_labels(y_fit, n_fit, "fit_hgb_indexed_cpp");
     const double b0 = compute_logistic_baseline(y_fit, n_fit);
     HgbModel mdl;
     mdl.baseline = b0;
@@ -833,11 +856,12 @@ inline int32_t fit_hgb_early_stop_indexed_cpp(
     int max_depth, int max_leaf_nodes, int min_samples_leaf,
     uint64_t seed, int n_threads
 ) {
-    if (max_depth < 2 || max_depth > hgb_detail::kMaxDepthHard ||
-        max_leaf_nodes != (1 << max_depth) - 1 || min_samples_leaf < 1) {
-        throw std::invalid_argument("fit_hgb_early_stop_indexed_cpp: invalid max_depth/max_leaf_nodes/min_samples_leaf");
-    }
-    if (n_it < 2 || n_iv < 2 || d_use < 1 || step < 1 || cap < step) return step;
+    if (step < 1 || cap < step || n_it < 0 || n_iv < 0 || (n_it > 0 && !it_idx) || (n_iv > 0 && !iv_idx))
+        throw std::invalid_argument("fit_hgb_early_stop_indexed_cpp: invalid step/cap or sample index array");
+    hgb_detail::validate_hgb_fit_params(X_base, d_base, X_dyn, d_dyn, col_map, d_use, (n_it >= 2 && n_iv >= 2), lr, l2_reg, max_depth, max_leaf_nodes, min_samples_leaf, "fit_hgb_early_stop_indexed_cpp");
+    hgb_detail::validate_finite_labels(y_it, n_it, "fit_hgb_early_stop_indexed_cpp");
+    hgb_detail::validate_finite_labels(y_iv, n_iv, "fit_hgb_early_stop_indexed_cpp");
+    if (n_it < 2 || n_iv < 2) return step;
     const double b0 = compute_logistic_baseline(y_it, n_it);
     HgbModel mdl;
     mdl.baseline = b0;

@@ -139,3 +139,115 @@ def test_hgb_independent_analytical_leaf_value_reference() -> None:
     exp_right = -lr * (-1.5 / (0.75 + l2))
     assert np.max(np.abs(sc[:3] - exp_left)) < 1e-12
     assert np.max(np.abs(sc[3:] - exp_right)) < 1e-12
+
+
+def test_hgb_fit_and_early_stop_bounds_and_shape_fail_closed() -> None:
+    rng = np.random.default_rng(71)
+    n, d_b, d_d = 16, 3, 2
+    Xb, Xd = rng.standard_normal((n, d_b)).astype(np.float32), rng.standard_normal((n, d_d)).astype(np.float32)
+    e2, e0, e1 = np.empty((n, 0), np.float32), np.empty((0, 0), np.float32), np.empty(0, np.float32)
+    idx, it, iv = np.arange(n, dtype=np.int32), np.arange(8, dtype=np.int32), np.arange(8, 16, dtype=np.int32)
+    y = (np.arange(n) % 2).astype(np.float32)
+    cm, cm_all = np.arange(d_b, dtype=np.int32), np.arange(d_b + d_d, dtype=np.int32)
+    y_nan = y.copy(); y_nan[0] = np.nan
+
+    bad_fit = [
+        (Xb, e2, np.array([-1, 0, 1, 2], np.int32), y[:4], cm, 0.1, 10.0),
+        (Xb, e2, np.array([0, 1, 2, n], np.int32), y[:4], cm, 0.1, 10.0),
+        (Xb, e2, idx, y, np.array([-1], np.int32), 0.1, 10.0),
+        (Xb, e2, idx, y, np.array([0, d_b], np.int32), 0.1, 10.0),
+        (Xb, Xd, idx, y, np.array([0, d_b + d_d], np.int32), 0.1, 10.0),
+        (Xb.ravel(), e2, idx, y, cm, 0.1, 10.0),
+        (Xb, Xd[: n - 1], idx, y, cm_all, 0.1, 10.0),
+        (Xb, np.zeros((2, 2, 2), np.float32), idx, y, cm, 0.1, 10.0),
+        (Xb, e2, idx, y[: n - 2], cm, 0.1, 10.0),
+        (Xb, e2, idx.reshape(4, 4), y, cm, 0.1, 10.0),
+        (Xb, e2, idx, y_nan, cm, 0.1, 1.0),
+        *[(Xb, e2, idx, y, cm, lr, l2) for lr, l2 in ((0.0, 1.0), (-0.1, 1.0), (np.nan, 1.0), (np.inf, 1.0), (0.1, -1.0), (0.1, np.nan))],
+    ]
+    for a, b, ix, yy, c, lr, l2 in bad_fit:
+        with pytest.raises(ValueError):
+            ext.fit_hgb_indexed_cpp(a, b, ix, yy, c, 2, lr, l2, 2, 3, 1, 42, 1)
+
+    bad_es = [
+        (Xb, e2, np.array([-1, 0, 1, 2], np.int32), y[:4], iv, y[8:], cm, 2, 4, 0.1, 10.0),
+        (Xb, e2, it, y[:8], np.array([0, 1, 2, n], np.int32), y[:4], cm, 2, 4, 0.1, 10.0),
+        (Xb, e2, it, y[:8], iv, y[8:], np.array([0, d_b], np.int32), 2, 4, 0.1, 10.0),
+        (Xb, Xd, it, y[:8], iv, y[8:], np.array([0, d_b + d_d], np.int32), 2, 4, 0.1, 10.0),
+        (Xb, e2, it, y[:4], iv, y[8:], cm, 2, 4, 0.1, 10.0),
+        (Xb, e2, it, y[:8], iv, y[10:], cm, 2, 4, 0.1, 10.0),
+        (Xb, e2, it, y_nan[:8], iv, y[8:], cm, 2, 4, 0.1, 1.0),
+        (Xb, e2, it, y[:8], iv, y[8:], cm, 0, 4, 0.1, 1.0),
+        (Xb, e2, it, y[:8], iv, y[8:], cm, 6, 4, 0.1, 1.0),
+        (Xb, e2, it, y[:8], iv, y[8:], cm, 2, 4, 0.0, 1.0),
+        (Xb, e2, it, y[:8], iv, y[8:], cm, 2, 4, 0.1, -1.0),
+    ]
+    for a, b, i1, y1, i2, y2, c, st, cp, lr, l2 in bad_es:
+        with pytest.raises(ValueError):
+            ext.fit_hgb_early_stop_indexed_cpp(a, b, i1, y1, i2, y2, c, st, cp, lr, l2, 2, 3, 1, 42, 1)
+
+    for xdyn in (e0, e1):
+        t = ext.fit_hgb_indexed_cpp(Xb, xdyn, idx, y, cm, 3, 0.1, 1.0, 2, 3, 1, 42, 1)
+        assert np.all(np.isfinite(ext.score_hgb_trees_indexed(Xb, xdyn, idx, *t, 1)))
+    t_dyn = ext.fit_hgb_indexed_cpp(e2, Xd, idx, y, np.arange(d_d, dtype=np.int32), 3, 0.1, 1.0, 2, 3, 1, 42, 1)
+    assert np.all(np.isfinite(ext.score_hgb_trees_indexed(e2, Xd, idx, *t_dyn, 1)))
+    assert ext.fit_hgb_early_stop_indexed_cpp(Xb, e0, it[:1], y[:1], iv[:1], y[:1], cm, 5, 10, 0.1, 1.0, 2, 3, 1, 42, 1) == 5
+
+
+def test_hgb_score_trees_bounds_shape_and_topology_fail_closed() -> None:
+    Xb = np.array([[0.0, 1.0], [2.0, 3.0], [4.0, 5.0], [6.0, 7.0]], dtype=np.float32)
+    Xd, idx = np.empty((4, 0), np.float32), np.array([0, 1, 2, 3], np.int32)
+    toff, fidx = np.array([0, 3], np.int32), np.array([0, 100000, -1], np.int32)
+    thr, val = np.array([3.0, 0.0, 0.0]), np.array([0.0, -1.0, 2.0])
+    lft, rgt = np.array([1, 100000, -1], np.int32), np.array([2, -1, 100000], np.int32)
+    ilf, mlf = np.array([0, 1, 1], np.uint8), np.array([1, 0, 0], np.uint8)
+    assert np.allclose(ext.score_hgb_trees_indexed(Xb, Xd, idx, toff, fidx, thr, val, lft, rgt, ilf, mlf, 0.5, 1), [-0.5, -0.5, 2.5, 2.5])
+
+    bad_calls = [
+        (Xb, Xd, np.array([-1], np.int32), toff, fidx, thr, val, lft, rgt, ilf, mlf),
+        (Xb, Xd, np.array([4], np.int32), toff, fidx, thr, val, lft, rgt, ilf, mlf),
+        (Xb.ravel(), Xd, idx, toff, fidx, thr, val, lft, rgt, ilf, mlf),
+        (Xb, np.zeros((3, 1), np.float32), idx, toff, fidx, thr, val, lft, rgt, ilf, mlf),
+        *[(Xb, Xd, idx, bt, fidx, thr, val, lft, rgt, ilf, mlf) for bt in (np.empty(0, np.int32), np.array([1, 3], np.int32), np.array([0, 0], np.int32), np.array([0, 2, 1], np.int32), np.array([0, 4], np.int32))],
+        (Xb, Xd, idx, toff, fidx, thr[:2], val, lft, rgt, ilf, mlf),
+        (Xb, Xd, idx, toff, np.array([-1, -1, -1], np.int32), thr, val, lft, rgt, ilf, mlf),
+        (Xb, Xd, idx, toff, np.array([2, -1, -1], np.int32), thr, val, lft, rgt, ilf, mlf),
+        (Xb, Xd, idx, toff, fidx, thr, val, np.array([-1, -1, -1], np.int32), rgt, ilf, mlf),
+        (Xb, Xd, idx, toff, fidx, thr, val, np.array([3, -1, -1], np.int32), rgt, ilf, mlf),
+        (Xb, Xd, idx, toff, fidx, thr, val, lft, np.array([-1, -1, -1], np.int32), ilf, mlf),
+        (Xb, Xd, idx, toff, fidx, thr, val, lft, np.array([3, -1, -1], np.int32), ilf, mlf),
+    ]
+    for args in bad_calls:
+        with pytest.raises(ValueError):
+            ext.score_hgb_trees_indexed(*args, 0.0, 1)
+
+    # Valid edge cases: 0 trees, prefix-sliced tree_off, empty idx, non-preorder DAG (0 -> 2 -> 1)
+    assert np.allclose(ext.score_hgb_trees_indexed(Xb, Xd, idx, np.array([0], np.int32), fidx, thr, val, lft, rgt, ilf, mlf, 1.25, 1), 1.25)
+    assert np.allclose(ext.score_hgb_trees_indexed(Xb, Xd, idx, toff, np.tile(fidx, 2), np.tile(thr, 2), np.tile(val, 2), np.tile(lft, 2), np.tile(rgt, 2), np.tile(ilf, 2), np.tile(mlf, 2), 0.5, 1), [-0.5, -0.5, 2.5, 2.5])
+    assert ext.score_hgb_trees_indexed(Xb, Xd, np.empty(0, np.int32), toff, fidx, thr, val, lft, rgt, ilf, mlf, 0.5, 1).size == 0
+    got_np = ext.score_hgb_trees_indexed(
+        Xb, Xd, idx, np.array([0, 4], np.int32), np.array([0, -1, 1, -1], np.int32),
+        np.array([3.0, 0.0, 6.0, 0.0]), np.array([0.0, 10.0, 0.0, 20.0]),
+        np.array([1, -1, 1, -1], np.int32), np.array([2, -1, 3, -1], np.int32),
+        np.array([0, 1, 0, 1], np.uint8), np.array([1, 0, 1, 0], np.uint8), 0.0, 1,
+    )
+    assert np.allclose(got_np, [10.0, 10.0, 10.0, 20.0])
+
+
+def test_hgb_score_trees_cyclic_topology_fails_closed() -> None:
+    code = (
+        "import numpy as np; from cupella import _cupella_ext as ext\n"
+        "Xb = np.zeros((2, 2), np.float32); Xd = np.empty((2, 0), np.float32)\n"
+        "idx = np.array([0, 1], np.int32); toff = np.array([0, 2], np.int32)\n"
+        "fidx = np.array([0, 0], np.int32); thr = np.zeros(2); val = np.zeros(2)\n"
+        "ilf = np.array([0, 0], np.uint8); mlf = np.array([1, 1], np.uint8)\n"
+        "for lft, rgt in [(np.array([0, 1], np.int32), np.array([1, 0], np.int32)), (np.array([1, 0], np.int32), np.array([1, 0], np.int32))]:\n"
+        "  try:\n"
+        "    ext.score_hgb_trees_indexed(Xb, Xd, idx, toff, fidx, thr, val, lft, rgt, ilf, mlf, 0.0, 1)\n"
+        "  except ValueError:\n"
+        "    pass\n"
+        "  else:\n"
+        "    raise SystemExit(2)\n"
+    )
+    res = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True, timeout=5)
+    assert res.returncode == 0, res.stderr
