@@ -2,12 +2,14 @@
 #include <unordered_map>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <string>
 #include <string_view>
 #include <unordered_set>
 #include <cstring>
+#include <memory>
 #include <utility>
 #include <vector>
 #ifdef _OPENMP
@@ -251,6 +253,45 @@ inline int cmp_il(const char* a, size_t la, const char* b, size_t lb) {
     return 0;
 }
 
+// External shard owning an I/L hash (nonspecific and semi-tryptic digests are split into n shards)
+inline int ext_shard_of(uint64_t h, int n) {
+    return static_cast<int>(static_cast<uint32_t>(h >> 40) % static_cast<uint32_t>(n));
+}
+
+// I/L hashes of the targets owned by other external shards, inserted concurrently while digesting.
+// Open addressing in one allocation; 0 marks an empty slot, so a hash of 0 always reads as present.
+struct ForeignILSet {
+    std::unique_ptr<std::atomic<uint64_t>[]> slots;
+    size_t cap = 0;
+
+    void reserve(size_t n) {
+        cap = n * 2 + 1;
+        slots = std::make_unique<std::atomic<uint64_t>[]>(cap);
+    }
+    size_t home(uint64_t h) const { return static_cast<size_t>((((h ^ (h >> 32)) & 0xFFFFFFFFULL) * cap) >> 32); }
+    void prefetch(uint64_t h) const {
+#if defined(__GNUC__) || defined(__clang__)
+        __builtin_prefetch(&slots[home(h)], 1);
+#endif
+    }
+    // First slot at or after home(h) that holds h or nothing; cur receives what it holds
+    size_t probe(uint64_t h, uint64_t& cur) const {
+        size_t i = home(h);
+        while ((cur = slots[i].load(std::memory_order_relaxed)) != 0 && cur != h) i = i + 1 == cap ? 0 : i + 1;
+        return i;
+    }
+    void insert(uint64_t h) {
+        uint64_t cur;
+        size_t i = probe(h, cur);
+        while (cur != h && !slots[i].compare_exchange_strong(cur, h, std::memory_order_relaxed)) i = probe(h, cur);
+    }
+    bool contains(uint64_t h) const {
+        uint64_t cur;
+        probe(h, cur);
+        return cur == h;
+    }
+};
+
 // Compact read-only open-addressing hash set for I/L-normalized target strings (interleaved 8-byte slots)
 struct FlatILSet {
     struct Slot {
@@ -260,6 +301,9 @@ struct FlatILSet {
     std::vector<Slot> slots;
     size_t mask = 0;
     const std::vector<std::string>* strings = nullptr;
+    ForeignILSet foreign; // unused when unsharded
+    int ext_shard_idx = 0;
+    int ext_n_shards = 1;
 
     void build(const std::vector<std::string>& strs, const std::vector<uint64_t>& pre_hashes) {
         strings = &strs;
@@ -284,6 +328,7 @@ struct FlatILSet {
     }
 
     inline bool contains_il(const char* s, size_t len, uint64_t h) const {
+        if (ext_n_shards > 1 && ext_shard_of(h, ext_n_shards) != ext_shard_idx) return foreign.contains(h);
         if (slots.empty()) return false;
         uint32_t tag = static_cast<uint32_t>(h ^ (h >> 32));
         size_t slot = static_cast<size_t>(tag) & mask;
@@ -477,6 +522,15 @@ inline DigestDB build_digest_db(
     std::vector<std::vector<std::vector<RawOcc>>> tl_shards(static_cast<size_t>(nt), std::vector<std::vector<RawOcc>>(N_SHARDS));
     const int32_t n_prots = static_cast<int32_t>(order.size());
 
+    // Targets of other external shards stay forbidden as decoys: pass 0 counts windows to size their set, pass 1 digests
+    detail::FlatILSet forbidden_il;
+    const bool keep_foreign = ext_n_shards > 1 && n_decoys_per_target > 0;
+    if (keep_foreign) {
+        forbidden_il.ext_shard_idx = ext_shard_idx;
+        forbidden_il.ext_n_shards = ext_n_shards;
+    }
+    size_t n_windows = 0;
+    for (int pass = keep_foreign ? 0 : 1; pass < 2; ++pass)
 #ifdef _OPENMP
     #pragma omp parallel num_threads(nt)
 #endif
@@ -489,9 +543,15 @@ inline DigestDB build_digest_db(
         auto& my_shards = tl_shards[static_cast<size_t>(tid)];
         std::vector<size_t> cuts;
         cuts.reserve(256);
+        std::vector<uint64_t> my_foreign; // hashes of one protein, inserted once their slots are prefetched
 
 #ifdef _OPENMP
-        #pragma omp for schedule(dynamic, 64)
+        #pragma omp single
+#endif
+        if (keep_foreign && pass == 1) forbidden_il.foreign.reserve(n_windows);
+
+#ifdef _OPENMP
+        #pragma omp for schedule(dynamic, 64) reduction(+ : n_windows)
 #endif
         for (int32_t pid = 0; pid < n_prots; ++pid) {
             const std::string& seq = prot_seqs[order[static_cast<size_t>(pid)]];
@@ -500,12 +560,22 @@ inline DigestDB build_digest_db(
             auto add_occ = [&](size_t s0, size_t s1, uint8_t mc) {
                 size_t len = s1 - s0;
                 if (len < static_cast<size_t>(min_len) || len > static_cast<size_t>(max_len) || len > 65535) return;
+                if (pass == 0) {
+                    ++n_windows;
+                    return;
+                }
                 for (size_t k = s0; k < s1; ++k) {
                     unsigned char c = static_cast<unsigned char>(seq[k]);
                     if (c >= 128 || aa[c] < 0.0) return;
                 }
                 uint64_t h = detail::fnv1a_il(seq.data() + s0, len);
-                if (ext_n_shards > 1 && static_cast<int>((h >> 40) % static_cast<uint64_t>(ext_n_shards)) != ext_shard_idx) return;
+                if (ext_n_shards > 1 && detail::ext_shard_of(h, ext_n_shards) != ext_shard_idx) {
+                    if (keep_foreign) {
+                        forbidden_il.foreign.prefetch(h);
+                        my_foreign.push_back(h);
+                    }
+                    return;
+                }
                 size_t sh = static_cast<size_t>((h >> 24) & (N_SHARDS - 1));
                 my_shards[sh].push_back(RawOcc{h, pid, static_cast<uint32_t>(s0), static_cast<uint16_t>(len), mc});
             };
@@ -560,6 +630,8 @@ inline DigestDB build_digest_db(
                     add_occ(0, n, n_int);
                 }
             }
+            for (uint64_t h : my_foreign) forbidden_il.foreign.insert(h);
+            my_foreign.clear();
         }
     }
 
@@ -672,7 +744,6 @@ inline DigestDB build_digest_db(
         db.pep_prot_offsets.push_back(static_cast<int64_t>(db.pep_prot_ids.size()));
     }
 
-    detail::FlatILSet forbidden_il;
     forbidden_il.build(db.target_peps_il, target_hashes);
 
     // Step 3: Parallel paired-decoy generation into a single flat char arena + exact deterministic prefix-sum layout
@@ -777,6 +848,8 @@ inline DigestDB build_digest_db(
             pf_counts[static_cast<size_t>(new_id)] = cnt_sum;
         }
     }
+
+    forbidden_il.foreign.slots.reset();
 
     std::vector<int32_t> pair_ids(static_cast<size_t>(n_u), -1);
     std::vector<size_t> pf_offs(static_cast<size_t>(n_u) + 1, 0);

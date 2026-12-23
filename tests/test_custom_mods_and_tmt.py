@@ -349,6 +349,54 @@ def test_sharded_nonspecific_dda_end_to_end_matches_unsharded(tmp_path: Path, mo
     assert set(r1.protein_matrix.index) == set(r4.protein_matrix.index)
 
 
+def _digest_nonspecific(seqs: list[str], sh: int = 0, n_sh: int = 1, threads: int = 2) -> list[tuple[str, ...]]:
+    names = [f"P{i}" for i in range(len(seqs))]
+    db = ext.build_digest_db(names, seqs, 8, 15, 0, 3, False, False, False, 0, True, False, threads, [], [], 5, sh, n_sh)
+    s = [x.replace("I", "L") for x in db.get_sequences(list(range(db.n_pairs * 4)))]
+    return [tuple(s[i:i + 4]) for i in range(0, len(s), 4)]
+
+
+def _proteome_containing_its_own_decoys() -> list[str]:
+    """Six 9-mers plus the three decoys each would get alone, so every decoy is itself a real target."""
+    parents = ["AVSPEDTLK", "TGFLEQDVR", "HSYVAGELN", "WDTAPLSVE", "FNGKELTVA", "QMLDSAYEV"]
+    decoys = [d for p in parents for row in _digest_nonspecific([p]) if row[0] == p for d in row[1:]]
+    assert len(decoys) == 18
+    return parents + decoys
+
+
+@pytest.mark.parametrize("n_sh", [2, 4, 8])
+@pytest.mark.parametrize("threads", [1, 4])
+def test_sharded_decoys_never_equal_targets_of_other_shards(n_sh: int, threads: int) -> None:
+    """The union of all shards must be the unsharded target/decoy database, with no decoy equal to any target."""
+    seqs = _proteome_containing_its_own_decoys()
+    sharded = [row for sh in range(n_sh) for row in _digest_nonspecific(seqs, sh, n_sh, threads)]
+    targets = {row[0] for row in sharded}
+    assert not [d for row in sharded for d in row[1:] if d in targets]
+    assert sorted(sharded) == sorted(_digest_nonspecific(seqs))
+
+
+def test_sharded_search_does_not_report_true_peptides_as_decoys(tmp_path: Path, monkeypatch) -> None:
+    from cupella.library import AA_MASS
+    seqs = _proteome_containing_its_own_decoys()
+    fa = tmp_path / "p.fasta"
+    fa.write_text("".join(f">P{i}\n{s}\n" for i, s in enumerate(seqs)))
+    lines: list[str] = []
+    for i, pep in enumerate(seqs):
+        masses = [AA_MASS[c] for c in pep]
+        pm = sum(masses) + 18.010565
+        b = np.cumsum(masses[:-1])
+        peaks = sorted([(m + 1.007276466621, 5000.0) for m in b] + [(pm - m + 1.007276466621, 6000.0) for m in b])
+        lines += ["BEGIN IONS", f"TITLE=scan_{i + 1}", f"RTINSECONDS={60 + i * 10}", f"PEPMASS={pm / 2 + 1.007276466621:.6f}", "CHARGE=2+"]
+        lines += [f"{mz:.5f} {inten:.1f}" for mz, inten in peaks] + ["END IONS"]
+    mgf = tmp_path / "p.mgf"
+    mgf.write_text("\n".join(lines) + "\n")
+    monkeypatch.setattr(engine, "_DDA_SHARD_OCC_THRESHOLD", 10)
+    monkeypatch.setattr(engine, "_DDA_SHARD_TARGET_OCC", 400.0)
+    psms = cupella.search(mgf, fa, enzyme="nonspecific", threads=2).psms
+    assert len(psms) == len(seqs)
+    assert psms["is_target"].all(), psms.loc[~psms["is_target"].astype(bool), "sequence"].tolist()
+
+
 def test_merge_dda_p2_top5_label_free_tie_break() -> None:
     """Exact comb_score ties across shards must never prefer targets (decoy_rank == 0) over decoys."""
     from cupella.engine import _merge_dda_p2_top5
