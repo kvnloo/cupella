@@ -349,54 +349,6 @@ def test_sharded_nonspecific_dda_end_to_end_matches_unsharded(tmp_path: Path, mo
     assert set(r1.protein_matrix.index) == set(r4.protein_matrix.index)
 
 
-def _digest_nonspecific(seqs: list[str], sh: int = 0, n_sh: int = 1, threads: int = 2) -> list[tuple[str, ...]]:
-    names = [f"P{i}" for i in range(len(seqs))]
-    db = ext.build_digest_db(names, seqs, 8, 15, 0, 3, False, False, False, 0, True, False, threads, [], [], 5, sh, n_sh)
-    s = [x.replace("I", "L") for x in db.get_sequences(list(range(db.n_pairs * 4)))]
-    return [tuple(s[i:i + 4]) for i in range(0, len(s), 4)]
-
-
-def _proteome_containing_its_own_decoys() -> list[str]:
-    """Six 9-mers plus the three decoys each would get alone, so every decoy is itself a real target."""
-    parents = ["AVSPEDTLK", "TGFLEQDVR", "HSYVAGELN", "WDTAPLSVE", "FNGKELTVA", "QMLDSAYEV"]
-    decoys = [d for p in parents for row in _digest_nonspecific([p]) if row[0] == p for d in row[1:]]
-    assert len(decoys) == 18
-    return parents + decoys
-
-
-@pytest.mark.parametrize("n_sh", [2, 4, 8])
-@pytest.mark.parametrize("threads", [1, 4])
-def test_sharded_decoys_never_equal_targets_of_other_shards(n_sh: int, threads: int) -> None:
-    """The union of all shards must be the unsharded target/decoy database, with no decoy equal to any target."""
-    seqs = _proteome_containing_its_own_decoys()
-    sharded = [row for sh in range(n_sh) for row in _digest_nonspecific(seqs, sh, n_sh, threads)]
-    targets = {row[0] for row in sharded}
-    assert not [d for row in sharded for d in row[1:] if d in targets]
-    assert sorted(sharded) == sorted(_digest_nonspecific(seqs))
-
-
-def test_sharded_search_does_not_report_true_peptides_as_decoys(tmp_path: Path, monkeypatch) -> None:
-    from cupella.library import AA_MASS
-    seqs = _proteome_containing_its_own_decoys()
-    fa = tmp_path / "p.fasta"
-    fa.write_text("".join(f">P{i}\n{s}\n" for i, s in enumerate(seqs)))
-    lines: list[str] = []
-    for i, pep in enumerate(seqs):
-        masses = [AA_MASS[c] for c in pep]
-        pm = sum(masses) + 18.010565
-        b = np.cumsum(masses[:-1])
-        peaks = sorted([(m + 1.007276466621, 5000.0) for m in b] + [(pm - m + 1.007276466621, 6000.0) for m in b])
-        lines += ["BEGIN IONS", f"TITLE=scan_{i + 1}", f"RTINSECONDS={60 + i * 10}", f"PEPMASS={pm / 2 + 1.007276466621:.6f}", "CHARGE=2+"]
-        lines += [f"{mz:.5f} {inten:.1f}" for mz, inten in peaks] + ["END IONS"]
-    mgf = tmp_path / "p.mgf"
-    mgf.write_text("\n".join(lines) + "\n")
-    monkeypatch.setattr(engine, "_DDA_SHARD_OCC_THRESHOLD", 10)
-    monkeypatch.setattr(engine, "_DDA_SHARD_TARGET_OCC", 400.0)
-    psms = cupella.search(mgf, fa, enzyme="nonspecific", threads=2).psms
-    assert len(psms) == len(seqs)
-    assert psms["is_target"].all(), psms.loc[~psms["is_target"].astype(bool), "sequence"].tolist()
-
-
 def test_merge_dda_p2_top5_label_free_tie_break() -> None:
     """Exact comb_score ties across shards must never prefer targets (decoy_rank == 0) over decoys."""
     from cupella.engine import _merge_dda_p2_top5
@@ -468,3 +420,148 @@ def test_merge_dda_p2_top5_recomputes_delta_poisson_and_norm_delta_xcorr() -> No
     assert abs(float(m["delta_next"][1]) - (12.0 - 15.0)) < 1e-12
     assert abs(float(m["delta_poisson"][1]) - (11.0 - 18.0)) < 1e-12
     assert abs(float(m["delta_xcorr"][1]) - ((1.5 - 2.5) / max(0.5, abs(1.5)))) < 1e-12
+
+
+def test_semi_tryptic_occurrence_estimator_shards_dense_proteome(tmp_path, monkeypatch) -> None:
+    """Verify _search_dda_pipeline's exact semi-tryptic occurrence sum triggers sharding (>1 shard) where 0.7.0's 2*tot_aa failed to shard."""
+    from cupella import _cupella_ext as ext, engine as _eng
+    # 20 proteins x 300 aa = 6,000 tot_aa -> 0.7.0 estimate 2*tot_aa = 12,000 <= 15,000 (1 shard!),
+    # whereas exact semi-tryptic occurrence count is > 25,000 > 15,000 (>= 2 shards!).
+    seq = ("A" * 9 + "K") * 30
+    fa = tmp_path / "semi.fasta"
+    fa.write_text("".join(f">P{i:02d}\n{seq}\n" for i in range(20)))
+    run = ext.from_arrays(
+        np.array([0, 2], np.int64), np.array([300.0, 500.0], np.float64), np.array([1e4, 1e4], np.float32),
+        np.array([1], np.int32), np.array([2], np.uint8), np.array([1.0], np.float32),
+        np.array([500.0], np.float64), np.array([499.0], np.float64), np.array([501.0], np.float64), np.array([2], np.int32),
+    )
+    seen_n_shards: list[int] = []
+    orig_build = ext.build_digest_db
+    def spy_build(*a, **kw):
+        seen_n_shards.append(int(a[-1]))
+        return orig_build(*a, **kw)
+    monkeypatch.setattr(ext, "build_digest_db", spy_build)
+    monkeypatch.setattr(_eng, "_DDA_SHARD_OCC_THRESHOLD", 15_000)
+    monkeypatch.setattr(_eng, "_DDA_SHARD_TARGET_OCC", 12_000.0)
+    _eng._search_dda_pipeline([tmp_path / "s.mzML"], fa, False, False, False, True, 0.01, 0.01, 1, None, first_run=run, enzyme="semi-tryptic")
+    assert seen_n_shards and max(seen_n_shards) >= 2, f"Expected sharded semi-tryptic build (>=2 shards), got {seen_n_shards}"
+
+
+def test_pooled_cross_shard_pass1_calibration_sparse_fasta(tmp_path, monkeypatch) -> None:
+    """Verify forced-shard DDA pools Pass-1 calibration hits from non-zero shards when shard 0 has 0 matching peptides."""
+    from cupella import _cupella_ext as ext, engine as _eng
+    # Find a peptide whose I/L FNV-1a shard hash lands in shard 1 (not shard 0!) for n_shards=2
+    target_pep = None
+    for ch in "ACDEFGHKLMNPQRSTVWY":
+        cand = f"PEPTIDE{ch}LM"
+        h = 14695981039346656037
+        for c in cand.replace("I", "L"):
+            h = ((h ^ ord(c)) * 1099511628211) & ((1 << 64) - 1)
+        if ((h >> 40) % 2) == 1:
+            target_pep = cand
+            break
+    assert target_pep is not None
+    # Build 2-protein FASTA (2 shards): P0 has unrelated residues, P1 has ONLY target_pep
+    fa = tmp_path / "sparse.fasta"
+    fa.write_text(f">P00\n{'G'*20}\n>P01\n{target_pep}\n")
+    aa_m = {"A":71.03711,"C":160.03065,"D":115.02694,"E":129.04259,"F":147.06841,"G":57.02146,"H":137.05891,"I":113.08406,"K":128.09496,"L":113.08406,"M":131.04049,"N":114.04293,"P":97.05276,"Q":128.05858,"R":156.10111,"S":87.03203,"T":101.04768,"V":99.06841,"W":186.07931,"Y":163.06333}
+    H = 1.007276466812; H2O = 18.010564684
+    b_ions, y_ions = [], []
+    s = H
+    for c in target_pep[:-1]: s += aa_m[c]; b_ions.append(s)
+    s = H2O + H
+    for c in reversed(target_pep[1:]): s += aa_m[c]; y_ions.append(s)
+    pmz = (sum(aa_m[c] for c in target_pep) + H2O + 2 * H) / 2.0
+    pks = np.sort(np.asarray(b_ions + y_ions, dtype=np.float64))
+    ints = np.full(pks.size, 1e4, dtype=np.float32)
+    offs = [0]; mzs = []; ivs = []; sn = []; ml = []; rt = []; pm = []; lo = []; hi = []; ch_l = []
+    for k in range(30):
+        mzs.extend((pks * (1.0 + 4e-6)).tolist()); ivs.extend(ints.tolist()); offs.append(len(mzs))
+        sn.append(k + 1); ml.append(2); rt.append(float(k + 1)); pm.append(pmz * (1.0 + 4e-6)); lo.append(pmz - 1.0); hi.append(pmz + 1.0); ch_l.append(2)
+    run = ext.from_arrays(np.asarray(offs, np.int64), np.asarray(mzs, np.float64), np.asarray(ivs, np.float32), np.asarray(sn, np.int32), np.asarray(ml, np.uint8), np.asarray(rt, np.float32), np.asarray(pm, np.float64), np.asarray(lo, np.float64), np.asarray(hi, np.float64), np.asarray(ch_l, np.int32))
+    cal_n_hits: list[int] = []
+    orig_cal = _eng.calibrate_dda_mass
+    def spy_cal(p1_dict, *a, **kw):
+        cal_n_hits.append(int(np.asarray(p1_dict["spec_idx"]).size))
+        return orig_cal(p1_dict, *a, **kw)
+    monkeypatch.setattr(_eng, "calibrate_dda_mass", spy_cal)
+    monkeypatch.setattr(_eng, "_DDA_SHARD_OCC_THRESHOLD", 10)
+    monkeypatch.setattr(_eng, "_DDA_SHARD_TARGET_OCC", 1000.0)
+    _eng._search_dda_pipeline([tmp_path / "syn.mzML"], fa, False, False, False, True, 0.01, 0.01, 1, None, first_run=run, enzyme="nonspecific")
+    # In 0.7.0 shard 0 alone had 0 hits for target_pep -> calibrate_dda_mass saw 0 hits; pooled Pass-1 sees >= 30!
+    assert len(cal_n_hits) >= 1 and cal_n_hits[-1] >= 30, f"Expected pooled Pass-1 calibration >= 30 hits across shards, got {cal_n_hits}"
+
+
+def _digest_nonspecific(seqs: list[str], sh: int = 0, n_sh: int = 1, threads: int = 2) -> list[tuple[str, ...]]:
+    names = [f"P{i}" for i in range(len(seqs))]
+    db = ext.build_digest_db(names, seqs, 8, 15, 0, 3, False, False, False, 0, True, False, threads, [], [], 5, sh, n_sh)
+    s = [x.replace("I", "L") for x in db.get_sequences(list(range(db.n_pairs * 4)))]
+    return [tuple(s[i:i + 4]) for i in range(0, len(s), 4)]
+
+
+def _proteome_containing_its_own_decoys() -> list[str]:
+    """Six 9-mers plus the three decoys each would get alone, so every decoy is itself a real target."""
+    parents = ["AVSPEDTLK", "TGFLEQDVR", "HSYVAGELN", "WDTAPLSVE", "FNGKELTVA", "QMLDSAYEV"]
+    decoys = [d for p in parents for row in _digest_nonspecific([p]) if row[0] == p for d in row[1:]]
+    assert len(decoys) == 18
+    return parents + decoys
+
+
+@pytest.mark.parametrize("n_sh", [2, 4, 8])
+@pytest.mark.parametrize("threads", [1, 4])
+def test_sharded_decoys_never_equal_targets_of_other_shards(n_sh: int, threads: int) -> None:
+    """The union of all shards must be the unsharded target/decoy database, with no decoy equal to any target."""
+    seqs = _proteome_containing_its_own_decoys()
+    sharded = [row for sh in range(n_sh) for row in _digest_nonspecific(seqs, sh, n_sh, threads)]
+    targets = {row[0] for row in sharded}
+    assert not [d for row in sharded for d in row[1:] if d in targets]
+    assert sorted(sharded) == sorted(_digest_nonspecific(seqs))
+
+
+def test_sharded_search_does_not_report_true_peptides_as_decoys(tmp_path: Path, monkeypatch) -> None:
+    from cupella.library import AA_MASS
+    seqs = _proteome_containing_its_own_decoys()
+    fa = tmp_path / "p.fasta"
+    fa.write_text("".join(f">P{i}\n{s}\n" for i, s in enumerate(seqs)))
+    lines: list[str] = []
+    for i, pep in enumerate(seqs):
+        masses = [AA_MASS[c] for c in pep]
+        pm = sum(masses) + 18.010565
+        b = np.cumsum(masses[:-1])
+        peaks = sorted([(m + 1.007276466621, 5000.0) for m in b] + [(pm - m + 1.007276466621, 6000.0) for m in b])
+        lines += ["BEGIN IONS", f"TITLE=scan_{i + 1}", f"RTINSECONDS={60 + i * 10}", f"PEPMASS={pm / 2 + 1.007276466621:.6f}", "CHARGE=2+"]
+        lines += [f"{mz:.5f} {inten:.1f}" for mz, inten in peaks] + ["END IONS"]
+    mgf = tmp_path / "p.mgf"
+    mgf.write_text("\n".join(lines) + "\n")
+    monkeypatch.setattr(engine, "_DDA_SHARD_OCC_THRESHOLD", 10)
+    monkeypatch.setattr(engine, "_DDA_SHARD_TARGET_OCC", 400.0)
+    psms = cupella.search(mgf, fa, enzyme="nonspecific", threads=2).psms
+    assert len(psms) == len(seqs)
+    assert psms["is_target"].all(), psms.loc[~psms["is_target"].astype(bool), "sequence"].tolist()
+
+
+def test_pr20_sharded_vs_unsharded_exact_protein_ids() -> None:
+    """Verify PR #20 ForeignILSet sharding preserves exact per-target protein_ids lists bit-for-bit vs unsharded."""
+    from cupella import _cupella_ext as ext
+    names = ["P0", "P1", "P2", "P3", "P4"]
+    seqs = [
+        "MAAAAAPEPTIDEKGGGGGGVLK",
+        "MSSSSSPEPTLDEKTTTTTTVLK",  # shares I/L-identical PEPTIDEK/PEPTLDEK with P0
+        "MDDDDDAKLMNPQRKAAAAAK",
+        "MEEEEEAKIMNPQRKGGGGGPEPTIDEK",  # shares both!
+        "MFFFFFGHIKLMNPQRSTVWYK",
+    ]
+    for enz_code in (1, 5):  # semi-tryptic & nonspecific
+        db1 = ext.build_digest_db(names, seqs, 7, 14, 1, 3, False, False, False, 0, True, False, 2, [], [], enz_code, 0, 1)
+        off1, ids1 = db1.pep_prot_csr()
+        tils1 = db1.get_target_peps_il(list(range(len(off1) - 1)))
+        map1 = {til: ids1[int(off1[i]) : int(off1[i + 1])].tolist() for i, til in enumerate(tils1)}
+        map_sh: dict[str, list[int]] = {}
+        for sh in range(4):
+            dbs = ext.build_digest_db(names, seqs, 7, 14, 1, 3, False, False, False, 0, True, False, 2, [], [], enz_code, sh, 4)
+            offs, idss = dbs.pep_prot_csr()
+            tilss = dbs.get_target_peps_il(list(range(len(offs) - 1)))
+            for i, til in enumerate(tilss):
+                assert til not in map_sh, f"Duplicate target_il {til} across shards!"
+                map_sh[til] = idss[int(offs[i]) : int(offs[i + 1])].tolist()
+        assert map_sh == map1, f"Sharded protein_ids mismatch for enz_code={enz_code}"

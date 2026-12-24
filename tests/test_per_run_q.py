@@ -334,3 +334,65 @@ def test_r2_dia_rename_reverse_and_thread_invariance(tmp_path: Path) -> None:
         assert int(fin.sum()) >= 30
         assert float(np.max(np.abs(a[fin] - b[fin]))) == 0.0
         assert float(np.max(np.abs(a[fin] - c[fin]))) == 0.0
+
+
+
+def test_quantify_dia_proteins_gates_run_protein_q_against_donor_leak() -> None:
+    """When a protein has cohort protein_q <= 0.01 (donated by r0) and a single precursor with run_precursor_q <= 0.01
+    in r1, run_protein_q > 0.01 in r1 must keep (P1, r1) NaN in protein_matrix (strict donor-conditioned MBR control)."""
+    df = pd.DataFrame({
+        "is_target": [True, True, True, True],
+        "precursor_q": [0.001, 0.001, 0.001, 0.001],
+        "run_precursor_q": [0.001, 0.008, 0.001, 0.001],
+        "protein_q": [0.0005, 0.0005, 0.0005, 0.0005],
+        "run_protein_q": [0.0005, 0.12, 0.0005, 0.0005],
+        "prec_idx": [0, 0, 1, 1],
+        "run_idx": [0, 1, 0, 1],
+        "run_id": ["r0", "r1", "r0", "r1"],
+        "protein_group": ["P1", "P1", "P2", "P2"],
+        **{f"fa_{i}": [100.0, 50.0, 100.0, 100.0] for i in range(12)},
+    })
+    pm, cm, _ = engine._quantify_dia_proteins(df, ["r0", "r1"], 0.01)
+    assert np.isfinite(pm.loc["P1", "r0"]) and int(cm.loc["P1", "r0"]) == 1
+    assert np.isnan(pm.loc["P1", "r1"]) and int(cm.loc["P1", "r1"]) == 0
+    assert np.isfinite(pm.loc["P2", "r0"]) and np.isfinite(pm.loc["P2", "r1"])
+
+
+
+def test_attested_q_of_blocks_homologous_shared_peptide_false_transfer() -> None:
+    """When a shared conserved peptide (e.g. Actin) is razor-assigned to ACT1_YEAST in the cohort (because
+    donor runs have abundant unique Yeast peptides), a pure Human run that explains that shared peptide
+    parsimoniously via ACTB_HUMAN alone must assign run_protein_q == 1.0 (not 0.001) to the ACT1_YEAST row."""
+    from cupella.fdr import infer_protein_groups
+    # 3 peptides: pep 0 unique to HUMAN (prot 0), pep 1 shared HUMAN+YEAST (prots 0,1), pep 2 & 3 unique to YEAST (prot 1)
+    # plus 20 background target/decoy proteins so q-values can reach <= 0.01
+    pnames = ["ACTB_HUMAN", "ACT1_YEAST"] + [f"BG_{i}" for i in range(60)]
+    offsets = [0, 1, 3, 4, 5]
+    pids = [0, 0, 1, 1]
+    for i in range(60):
+        pids.append(2 + i)
+        offsets.append(len(pids))
+    pep_off = np.array(offsets, dtype=np.int64)
+    pep_ids = np.array(pids, dtype=np.int32)
+
+    # Cohort: ACT1_YEAST has 2 strong unique peptides (peps 2,3) + shared pep 1; ACTB_HUMAN has 1 unique peptide (pep 0)
+    coh_peps = np.array([0, 1, 2, 3] + [4 + i for i in range(60)], dtype=np.int32)
+    coh_sc = np.array([12.0, 11.0, 15.0, 14.0] + [10.0] * 55 + [1.0] * 5, dtype=np.float64)
+    coh_dr = np.array([0, 0, 0, 0] + [0] * 55 + [1] * 5, dtype=np.int32)
+    g_coh = infer_protein_groups(coh_sc, coh_dr, coh_peps, pep_off, pep_ids, pnames, 3, 1)
+    # Cohort razor assigns shared pep 1 to ACT1_YEAST (2 unique + 1 shared = 3 peptides > ACTB_HUMAN's 1 unique + 1 shared = 2)
+    assert g_coh.name_of(np.array([1]), np.array([0]), [""])[0] == "ACT1_YEAST"
+
+    # Run 1 (pure Human): peps 2 & 3 (unique Yeast) are ABSENT! Only pep 0 (unique Human), pep 1 (shared), and BG observed
+    r1_peps = np.array([0, 1] + [4 + i for i in range(60)], dtype=np.int32)
+    r1_sc = np.array([12.0, 11.0] + [10.0] * 55 + [1.0] * 5, dtype=np.float64)
+    r1_dr = np.array([0, 0] + [0] * 55 + [1] * 5, dtype=np.int32)
+    g_r1 = infer_protein_groups(r1_sc, r1_dr, r1_peps, pep_off, pep_ids, pnames, 3, 1)
+    # In Run 1, parsimony subsumes ACT1_YEAST completely into ACTB_HUMAN!
+    assert g_r1.name_of(np.array([1]), np.array([0]), [""])[0] == "ACTB_HUMAN"
+    # Raw q_of(pep 1) would leak ACTB_HUMAN's confident q-value onto cohort group ACT1_YEAST; attested_q_of returns 1.0!
+    q_raw = g_r1.q_of(np.array([0, 1]), np.array([0, 0]))
+    q_att = g_r1.attested_q_of(np.array([0, 1]), np.array([0, 0]), g_coh)
+    assert q_raw[0] < 0.05 and q_raw[1] < 0.05
+    assert q_att[0] == q_raw[0]
+    assert q_att[1] == 1.0

@@ -13,6 +13,8 @@ import pandas as pd
 import pytest
 
 import cupella
+from protein_groups_reference import _splitmix64_str
+
 from cupella import _cupella_ext as ext
 from cupella import cli, fdr, library, ptm, quant, twin
 
@@ -50,7 +52,7 @@ def _write_synthetic_mgf(path: Path, n_spec: int, seed: int = 1, plant_seq: str 
 
 
 def test_version_and_api_contract() -> None:
-    assert cupella.__version__ == "0.7.0"
+    assert cupella.__version__ == "0.8.0"
     params = set(inspect.signature(cupella.search).parameters.keys())
     assert params == {"spectra", "fasta", "library", "modifications", "enzyme", "design", "fdr", "flr", "threads"}
 
@@ -341,7 +343,7 @@ def test_picked_protein_group_matches_laplace_bayes_twin() -> None:
     assert len(rows2) > 0
     best_pep = {(int(o), int(d)): float(s) for s, o, d in zip(sc2, op2, dr2)}
     op_to_p = {o: p for p, ops_l in prot_ops.items() for o in ops_l}
-    p_fold = {p: int(fdr._splitmix64_str(pnames2[p]) % 5) for p in range(n_p2)}
+    p_fold = {p: int(_splitmix64_str(pnames2[p]) % 5) for p in range(n_p2)}
     keys = sorted(best_pep.keys())
     k_sc = np.array([best_pep[k] for k in keys], dtype=np.float64)
     k_ist = np.array([k[1] == 0 for k in keys], dtype=bool)
@@ -745,7 +747,7 @@ def test_sequence_hash_cv_fold_stability() -> None:
         gids = fdr.sequence_cv_group_ids(ils)
         # Verify exact bit parity with _splitmix64_str
         for s_v, g_v in zip(ils, gids.tolist()):
-            assert int(g_v) == fdr._splitmix64_str(s_v)
+            assert int(g_v) == _splitmix64_str(s_v)
         folds = fdr.assign_group_folds(gids[inv], n_folds=3)
         out: dict[str, int] = {}
         for o_i, f_i in zip(inv.tolist(), folds.tolist()):

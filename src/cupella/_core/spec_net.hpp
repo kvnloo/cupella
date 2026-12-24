@@ -1,0 +1,648 @@
+#pragma once
+// Deterministic C++20 1D residual sequence ConvNet with full-fragment mobile-proton prefix/suffix pooling
+// for run-specific MS2 fragment-intensity residual learning on top of additive + boosted-tree logits.
+//
+// Strictly out-of-fold by peptide family (identical fold for target and all paired decoys), 0-initialized
+// output head (Epoch 0 == exact tree baseline), early-stopped on held-out peptide families, and reduced
+// across 16 fixed deterministic chunks so 1 thread and N threads produce bit-identical IEEE-754 weights.
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <numeric>
+#include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
+#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__) && !defined(__SANITIZE_ADDRESS__)
+#define CUPELLA_SPEC_CLONES __attribute__((target_clones("default", "avx2", "avx512f"), noinline))
+#else
+#define CUPELLA_SPEC_CLONES
+#endif
+
+namespace cupella {
+namespace spec_net {
+
+constexpr int kDim = 48;
+constexpr int kKernel = 5;
+constexpr int kHalf = kKernel / 2;
+constexpr int kDepth = 4;
+constexpr int kDilations[kDepth] = {1, 2, 4, 1};
+constexpr int kTokens = 25;         // 0=other, 1..20=ACDEFGHIKLMNPQRSTVWY, 21=M(ox), 22=pS, 23=pT, 24=pY
+constexpr int kPos = 10;            // clamped distance 0..9 from N- and C-terminus
+constexpr int kCharges = 5;         // precursor charge 1..5+
+constexpr int kBondGlobal = 8;      // bond/peptide scalar physics features
+constexpr int kBondIn = 4 * kDim + kBondGlobal;   // [h_{b-1}, h_b, mean(h_{0..b-1}), mean(h_{b..L-1}), g_b] = 136
+constexpr int kBondHid = 64;
+constexpr int kSlots = 8;           // (loss in 0..1) * 4 + (frag_z - 1) * 2 + (type in 0..1: b=0, y=1)
+constexpr int kBatch = 192;
+constexpr int kChunks = 16;
+
+inline int ion_slot(int type, int frag_charge, int loss) noexcept {
+    if (type < 0 || type > 1 || frag_charge < 1 || frag_charge > 2) return -1;
+    const int l = loss != 0 ? 1 : 0;
+    return l * 4 + (frag_charge - 1) * 2 + type;
+}
+
+inline uint64_t mix64(uint64_t x) noexcept {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
+}
+
+struct Layout {
+    int o_tok = 0;
+    int o_pn = o_tok + kTokens * kDim;
+    int o_pc = o_pn + kPos * kDim;
+    int o_z = o_pc + kPos * kDim;
+    int o_cw[kDepth]{};
+    int o_cb[kDepth]{};
+    int o_wh = 0, o_bh = 0, o_wo = 0, o_bo = 0, total = 0;
+
+    constexpr Layout() noexcept {
+        int cur = o_z + kCharges * kDim;
+        for (int d = 0; d < kDepth; ++d) {
+            o_cw[d] = cur; cur += kKernel * kDim * kDim;
+            o_cb[d] = cur; cur += kDim;
+        }
+        o_wh = cur; cur += kBondIn * kBondHid;
+        o_bh = cur; cur += kBondHid;
+        o_wo = cur; cur += kBondHid * kSlots;
+        o_bo = cur; cur += kSlots;
+        total = cur;
+    }
+};
+
+struct SpecSample {
+    std::vector<uint8_t> tok;       // length L
+    int charge = 2;
+    int has_phospho = 0;
+    std::vector<float> basic_pref;  // length L + 1
+    int64_t ion_begin = 0;
+    int64_t ion_end = 0;
+};
+
+struct SpecDataset {
+    std::vector<SpecSample> pep;
+    std::vector<int16_t> bond;      // size n_ions (1..L-1)
+    std::vector<int8_t> slot;       // size n_ions (0..7)
+    std::vector<float> share;       // size n_ions (observed y_i, sums to 1 per spectrum)
+    std::vector<double> base_f;     // size n_ions (additive + tree logit)
+};
+
+CUPELLA_SPEC_CLONES inline void conv_fwd_32(
+    const float* __restrict in, const float* __restrict W, const float* __restrict b,
+    float* __restrict pre, float* __restrict out, int L, int dil = 1
+) noexcept {
+    for (int t = 0; t < L; ++t) {
+        float* z = pre + t * kDim;
+        for (int j = 0; j < kDim; ++j) z[j] = b[j];
+        for (int k = 0; k < kKernel; ++k) {
+            const int s = t + (k - kHalf) * dil;
+            if (s < 0 || s >= L) continue;
+            const float* x = in + s * kDim;
+            const float* wk = W + k * kDim * kDim;
+            for (int i = 0; i < kDim; i += 4) {
+                const float x0 = x[i], x1 = x[i + 1], x2 = x[i + 2], x3 = x[i + 3];
+                const float* w0 = wk + i * kDim;
+                const float* w1 = w0 + kDim;
+                const float* w2 = w1 + kDim;
+                const float* w3 = w2 + kDim;
+                for (int j = 0; j < kDim; ++j) z[j] += x0 * w0[j] + x1 * w1[j] + x2 * w2[j] + x3 * w3[j];
+            }
+        }
+        const float* xi = in + t * kDim;
+        float* o = out + t * kDim;
+        for (int j = 0; j < kDim; ++j) o[j] = xi[j] + (z[j] > 0.0f ? z[j] : 0.0f);
+    }
+}
+
+inline void transpose_w_32(const float* __restrict W, float* __restrict WT) noexcept {
+    for (int k = 0; k < kKernel; ++k)
+        for (int i = 0; i < kDim; ++i)
+            for (int j = 0; j < kDim; ++j)
+                WT[(k * kDim + j) * kDim + i] = W[(k * kDim + i) * kDim + j];
+}
+
+CUPELLA_SPEC_CLONES inline void conv_bwd_32(
+    const float* __restrict in, const float* __restrict WT, const float* __restrict pre,
+    const float* __restrict dout, float* __restrict din, float* __restrict dW, float* __restrict db,
+    float* __restrict dz_buf, int L, int dil = 1
+) noexcept {
+    for (int t = 0; t < L * kDim; ++t) {
+        din[t] = dout[t];
+        dz_buf[t] = pre[t] > 0.0f ? dout[t] : 0.0f;
+    }
+    for (int t = 0; t < L; ++t) {
+        const float* dz = dz_buf + t * kDim;
+        for (int j = 0; j < kDim; ++j) db[j] += dz[j];
+        for (int k = 0; k < kKernel; ++k) {
+            const int s = t + (k - kHalf) * dil;
+            if (s < 0 || s >= L) continue;
+            const float* x = in + s * kDim;
+            float* dx = din + s * kDim;
+            float* dwk = dW + k * kDim * kDim;
+            const float* wtk = WT + k * kDim * kDim;
+            for (int i = 0; i < kDim; ++i) {
+                const float xi = x[i];
+                float* dwi = dwk + i * kDim;
+                for (int j = 0; j < kDim; ++j) dwi[j] += xi * dz[j];
+            }
+            for (int j = 0; j < kDim; j += 4) {
+                const float z0 = dz[j], z1 = dz[j + 1], z2 = dz[j + 2], z3 = dz[j + 3];
+                const float* wt0 = wtk + j * kDim;
+                const float* wt1 = wt0 + kDim;
+                const float* wt2 = wt1 + kDim;
+                const float* wt3 = wt2 + kDim;
+                for (int i = 0; i < kDim; ++i) dx[i] += z0 * wt0[i] + z1 * wt1[i] + z2 * wt2[i] + z3 * wt3[i];
+            }
+        }
+    }
+}
+
+struct Scratch {
+    std::vector<float> act;
+    std::vector<float> pre;
+    std::vector<float> pref;
+    std::vector<float> bond_u;
+    std::vector<float> bond_h;
+    std::vector<float> bond_out;
+    std::vector<float> d_act, d_nxt, dz, d_pref_n, d_suff_c;
+
+    void ensure(int L) {
+        const size_t n = static_cast<size_t>(std::max(2, L));
+        if (act.size() < (kDepth + 1) * n * kDim) {
+            act.resize((kDepth + 1) * n * kDim);
+            pre.resize(kDepth * n * kDim);
+            pref.resize((n + 1) * kDim);
+            bond_u.resize(n * kBondIn);
+            bond_h.resize(n * kBondHid);
+            bond_out.resize(n * kSlots);
+            d_act.resize(n * kDim);
+            d_nxt.resize(n * kDim);
+            dz.resize(n * kDim);
+            d_pref_n.resize(n * kDim);
+            d_suff_c.resize(n * kDim);
+        }
+    }
+};
+
+struct SpecConvModel {
+    static constexpr Layout kLay{};
+    bool valid = false;
+    int epochs_trained = 0;
+    double loss_start = 0.0;
+    double loss_end = 0.0;
+    double angle_tree = 0.0;
+    double angle_end = 0.0;
+    std::vector<float> params;
+
+    inline void forward_peptide(
+        const uint8_t* tok, int L, int charge, int has_phospho, const float* basic_pref, Scratch& sc
+    ) const noexcept {
+        sc.ensure(L);
+        const float* P = params.data();
+        const int zi = std::clamp(charge - 1, 0, kCharges - 1);
+        const float* ez = P + kLay.o_z + zi * kDim;
+        float* a0 = sc.act.data();
+        for (int t = 0; t < L; ++t) {
+            const float* et = P + kLay.o_tok + static_cast<int>(tok[t]) * kDim;
+            const float* en = P + kLay.o_pn + std::min(t, kPos - 1) * kDim;
+            const float* ec = P + kLay.o_pc + std::min(L - 1 - t, kPos - 1) * kDim;
+            float* dst = a0 + t * kDim;
+            for (int j = 0; j < kDim; ++j) dst[j] = et[j] + en[j] + ec[j] + ez[j];
+        }
+        for (int d = 0; d < kDepth; ++d) {
+            conv_fwd_32(sc.act.data() + d * L * kDim, P + kLay.o_cw[d], P + kLay.o_cb[d],
+                        sc.pre.data() + d * L * kDim, sc.act.data() + (d + 1) * L * kDim, L, kDilations[d]);
+        }
+        const float* h = sc.act.data() + kDepth * L * kDim;
+        float* pf = sc.pref.data();
+        std::fill(pf, pf + kDim, 0.0f);
+        for (int t = 0; t < L; ++t) {
+            const float* ht = h + t * kDim;
+            const float* prev = pf + t * kDim;
+            float* cur = pf + (t + 1) * kDim;
+            for (int j = 0; j < kDim; ++j) cur[j] = prev[j] + ht[j];
+        }
+        const float* pf_tot = pf + L * kDim;
+        const float basic_all = basic_pref[L];
+        const float inv_L = 1.0f / static_cast<float>(L);
+        const float len_f = (static_cast<float>(L) - 12.0f) * 0.1f;
+        const float z2 = (charge == 2) ? 1.0f : 0.0f;
+        const float z3 = (charge == 3) ? 1.0f : 0.0f;
+        const float z4 = (charge >= 4) ? 1.0f : 0.0f;
+        const float mob = (static_cast<float>(charge) - basic_all) * 0.5f;
+        const float ph_f = has_phospho ? 1.0f : 0.0f;
+
+        const float* Wh = P + kLay.o_wh;
+        const float* bh = P + kLay.o_bh;
+        const float* Wo = P + kLay.o_wo;
+        const float* bo = P + kLay.o_bo;
+
+        for (int bond = 1; bond < L; ++bond) {
+            const int bi = bond - 1;
+            float* u = sc.bond_u.data() + bi * kBondIn;
+            const float* hn1 = h + (bond - 1) * kDim;
+            const float* hc1 = h + bond * kDim;
+            const float* pfn = pf + bond * kDim;
+            const float inv_n = 1.0f / static_cast<float>(bond);
+            const float inv_c = 1.0f / static_cast<float>(L - bond);
+            for (int j = 0; j < kDim; ++j) {
+                u[j] = hn1[j];
+                u[kDim + j] = hc1[j];
+                u[2 * kDim + j] = pfn[j] * inv_n;
+                u[3 * kDim + j] = (pf_tot[j] - pfn[j]) * inv_c;
+            }
+            const float bn = basic_pref[bond];
+            const float bc = basic_all - bn;
+            float* g = u + 4 * kDim;
+            g[0] = static_cast<float>(bond) * inv_L;
+            g[1] = len_f; g[2] = z2; g[3] = z3; g[4] = z4;
+            g[5] = mob; g[6] = (bn - bc) * 0.5f; g[7] = ph_f;
+
+            float* hid = sc.bond_h.data() + bi * kBondHid;
+            for (int j = 0; j < kBondHid; ++j) hid[j] = bh[j];
+            for (int i = 0; i < kBondIn; ++i) {
+                const float ui = u[i];
+                const float* wi = Wh + i * kBondHid;
+                for (int j = 0; j < kBondHid; ++j) hid[j] += ui * wi[j];
+            }
+            for (int j = 0; j < kBondHid; ++j) if (hid[j] < 0.0f) hid[j] = 0.0f;
+
+            float* out = sc.bond_out.data() + bi * kSlots;
+            for (int s = 0; s < kSlots; ++s) out[s] = bo[s];
+            for (int j = 0; j < kBondHid; ++j) {
+                const float hj = hid[j];
+                if (hj <= 0.0f) continue;
+                const float* wj = Wo + j * kSlots;
+                for (int s = 0; s < kSlots; ++s) out[s] += hj * wj[s];
+            }
+        }
+    }
+};
+
+inline double backward_sample(
+    const SpecConvModel& mdl, const float WT[kDepth][kKernel * kDim * kDim],
+    const SpecDataset& ds, size_t idx, Scratch& sc, float* __restrict grad
+) noexcept {
+    constexpr Layout kLay{};
+    const SpecSample& sp = ds.pep[idx];
+    const int L = static_cast<int>(sp.tok.size());
+    if (L < 2 || sp.ion_end <= sp.ion_begin) return 0.0;
+    mdl.forward_peptide(sp.tok.data(), L, sp.charge, sp.has_phospho, sp.basic_pref.data(), sc);
+
+    const int64_t a = sp.ion_begin, e = sp.ion_end;
+    const int n_i = static_cast<int>(e - a);
+    double top = -std::numeric_limits<double>::infinity();
+    for (int64_t i = a; i < e; ++i) {
+        const int bi = static_cast<int>(ds.bond[static_cast<size_t>(i)]) - 1;
+        const int sl = static_cast<int>(ds.slot[static_cast<size_t>(i)]);
+        const double fi = ds.base_f[static_cast<size_t>(i)] + static_cast<double>(sc.bond_out[bi * kSlots + sl]);
+        top = std::max(top, fi);
+    }
+    double sum_exp = 0.0;
+    std::array<double, 512> p_stack{};
+    std::vector<double> p_heap;
+    double* p = (n_i <= 512) ? p_stack.data() : (p_heap.resize(static_cast<size_t>(n_i)), p_heap.data());
+    for (int64_t i = a; i < e; ++i) {
+        const int bi = static_cast<int>(ds.bond[static_cast<size_t>(i)]) - 1;
+        const int sl = static_cast<int>(ds.slot[static_cast<size_t>(i)]);
+        const double fi = ds.base_f[static_cast<size_t>(i)] + static_cast<double>(sc.bond_out[bi * kSlots + sl]);
+        const double ev = std::exp(fi - top);
+        p[i - a] = ev;
+        sum_exp += ev;
+    }
+    const double inv_sum = 1.0 / std::max(1e-300, sum_exp);
+    double ce = 0.0, s_cos = 0.0;
+    for (int k = 0; k < n_i; ++k) {
+        p[k] *= inv_sum;
+        const double yk = static_cast<double>(ds.share[static_cast<size_t>(a + k)]);
+        if (yk > 0.0) {
+            ce -= yk * std::log(std::max(p[k], 1e-300));
+            s_cos += std::sqrt(std::max(0.0, p[k]) * yk);
+        }
+    }
+    const double loss = 0.5 * ce + (1.0 - s_cos);
+
+    std::fill(sc.bond_out.begin(), sc.bond_out.begin() + static_cast<size_t>(L - 1) * kSlots, 0.0f);
+    for (int k = 0; k < n_i; ++k) {
+        const double pk = p[k];
+        const double yk = static_cast<double>(ds.share[static_cast<size_t>(a + k)]);
+        const double sq = (yk > 0.0 && pk > 1e-30) ? std::sqrt(pk * yk) : 0.0;
+        const float gf = static_cast<float>(0.5 * (pk - yk) + 0.5 * (s_cos * pk - sq));
+        const int bi = static_cast<int>(ds.bond[static_cast<size_t>(a + k)]) - 1;
+        const int sl = static_cast<int>(ds.slot[static_cast<size_t>(a + k)]);
+        sc.bond_out[bi * kSlots + sl] += gf;
+    }
+
+    const float* P = mdl.params.data();
+    const float* Wh = P + kLay.o_wh;
+    const float* Wo = P + kLay.o_wo;
+    float* dWh = grad + kLay.o_wh;
+    float* dbh = grad + kLay.o_bh;
+    float* dWo = grad + kLay.o_wo;
+    float* dbo = grad + kLay.o_bo;
+
+    std::fill(sc.d_act.begin(), sc.d_act.begin() + static_cast<size_t>(L) * kDim, 0.0f);
+    std::fill(sc.d_pref_n.begin(), sc.d_pref_n.begin() + static_cast<size_t>(L) * kDim, 0.0f);
+    std::fill(sc.d_suff_c.begin(), sc.d_suff_c.begin() + static_cast<size_t>(L) * kDim, 0.0f);
+
+    for (int bond = 1; bond < L; ++bond) {
+        const int bi = bond - 1;
+        const float* dout = sc.bond_out.data() + bi * kSlots;
+        bool any = false;
+        for (int s = 0; s < kSlots; ++s) {
+            if (dout[s] != 0.0f) { any = true; dbo[s] += dout[s]; }
+        }
+        if (!any) continue;
+        const float* hid = sc.bond_h.data() + bi * kBondHid;
+        std::array<float, kBondHid> dhid{};
+        for (int j = 0; j < kBondHid; ++j) {
+            if (hid[j] <= 0.0f) continue;
+            float acc = 0.0f;
+            const float* wj = Wo + j * kSlots;
+            float* dwj = dWo + j * kSlots;
+            for (int s = 0; s < kSlots; ++s) {
+                dwj[s] += hid[j] * dout[s];
+                acc += wj[s] * dout[s];
+            }
+            dhid[static_cast<size_t>(j)] = acc;
+            dbh[j] += acc;
+        }
+        const float* u = sc.bond_u.data() + bi * kBondIn;
+        std::array<float, 4 * kDim> du{};
+        for (int i = 0; i < kBondIn; ++i) {
+            const float ui = u[i];
+            float* dwi = dWh + i * kBondHid;
+            const float* wi = Wh + i * kBondHid;
+            float acc = 0.0f;
+            for (int j = 0; j < kBondHid; ++j) {
+                dwi[j] += ui * dhid[static_cast<size_t>(j)];
+                if (i < 4 * kDim) acc += wi[j] * dhid[static_cast<size_t>(j)];
+            }
+            if (i < 4 * kDim) du[static_cast<size_t>(i)] = acc;
+        }
+        float* d_hn1 = sc.d_act.data() + (bond - 1) * kDim;
+        float* d_hc1 = sc.d_act.data() + bond * kDim;
+        float* d_pn = sc.d_pref_n.data() + bi * kDim;
+        float* d_sc = sc.d_suff_c.data() + bi * kDim;
+        const float inv_n = 1.0f / static_cast<float>(bond);
+        const float inv_c = 1.0f / static_cast<float>(L - bond);
+        for (int j = 0; j < kDim; ++j) {
+            d_hn1[j] += du[static_cast<size_t>(j)];
+            d_hc1[j] += du[static_cast<size_t>(kDim + j)];
+            d_pn[j] = du[static_cast<size_t>(2 * kDim + j)] * inv_n;
+            d_sc[j] = du[static_cast<size_t>(3 * kDim + j)] * inv_c;
+        }
+    }
+
+    std::array<float, kDim> run_n{};
+    for (int s = L - 2; s >= 0; --s) {
+        const float* d_pn = sc.d_pref_n.data() + s * kDim;
+        float* ds_act = sc.d_act.data() + s * kDim;
+        for (int j = 0; j < kDim; ++j) {
+            run_n[static_cast<size_t>(j)] += d_pn[j];
+            ds_act[j] += run_n[static_cast<size_t>(j)];
+        }
+    }
+    std::array<float, kDim> run_c{};
+    for (int s = 1; s < L; ++s) {
+        const float* d_sc = sc.d_suff_c.data() + (s - 1) * kDim;
+        float* ds_act = sc.d_act.data() + s * kDim;
+        for (int j = 0; j < kDim; ++j) {
+            run_c[static_cast<size_t>(j)] += d_sc[j];
+            ds_act[j] += run_c[static_cast<size_t>(j)];
+        }
+    }
+
+    for (int d = kDepth - 1; d >= 0; --d) {
+        conv_bwd_32(sc.act.data() + d * L * kDim, WT[d], sc.pre.data() + d * L * kDim,
+                    sc.d_act.data(), sc.d_nxt.data(), grad + kLay.o_cw[d], grad + kLay.o_cb[d], sc.dz.data(), L, kDilations[d]);
+        std::copy(sc.d_nxt.begin(), sc.d_nxt.begin() + static_cast<size_t>(L) * kDim, sc.d_act.begin());
+    }
+    const int zi = std::clamp(sp.charge - 1, 0, kCharges - 1);
+    float* dez = grad + kLay.o_z + zi * kDim;
+    for (int t = 0; t < L; ++t) {
+        const float* da = sc.d_act.data() + t * kDim;
+        float* det = grad + kLay.o_tok + static_cast<int>(sp.tok[static_cast<size_t>(t)]) * kDim;
+        float* den = grad + kLay.o_pn + std::min(t, kPos - 1) * kDim;
+        float* dec = grad + kLay.o_pc + std::min(L - 1 - t, kPos - 1) * kDim;
+        for (int j = 0; j < kDim; ++j) {
+            det[j] += da[j]; den[j] += da[j]; dec[j] += da[j]; dez[j] += da[j];
+        }
+    }
+    return loss;
+}
+
+inline std::pair<double, double> eval_dataset(
+    const SpecConvModel& mdl, const SpecDataset& ds, bool use_net, [[maybe_unused]] int n_threads
+) {
+    const size_t n = ds.pep.size();
+    if (n == 0) return {0.0, 0.0};
+    [[maybe_unused]] const int nt = std::max(1, n_threads);
+    std::vector<double> losses(n, 0.0), angles(n, 0.0);
+#ifdef _OPENMP
+    #pragma omp parallel num_threads(nt)
+#endif
+    {
+        Scratch sc;
+        std::vector<double> p_buf;
+#ifdef _OPENMP
+        #pragma omp for schedule(static)
+#endif
+        for (int64_t idx = 0; idx < static_cast<int64_t>(n); ++idx) {
+            const SpecSample& sp = ds.pep[static_cast<size_t>(idx)];
+            const int L = static_cast<int>(sp.tok.size());
+            if (L < 2 || sp.ion_end <= sp.ion_begin) continue;
+            if (use_net) mdl.forward_peptide(sp.tok.data(), L, sp.charge, sp.has_phospho, sp.basic_pref.data(), sc);
+            const int64_t a = sp.ion_begin, e = sp.ion_end;
+            const size_t ni = static_cast<size_t>(e - a);
+            p_buf.resize(ni);
+            double top = -std::numeric_limits<double>::infinity();
+            for (int64_t i = a; i < e; ++i) {
+                const int bi = static_cast<int>(ds.bond[static_cast<size_t>(i)]) - 1;
+                const int sl = static_cast<int>(ds.slot[static_cast<size_t>(i)]);
+                const double fi = ds.base_f[static_cast<size_t>(i)] + (use_net ? static_cast<double>(sc.bond_out[bi * kSlots + sl]) : 0.0);
+                p_buf[static_cast<size_t>(i - a)] = fi;
+                top = std::max(top, fi);
+            }
+            double sum = 0.0;
+            for (size_t k = 0; k < ni; ++k) { p_buf[k] = std::exp(p_buf[k] - top); sum += p_buf[k]; }
+            const double inv = 1.0 / std::max(1e-300, sum);
+            double ce = 0.0, s_cos = 0.0;
+            for (size_t k = 0; k < ni; ++k) {
+                const double pk = p_buf[k] * inv;
+                const double yk = static_cast<double>(ds.share[static_cast<size_t>(a) + k]);
+                if (yk > 0.0) {
+                    ce -= yk * std::log(std::max(pk, 1e-300));
+                    s_cos += std::sqrt(std::max(0.0, pk) * yk);
+                }
+            }
+            losses[static_cast<size_t>(idx)] = 0.5 * ce + (1.0 - s_cos);
+            angles[static_cast<size_t>(idx)] = 1.0 - 2.0 * std::acos(std::clamp(s_cos, 0.0, 1.0)) / 3.14159265358979323846;
+        }
+    }
+    double lsum = 0.0, asum = 0.0;
+    for (size_t i = 0; i < n; ++i) { lsum += losses[i]; asum += angles[i]; }
+    return {lsum / static_cast<double>(n), asum / static_cast<double>(n)};
+}
+
+inline SpecConvModel fit_spec_conv(
+    const SpecDataset& train, const SpecDataset& val, int n_threads, int max_epochs = 24
+) {
+    constexpr Layout kLay{};
+    SpecConvModel m;
+    if (train.pep.size() < 200 || val.pep.size() < 40) return m;
+
+    std::vector<size_t> tr_ord(train.pep.size());
+    std::iota(tr_ord.begin(), tr_ord.end(), 0);
+    auto canon_less = [&](size_t a, size_t b) {
+        const auto& sa = train.pep[a];
+        const auto& sb = train.pep[b];
+        if (sa.tok.size() != sb.tok.size()) return sa.tok.size() < sb.tok.size();
+        const int cmp = sa.tok.empty() ? 0 : std::memcmp(sa.tok.data(), sb.tok.data(), sa.tok.size());
+        if (cmp != 0) return cmp < 0;
+        if (sa.charge != sb.charge) return sa.charge < sb.charge;
+        const int64_t na = sa.ion_end - sa.ion_begin, nb = sb.ion_end - sb.ion_begin;
+        if (na != nb) return na < nb;
+        for (int64_t k = 0; k < na; ++k) {
+            const float ya = train.share[static_cast<size_t>(sa.ion_begin + k)];
+            const float yb = train.share[static_cast<size_t>(sb.ion_begin + k)];
+            if (ya != yb) return ya < yb;
+            const double fa = train.base_f[static_cast<size_t>(sa.ion_begin + k)];
+            const double fb = train.base_f[static_cast<size_t>(sb.ion_begin + k)];
+            if (fa != fb) return fa < fb;
+        }
+        return false;
+    };
+    std::sort(tr_ord.begin(), tr_ord.end(), canon_less);
+
+    m.params.assign(static_cast<size_t>(kLay.total), 0.0f);
+    auto init_range = [&](int off, int cnt, float scale, uint64_t salt) {
+        for (int i = 0; i < cnt; ++i) {
+            const uint64_t r1 = mix64(salt + 2ULL * static_cast<uint64_t>(i));
+            const uint64_t r2 = mix64(salt + 2ULL * static_cast<uint64_t>(i) + 1ULL);
+            const double u1 = std::max(1e-12, (static_cast<double>(r1 >> 11) + 0.5) * (1.0 / 9007199254740992.0));
+            const double u2 = (static_cast<double>(r2 >> 11) + 0.5) * (1.0 / 9007199254740992.0);
+            const double z = std::sqrt(-2.0 * std::log(u1)) * std::cos(6.28318530717958647692 * u2);
+            m.params[static_cast<size_t>(off + i)] = static_cast<float>(z * scale);
+        }
+    };
+    init_range(kLay.o_tok, kTokens * kDim, 0.12f, 0x310000ULL);
+    init_range(kLay.o_pn, kPos * kDim, 0.06f, 0x320000ULL);
+    init_range(kLay.o_pc, kPos * kDim, 0.06f, 0x330000ULL);
+    init_range(kLay.o_z, kCharges * kDim, 0.08f, 0x340000ULL);
+    const float cs = std::sqrt(1.0f / static_cast<float>(kKernel * kDim));
+    for (int d = 0; d < kDepth; ++d)
+        init_range(kLay.o_cw[d], kKernel * kDim * kDim, cs, 0x350000ULL + static_cast<uint64_t>(d) * 0x10000ULL);
+    init_range(kLay.o_wh, kBondIn * kBondHid, std::sqrt(2.0f / static_cast<float>(kBondIn)), 0x380000ULL);
+
+    auto [base_loss, base_ang] = eval_dataset(m, val, false, n_threads);
+    m.loss_start = base_loss;
+    m.loss_end = base_loss;
+    m.angle_tree = base_ang;
+    m.angle_end = base_ang;
+
+    std::vector<float> best_params = m.params;
+    double best_loss = base_loss;
+    double best_ang = base_ang;
+    int best_epoch = 0, bad_epochs = 0;
+
+    std::vector<float> adam_m(static_cast<size_t>(kLay.total), 0.0f);
+    std::vector<float> adam_v(static_cast<size_t>(kLay.total), 0.0f);
+    std::vector<float> chunk_grads(static_cast<size_t>(kChunks) * static_cast<size_t>(kLay.total), 0.0f);
+    std::vector<float> grad(static_cast<size_t>(kLay.total), 0.0f);
+    std::vector<size_t> shuf(tr_ord.size());
+    [[maybe_unused]] const int nt = std::max(1, std::min(n_threads, kChunks));
+    int step_t = 0;
+
+    for (int ep = 1; ep <= max_epochs; ++ep) {
+        std::vector<std::pair<uint64_t, size_t>> keyed(tr_ord.size());
+        const uint64_t ep_salt = mix64(0x5EC0C047ULL ^ static_cast<uint64_t>(ep));
+        for (size_t i = 0; i < tr_ord.size(); ++i)
+            keyed[i] = {mix64(ep_salt + static_cast<uint64_t>(i)), tr_ord[i]};
+        std::sort(keyed.begin(), keyed.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        for (size_t i = 0; i < keyed.size(); ++i) shuf[i] = keyed[i].second;
+
+        const double cos_f = 0.5 * (1.0 + std::cos(3.14159265358979323846 * static_cast<double>(ep - 1) / static_cast<double>(max_epochs)));
+        const float lr = static_cast<float>(1.6e-3 * (0.12 + 0.88 * cos_f));
+        constexpr float wd = 1e-4f, b1 = 0.9f, b2 = 0.999f, eps = 1e-8f;
+
+        for (size_t b0 = 0; b0 < shuf.size(); b0 += kBatch) {
+            const size_t b_end = std::min(shuf.size(), b0 + static_cast<size_t>(kBatch));
+            const size_t b_len = b_end - b0;
+            float WT[kDepth][kKernel * kDim * kDim];
+            for (int d = 0; d < kDepth; ++d) transpose_w_32(m.params.data() + kLay.o_cw[d], WT[d]);
+            std::fill(chunk_grads.begin(), chunk_grads.end(), 0.0f);
+
+#ifdef _OPENMP
+            #pragma omp parallel for num_threads(nt) schedule(static, 1)
+#endif
+            for (int c = 0; c < kChunks; ++c) {
+                const size_t c0 = b0 + (b_len * static_cast<size_t>(c)) / kChunks;
+                const size_t c1 = b0 + (b_len * static_cast<size_t>(c + 1)) / kChunks;
+                if (c0 >= c1) continue;
+                Scratch sc;
+                float* cg = chunk_grads.data() + static_cast<size_t>(c) * static_cast<size_t>(kLay.total);
+                for (size_t q = c0; q < c1; ++q)
+                    backward_sample(m, WT, train, shuf[q], sc, cg);
+            }
+
+            const float inv_b = 1.0f / static_cast<float>(b_len);
+            for (int p = 0; p < kLay.total; ++p) {
+                float s = 0.0f;
+                for (int c = 0; c < kChunks; ++c) s += chunk_grads[static_cast<size_t>(c) * static_cast<size_t>(kLay.total) + static_cast<size_t>(p)];
+                grad[static_cast<size_t>(p)] = s * inv_b;
+            }
+            float gnorm2 = 0.0f;
+            for (float gv : grad) gnorm2 += gv * gv;
+            if (gnorm2 > 4.0f) {
+                const float clip = 2.0f / std::sqrt(gnorm2);
+                for (float& gv : grad) gv *= clip;
+            }
+            ++step_t;
+            const float bc1 = 1.0f - std::pow(b1, static_cast<float>(step_t));
+            const float bc2 = 1.0f - std::pow(b2, static_cast<float>(step_t));
+            for (int p = 0; p < kLay.total; ++p) {
+                const size_t up = static_cast<size_t>(p);
+                const float gp = grad[up];
+                adam_m[up] = b1 * adam_m[up] + (1.0f - b1) * gp;
+                adam_v[up] = b2 * adam_v[up] + (1.0f - b2) * gp * gp;
+                const float mh = adam_m[up] / bc1;
+                const float vh = adam_v[up] / bc2;
+                m.params[up] = m.params[up] * (1.0f - lr * wd) - lr * mh / (std::sqrt(vh) + eps);
+            }
+        }
+
+        auto [vl, va] = eval_dataset(m, val, true, n_threads);
+        if (std::isfinite(vl) && vl + 1e-5 < best_loss) {
+            best_loss = vl;
+            best_ang = va;
+            best_params = m.params;
+            best_epoch = ep;
+            bad_epochs = 0;
+        } else if (++bad_epochs >= 4) {
+            break;
+        }
+    }
+
+    if (best_epoch > 0 && best_loss + 5e-4 < base_loss) {
+        m.params = std::move(best_params);
+        m.valid = true;
+        m.epochs_trained = best_epoch;
+        m.loss_end = best_loss;
+        m.angle_end = best_ang;
+    } else {
+        m.params.clear();
+        m.valid = false;
+    }
+    return m;
+}
+
+} // namespace spec_net
+} // namespace cupella

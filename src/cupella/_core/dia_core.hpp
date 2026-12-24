@@ -2165,7 +2165,8 @@ inline std::vector<DiaPeakHit> score_dia_strip_cached(
                 if (use_rt_sa) {
                     const double prt = static_cast<double>(prec_pred_rt[h.local_pi]);
                     if (std::isfinite(prt)) {
-                        s -= 1.5 * std::min(std::abs(static_cast<double>(h.rt_apex) - prt) / rt_sigma, 12.0);
+                        const double rz = std::abs(static_cast<double>(h.rt_apex) - prt) / rt_sigma;
+                        s -= 1.027660372822083 * rz;  // exact ln(2) / Phi^{-1}(3/4) for MAD-scaled rt_sigma
                     }
                 }
                 return s;
@@ -2219,8 +2220,8 @@ inline std::vector<DiaPeakHit> score_dia_strip_cached(
         for (size_t i = 0; i < H; ++i) {
             double sc = out[i].rank_score;
             if (use_rt_adj) {
-                double rz = std::abs(static_cast<double>(out[i].rt_apex - prec_pred_rt[out[i].local_pi])) / rt_sigma;
-                sc -= 1.5 * std::min(12.0, rz);
+                const double rz = std::abs(static_cast<double>(out[i].rt_apex - prec_pred_rt[out[i].local_pi])) / rt_sigma;
+                sc -= 1.027660372822083 * rz;  // exact ln(2) / Phi^{-1}(3/4) for MAD-scaled rt_sigma
             }
             adj_rank[i] = sc;
             if (out[i].all_n_matched >= 3.0) rscores.push_back(sc);
@@ -3069,6 +3070,119 @@ inline std::vector<double> compute_pair_rt_features(
 // never claim each other's fragments.
 // Non-finite, non-positive, and bucket-overflowing fragment m/z values are skipped
 // rather than inserted into the 0.01 Da hash map or counted as unclaimed.
+inline void append_theoretical_by_ions(
+    const std::string& raw_mod_seq,
+    int prec_charge,
+    bool default_carbam_c,
+    std::vector<double>& out_mzs
+) {
+    out_mzs.clear();
+    if (raw_mod_seq.empty()) return;
+    // Strip optional DECOY_<r>_ prefix symmetrically so target and decoy modified sequences parse identically.
+    size_t pos = 0;
+    if (raw_mod_seq.rfind("DECOY_", 0) == 0) {
+        size_t u = raw_mod_seq.find('_', 6);
+        if (u != std::string::npos) pos = u + 1;
+    }
+    static constexpr double kProton = 1.007276466621;
+    static constexpr double kWater  = 18.010564684;
+    static constexpr double kCarbam = 57.021463735;
+    static constexpr auto kAA = []() {
+        std::array<double, 128> m{};
+        m.fill(-1.0);
+        m['G'] = 57.021463735;  m['A'] = 71.037113805;  m['S'] = 87.032028435;  m['P'] = 97.052763875;
+        m['V'] = 99.068413945;  m['T'] = 101.047678505; m['C'] = 103.009184505; m['I'] = 113.084064015;
+        m['L'] = 113.084064015; m['N'] = 114.042927470; m['D'] = 115.026943065; m['Q'] = 128.058577540;
+        m['K'] = 128.094963050; m['E'] = 129.042593135; m['M'] = 131.040484645; m['H'] = 137.058911875;
+        m['F'] = 147.068413945; m['R'] = 156.101111050; m['Y'] = 163.063328575; m['W'] = 186.079312980;
+        return m;
+    }();
+    auto parse_tag = [](std::string_view tag, bool& is_carbam) -> double {
+        is_carbam = false;
+        if (tag == "UniMod:4" || tag == "UNIMOD:4" || tag == "Carbamidomethyl") { is_carbam = true; return kCarbam; }
+        if (tag == "UniMod:35" || tag == "UNIMOD:35" || tag == "Oxidation") return 15.99491462;
+        if (tag == "UniMod:21" || tag == "UNIMOD:21" || tag == "Phospho" || tag == "pAla") return 79.96633089;
+        if (tag == "UniMod:1" || tag == "UNIMOD:1" || tag == "Acetyl") return 42.010564684;
+        if (tag == "UniMod:7" || tag == "UNIMOD:7" || tag == "Deamidated") return 0.984015583;
+        if (tag == "UniMod:27" || tag == "UNIMOD:27") return -18.010564684;
+        if (tag == "UniMod:28" || tag == "UNIMOD:28") return -17.026549101;
+        if (tag == "UniMod:26" || tag == "UNIMOD:26") return 39.99491462;
+        if (!tag.empty() && (tag[0] == '+' || tag[0] == '-' || (tag[0] >= '0' && tag[0] <= '9'))) {
+            char buf[64];
+            size_t len = std::min(tag.size(), sizeof(buf) - 1);
+            std::memcpy(buf, tag.data(), len);
+            buf[len] = '\0';
+            char* endp = nullptr;
+            double v = std::strtod(buf, &endp);
+            if (endp != buf && std::isfinite(v)) {
+                if (std::abs(v - kCarbam) < 0.01) is_carbam = true;
+                return v;
+            }
+        }
+        return 0.0;
+    };
+    double res_m[128];
+    int n_res = 0;
+    double nterm_mod = 0.0;
+    const size_t n_ch = raw_mod_seq.size();
+    while (pos < n_ch) {
+        char c = raw_mod_seq[pos];
+        if (c == '_' || c == '-') { ++pos; continue; }
+        if (c == '(' || c == '[') {
+            char close = (c == '(') ? ')' : ']';
+            size_t end = raw_mod_seq.find(close, pos + 1);
+            if (end == std::string::npos) break;
+            bool is_cb = false;
+            double dm = parse_tag(std::string_view(raw_mod_seq.data() + pos + 1, end - pos - 1), is_cb);
+            if (n_res == 0) nterm_mod += dm;
+            else res_m[n_res - 1] += dm;
+            pos = end + 1;
+            continue;
+        }
+        unsigned char uc = static_cast<unsigned char>(c);
+        if (uc < 128 && kAA[uc] > 0.0) {
+            if (n_res >= 128) return;
+            double m = kAA[uc];
+            ++pos;
+            bool tagged_carbam = false;
+            while (pos < n_ch && (raw_mod_seq[pos] == '(' || raw_mod_seq[pos] == '[')) {
+                char close = (raw_mod_seq[pos] == '(') ? ')' : ']';
+                size_t end = raw_mod_seq.find(close, pos + 1);
+                if (end == std::string::npos) { pos = n_ch; break; }
+                bool is_cb = false;
+                m += parse_tag(std::string_view(raw_mod_seq.data() + pos + 1, end - pos - 1), is_cb);
+                if (is_cb) tagged_carbam = true;
+                pos = end + 1;
+            }
+            if (c == 'C' && default_carbam_c && !tagged_carbam) m += kCarbam;
+            res_m[n_res++] = m;
+        } else {
+            ++pos;
+        }
+    }
+    if (n_res < 2) return;
+    res_m[0] += nterm_mod;
+    double tot = 0.0;
+    for (int i = 0; i < n_res; ++i) tot += res_m[i];
+    out_mzs.reserve(static_cast<size_t>(4 * (n_res - 1)));
+    double pref = 0.0;
+    for (int i = 0; i < n_res - 1; ++i) {
+        pref += res_m[i];
+        const double b1 = pref + kProton;
+        const double b2 = (pref + 2.0 * kProton) * 0.5;
+        const double y_neutral = (tot - pref) + kWater;
+        const double y1 = y_neutral + kProton;
+        const double y2 = (y_neutral + 2.0 * kProton) * 0.5;
+        // Oxazolone CID/HCD backbone ions: b2..b_{L-1} (i >= 1) and y2..y_{L-1} (i < n_res - 2) in [200, 2000] m/z.
+        if (i >= 1 && b1 >= 200.0 && b1 <= 2000.0) out_mzs.push_back(b1);
+        if (i < n_res - 2 && y1 >= 200.0 && y1 <= 2000.0) out_mzs.push_back(y1);
+        if (prec_charge >= 2) {
+            if (i >= 1 && b2 >= 200.0 && b2 <= 2000.0) out_mzs.push_back(b2);
+            if (i < n_res - 2 && y2 >= 200.0 && y2 <= 2000.0) out_mzs.push_back(y2);
+        }
+    }
+}
+
 template <typename FArea>
 inline std::vector<double> compete_dia_fragments_cpp(
     const double* scores,
@@ -3090,7 +3204,12 @@ inline std::vector<double> compete_dia_fragments_cpp(
     double floor_sc,
     double max_sc,
     int min_unclaimed,
-    int n_threads
+    int n_threads,
+    double null_med = 0.0,
+    const double* fint_lib = nullptr,
+    const std::vector<std::string>* mod_seqs = nullptr,
+    const int32_t* lib_charge = nullptr,
+    bool default_carbam_c = false
 ) {
     std::vector<double> sc_out(scores, scores + n);
     if (n < 2 || n_runs <= 0) return sc_out;
@@ -3148,7 +3267,8 @@ inline std::vector<double> compete_dia_fragments_cpp(
         std::sort(b_items.begin() + lo, b_items.begin() + hi, [&](int64_t a, int64_t c) {
             if (scores[a] != scores[c]) return scores[a] > scores[c];
             if (pair_id[a] != pair_id[c]) return pair_id[a] < pair_id[c];
-            return decoy_rank[a] < decoy_rank[c];
+            if (decoy_rank[a] != decoy_rank[c]) return decoy_rank[a] < decoy_rank[c];
+            return prec_idx[a] < prec_idx[c];
         });
         const int ri = run_idx[b_items[static_cast<size_t>(lo)]];
         const double tol_ppm = run_ms2_tol_ppm[ri];
@@ -3163,6 +3283,9 @@ inline std::vector<double> compete_dia_fragments_cpp(
         std::unordered_map<int64_t, std::vector<Claim>> claimed;
         claimed.reserve(static_cast<size_t>(std::min<int64_t>((hi - lo) * 2, 65536)));
         double obs_mzs[32];
+        double un_mzs[32];
+        std::vector<double> theo_mzs;
+        theo_mzs.reserve(160);
         for (int64_t pos = lo; pos < hi; ++pos) {
             const int64_t idx = b_items[static_cast<size_t>(pos)];
             const int32_t pi = prec_idx[idx];
@@ -3174,10 +3297,19 @@ inline std::vector<double> compete_dia_fragments_cpp(
             const FArea* fa_row = frag_areas + idx * n_fa_cols;
             int n_obs = 0;
             int n_un = 0;
+            double tot_amp = 0.0, un_amp = 0.0;
+            double tot_cos = 0.0, un_cos = 0.0;
             for (int k = 0; k < nf; ++k) {
                 if (fa_row[k] <= static_cast<FArea>(0)) continue;
                 const double fm = fmz_lib[fo + k];
                 if (fm <= 0.0 || !(fm * MZ_BUCKET_SCALE <= MAX_BUCKET_KEY)) continue;
+                const double a_k = static_cast<double>(fa_row[k]);
+                const double amp_k = std::sqrt(a_k);
+                const double p_k = (fint_lib != nullptr && std::isfinite(fint_lib[fo + k]) && fint_lib[fo + k] > 0.0)
+                    ? fint_lib[fo + k] : 0.0;
+                const double cos_k = amp_k * std::sqrt(p_k);
+                tot_amp += amp_k;
+                tot_cos += cos_k;
                 const double tol = std::max(0.0015, fm * tol_ppm * 1e-6);
                 obs_mzs[n_obs++] = fm;
                 bool is_cl = false;
@@ -3208,9 +3340,40 @@ inline std::vector<double> compete_dia_fragments_cpp(
                         }
                     }
                 }
-                if (!is_cl) ++n_un;
+                if (!is_cl) {
+                    un_mzs[n_un++] = fm;
+                    un_amp += amp_k;
+                    un_cos += cos_k;
+                }
             }
-            if (n_obs > 0 && n_un < min_unclaimed) {
+            if (min_unclaimed <= 0) {
+                // Continuous parameter-free unclaimed spectral-cosine competition:
+                // u = cos_unclaimed / cos_total in [0, 1]; excess above null_med scales by 1 - (1 - u)^2 = u * (2 - u).
+                if (n_obs > 0 && n_un == 0) {
+                    sc_out[static_cast<size_t>(idx)] = floor_sc - 1.0 + 1e-3 * (scores[idx] - max_sc) / span_sc;
+                } else if (n_obs > 0 && tot_amp > 0.0) {
+                    const double u = (tot_cos > 0.0) ? (un_cos / tot_cos) : (un_amp / tot_amp);
+                    const double w = u * (2.0 - u);
+                    const double s_new = (scores[idx] > null_med) ? (null_med + w * (scores[idx] - null_med)) : scores[idx];
+                    sc_out[static_cast<size_t>(idx)] = s_new;
+                    if (s_new >= sc_cut) {
+                        for (int k = 0; k < n_un; ++k) {
+                            const double fm = un_mzs[k];
+                            const int64_t mb = static_cast<int64_t>(std::llround(fm * MZ_BUCKET_SCALE));
+                            claimed[mb].push_back(Claim{rt_i, fm, pid_i});
+                        }
+                        if (mod_seqs != nullptr && pi >= 0 && static_cast<size_t>(pi) < mod_seqs->size()) {
+                            const int pc_i = (lib_charge != nullptr) ? static_cast<int>(lib_charge[pi]) : 2;
+                            append_theoretical_by_ions((*mod_seqs)[static_cast<size_t>(pi)], pc_i, default_carbam_c, theo_mzs);
+                            for (double tm : theo_mzs) {
+                                if (!(tm * MZ_BUCKET_SCALE <= MAX_BUCKET_KEY)) continue;
+                                const int64_t mb = static_cast<int64_t>(std::llround(tm * MZ_BUCKET_SCALE));
+                                claimed[mb].push_back(Claim{rt_i, tm, pid_i});
+                            }
+                        }
+                    }
+                }
+            } else if (n_obs > 0 && n_un < min_unclaimed) {
                 sc_out[static_cast<size_t>(idx)] = floor_sc - 1.0 + 1e-3 * (scores[idx] - max_sc) / span_sc;
             } else if (n_obs > 0) {
                 for (int k = 0; k < n_obs; ++k) {
@@ -3242,89 +3405,189 @@ inline std::vector<double> score_hgb_trees_indexed(
     double baseline,
     int n_threads = 0
 ) {
-    std::vector<double> out(static_cast<size_t>(n_eval), baseline);
+    std::vector<double> out(static_cast<size_t>(std::max<int64_t>(0, n_eval)), baseline);
     if (n_eval <= 0 || n_trees <= 0) return out;
-    // Pack into compact 16-byte nodes so each split step is a single cache-line read (L1-resident!)
-    struct CompactNode {
-        double tv; // num_threshold if internal, leaf value if leaf
-        int16_t feat;
-        int16_t left;
-        int16_t right;
-        uint8_t is_leaf;
-        uint8_t miss_left;
-    };
-    const int32_t tot_nodes = tree_off[n_trees];
-    bool fits_i16 = (d_b + d_d <= 32767);
-    if (fits_i16) {
-        for (int64_t t = 0; t < n_trees; ++t) {
-            if (tree_off[t + 1] - tree_off[t] > 32767) { fits_i16 = false; break; }
-        }
-    }
+
+    const int64_t d_tot = d_b + d_d;
     int nt = n_threads;
 #ifdef _OPENMP
     if (nt <= 0) nt = omp_get_max_threads();
 #else
     (void)n_threads; (void)nt;
 #endif
-    if (fits_i16) {
-        std::vector<CompactNode> nodes(static_cast<size_t>(tot_nodes));
-        for (int32_t i = 0; i < tot_nodes; ++i) {
-            const bool leaf = (is_leaf[i] != 0);
-            nodes[static_cast<size_t>(i)] = CompactNode{
-                leaf ? value[i] : thresh[i],
-                leaf ? int16_t{-1} : static_cast<int16_t>(feat_idx[i]),
-                leaf ? int16_t{-1} : static_cast<int16_t>(left[i]),
-                leaf ? int16_t{-1} : static_cast<int16_t>(right[i]),
-                is_leaf[i],
-                miss_left[i]
-            };
-        }
-        const CompactNode* __restrict__ np = nodes.data();
-        constexpr int64_t kRowTile = 256;
-        constexpr int64_t kTreeTile = 32;
-        const int64_t n_tiles = (n_eval + kRowTile - 1) / kRowTile;
-#ifdef _OPENMP
-        #pragma omp parallel for num_threads(nt) schedule(static) if(nt > 1 && n_eval >= 4096)
-#endif
-        for (int64_t bi = 0; bi < n_tiles; ++bi) {
-            const int64_t k_lo = bi * kRowTile;
-            const int64_t k_hi = std::min(n_eval, k_lo + kRowTile);
-            const int64_t kn = k_hi - k_lo;
-            double acc_buf[kRowTile];
-            const float* xb_ptrs[kRowTile];
-            const float* xd_ptrs[kRowTile];
-            for (int64_t j = 0; j < kn; ++j) {
-                acc_buf[j] = baseline;
-                const int64_t r = idx[k_lo + j];
-                xb_ptrs[j] = (d_b > 0) ? (X_base + r * d_b) : nullptr;
-                xd_ptrs[j] = (d_d > 0) ? (X_dyn + r * d_d) : nullptr;
-            }
-            // Tree-tiled outer loop keeps 32 trees (~31 KB) 100% L1D-resident while preserving
-            // EXACT ascending tree summation order (t = 0..n_trees-1) for every row (0.0 bit diff!).
-            for (int64_t t_lo = 0; t_lo < n_trees; t_lo += kTreeTile) {
-                const int64_t t_hi = std::min(n_trees, t_lo + kTreeTile);
-                for (int64_t j = 0; j < kn; ++j) {
-                    const float* __restrict__ xb = xb_ptrs[j];
-                    const float* __restrict__ xd = xd_ptrs[j];
-                    double acc = acc_buf[j];
-                    for (int64_t t = t_lo; t < t_hi; ++t) {
-                        const CompactNode* __restrict__ tn = np + tree_off[t];
-                        int32_t node = 0;
-                        while (!tn[node].is_leaf) {
-                            const CompactNode& nd = tn[node];
-                            const double xv = static_cast<double>((nd.feat < d_b) ? xb[nd.feat] : xd[nd.feat - d_b]);
-                            if (!std::isfinite(xv)) node = nd.miss_left ? nd.left : nd.right;
-                            else node = (xv <= nd.tv) ? nd.left : nd.right;
-                        }
-                        acc += tn[node].tv;
+
+    // Block rank-and-mask forest evaluator (bit-exact to pointer walk; ~2x faster on trained HGB forests).
+    // Safe fallback to pointer walk if any synthetic tree violates <=254 thresholds/col, <=256 leaves, or preorder.
+    constexpr uint8_t kMissing = 255;
+    bool use_block = (d_tot > 0 && d_tot <= 32767 && n_eval >= 64);
+    std::vector<std::vector<double>> thresholds;
+    if (use_block) {
+        thresholds.assign(static_cast<size_t>(d_tot), {});
+        for (int64_t t = 0; t < n_trees && use_block; ++t) {
+            const int32_t base = tree_off[t], end = tree_off[t + 1];
+            const int32_t tlen = end - base;
+            int leaves = 0;
+            std::vector<uint8_t> reach(static_cast<size_t>(std::max<int32_t>(1, tlen)), 0);
+            if (tlen <= 0) { use_block = false; break; }
+            reach[0] = 1;
+            for (int32_t u = 0; u < tlen; ++u) {
+                if (!reach[static_cast<size_t>(u)]) { use_block = false; break; }
+                const int32_t gi = base + u;
+                if (is_leaf[gi] != 0) {
+                    if (++leaves > 256) { use_block = false; break; }
+                } else {
+                    if (left[gi] <= u || right[gi] <= u || left[gi] >= tlen || right[gi] >= tlen || left[gi] == right[gi] || reach[static_cast<size_t>(left[gi])] || reach[static_cast<size_t>(right[gi])] || !std::isfinite(thresh[gi])) {
+                        use_block = false;
+                        break;
                     }
-                    acc_buf[j] = acc;
+                    reach[static_cast<size_t>(left[gi])] = 1;
+                    reach[static_cast<size_t>(right[gi])] = 1;
+                    const int32_t f = feat_idx[gi];
+                    if (f < 0 || static_cast<int64_t>(f) >= d_tot) { use_block = false; break; }
+                    thresholds[static_cast<size_t>(f)].push_back(thresh[gi]);
                 }
             }
-            for (int64_t j = 0; j < kn; ++j) out[static_cast<size_t>(k_lo + j)] = acc_buf[j];
         }
-        return out;
+        if (use_block) {
+            for (auto& tv : thresholds) {
+                std::sort(tv.begin(), tv.end());
+                tv.erase(std::unique(tv.begin(), tv.end()), tv.end());
+                if (tv.size() > static_cast<size_t>(kMissing - 1)) { use_block = false; break; }
+            }
+        }
     }
+
+    // Bit-exact packed depth<=5 branchless binary-heap evaluator (zero mask_buf, row-sequential gather, ~8x faster!)
+    if (use_block) {
+        std::vector<int32_t> used_cols;
+        std::vector<int16_t> col_to_u(static_cast<size_t>(d_tot), -1);
+        for (int64_t c = 0; c < d_tot; ++c) {
+            if (!thresholds[static_cast<size_t>(c)].empty()) {
+                col_to_u[static_cast<size_t>(c)] = static_cast<int16_t>(used_cols.size());
+                used_cols.push_back(static_cast<int32_t>(c));
+            }
+        }
+        const int n_used = static_cast<int>(used_cols.size());
+        // Check if every tree fits in depth <= 5 (all trained CUPELLA HGB trees have max_depth == 5!)
+        struct HeapTree5 {
+            uint8_t col[31]{};
+            uint8_t cut[31]{};
+            uint8_t hi[31]{};
+            double leaf[32]{};
+        };
+        bool can_heap5 = (n_used > 0 && n_used <= 255);
+        std::vector<HeapTree5> htrees;
+        if (can_heap5) {
+            htrees.resize(static_cast<size_t>(n_trees));
+            auto fill_node = [&](auto&& self, int32_t base, int32_t u, int hp_idx, int dp, HeapTree5& ht) -> bool {
+                const int32_t gi = base + u;
+                if (is_leaf[gi] != 0) {
+                    const double lv = value[gi];
+                    // Replicate leaf value across its entire depth-5 subtree (dummy splits col=0, cut=255 -> always left/safe)
+                    int lo = hp_idx, hi_i = hp_idx;
+                    for (int d_i = dp; d_i < 5; ++d_i) {
+                        for (int q = lo; q <= hi_i; ++q) { ht.col[q] = 0; ht.cut[q] = 255; ht.hi[q] = 0; }
+                        lo = 2 * lo + 1; hi_i = 2 * hi_i + 2;
+                    }
+                    for (int q = lo; q <= hi_i; ++q) ht.leaf[q - 31] = lv;
+                    return true;
+                }
+                if (dp >= 5) return false;
+                const int32_t f = feat_idx[gi];
+                const auto& tv = thresholds[static_cast<size_t>(f)];
+                ht.col[hp_idx] = static_cast<uint8_t>(col_to_u[static_cast<size_t>(f)]);
+                ht.cut[hp_idx] = static_cast<uint8_t>(std::lower_bound(tv.begin(), tv.end(), thresh[gi]) - tv.begin());
+                ht.hi[hp_idx] = (miss_left[gi] != 0) ? static_cast<uint8_t>(kMissing - 1) : kMissing;
+                return self(self, base, left[gi], 2 * hp_idx + 1, dp + 1, ht)
+                    && self(self, base, right[gi], 2 * hp_idx + 2, dp + 1, ht);
+            };
+            for (int64_t t = 0; t < n_trees; ++t) {
+                if (!fill_node(fill_node, tree_off[t], 0, 0, 0, htrees[static_cast<size_t>(t)])) { can_heap5 = false; break; }
+            }
+        }
+        if (can_heap5) {
+            // Pad threshold tables to 256 with +inf for branchless CMOV ranking on hot row-sequential 64-row tiles!
+            std::vector<double> th_pad(static_cast<size_t>(n_used) * 256, std::numeric_limits<double>::infinity());
+            for (int u = 0; u < n_used; ++u) {
+                const auto& tv = thresholds[static_cast<size_t>(used_cols[static_cast<size_t>(u)])];
+                double* tp = th_pad.data() + static_cast<size_t>(u) * 256;
+                for (size_t k = 0; k < tv.size(); ++k) tp[k] = tv[k];
+            }
+            constexpr int kTileS = 64;
+            const int64_t n_tiles = (n_eval + kTileS - 1) / kTileS;
+#ifdef _OPENMP
+            #pragma omp parallel num_threads(nt) if(nt > 1 && n_eval >= 4096)
+#endif
+            {
+                std::vector<float> ftile(static_cast<size_t>(n_used) * kTileS);
+                std::vector<uint8_t> rrow(static_cast<size_t>(kTileS) * static_cast<size_t>(n_used));
+#ifdef _OPENMP
+                #pragma omp for schedule(static)
+#endif
+                for (int64_t ti = 0; ti < n_tiles; ++ti) {
+                    const int64_t a = ti * kTileS;
+                    const int m = static_cast<int>(std::min<int64_t>(kTileS, n_eval - a));
+                    const int32_t* rptr = idx + a;
+                    // Row-sequential gather from X_base/X_dyn (zero strided cache misses!)
+                    for (int i = 0; i < m; ++i) {
+                        const int64_t r = rptr[i];
+                        const float* __restrict__ xb = (d_b > 0) ? (X_base + r * d_b) : nullptr;
+                        const float* __restrict__ xd = (d_d > 0) ? (X_dyn + r * d_d) : nullptr;
+                        for (int u = 0; u < n_used; ++u) {
+                            const int32_t c = used_cols[static_cast<size_t>(u)];
+                            ftile[static_cast<size_t>(u) * kTileS + static_cast<size_t>(i)] = (c < d_b) ? xb[c] : xd[c - d_b];
+                        }
+                    }
+                    // Column-outer branchless CMOV rank into row-major rrow[i * n_used + u] (2 KB th_pad[u] 100% L1D-hot!)
+                    for (int u = 0; u < n_used; ++u) {
+                        const float* fv = ftile.data() + static_cast<size_t>(u) * kTileS;
+                        const double* tp = th_pad.data() + static_cast<size_t>(u) * 256;
+                        for (int i = 0; i < m; ++i) {
+                            const float v = fv[i];
+                            uint8_t rk_v;
+                            if (!std::isfinite(v)) {
+                                rk_v = kMissing;
+                            } else {
+                                const double dv = static_cast<double>(v);
+                                int lo = 0;
+                                lo += (dv > tp[lo + 128]) ? 128 : 0;
+                                lo += (dv > tp[lo +  64]) ?  64 : 0;
+                                lo += (dv > tp[lo +  32]) ?  32 : 0;
+                                lo += (dv > tp[lo +  16]) ?  16 : 0;
+                                lo += (dv > tp[lo +   8]) ?   8 : 0;
+                                lo += (dv > tp[lo +   4]) ?   4 : 0;
+                                lo += (dv > tp[lo +   2]) ?   2 : 0;
+                                lo += (dv > tp[lo +   1]) ?   1 : 0;
+                                lo += (dv > tp[lo]) ? 1 : 0;
+                                rk_v = static_cast<uint8_t>(lo);
+                            }
+                            rrow[static_cast<size_t>(i) * static_cast<size_t>(n_used) + static_cast<size_t>(u)] = rk_v;
+                        }
+                    }
+                    // Branchless 5-step heap evaluation: 100.000% bit-identical float64 tree sum!
+                    double* out_blk = out.data() + a;
+                    for (int i = 0; i < m; ++i) {
+                        const uint8_t* __restrict__ rk = rrow.data() + static_cast<size_t>(i) * static_cast<size_t>(n_used);
+                        double acc = baseline;
+                        for (int64_t t = 0; t < n_trees; ++t) {
+                            const HeapTree5& ht = htrees[static_cast<size_t>(t)];
+                            int p = 0;
+                            uint8_t rv = rk[ht.col[p]]; p = (p << 1) + 1 + ((rv > ht.cut[p]) & (rv <= ht.hi[p]));
+                            rv = rk[ht.col[p]]; p = (p << 1) + 1 + ((rv > ht.cut[p]) & (rv <= ht.hi[p]));
+                            rv = rk[ht.col[p]]; p = (p << 1) + 1 + ((rv > ht.cut[p]) & (rv <= ht.hi[p]));
+                            rv = rk[ht.col[p]]; p = (p << 1) + 1 + ((rv > ht.cut[p]) & (rv <= ht.hi[p]));
+                            rv = rk[ht.col[p]]; p = (p << 1) + 1 + ((rv > ht.cut[p]) & (rv <= ht.hi[p]));
+                            acc += ht.leaf[p - 31];
+                        }
+                        out_blk[i] = acc;
+                    }
+                }
+            }
+            return out;
+        }
+    }
+
+    // Exact pointer-walk fallback (non-preorder, >254 thresholds/col, >256 leaves, or small n_eval)
 #ifdef _OPENMP
     #pragma omp parallel for num_threads(nt) schedule(static) if(nt > 1 && n_eval >= 4096)
 #endif
@@ -3593,7 +3856,7 @@ inline void fill_dia_dyn_1run_cpp(
         if (rt_z_out != nullptr) rt_z_out[r] = rz;
         double lr = std::log(std::max(0.5, fwhm_scans[r]) * inv_fwhm_med);
         float* row = X_dyn + r * d_dyn;
-        row[0] = static_cast<float>(std::min(rz, 12.0));
+        row[0] = static_cast<float>(rz / (1.0 + rz));
         row[1] = static_cast<float>(std::log1p(rz));
         row[2] = static_cast<float>(std::abs(lr));
         row[3] = static_cast<float>(lr);
@@ -4143,6 +4406,432 @@ inline std::vector<double> interference_weighted_precursor_quant_batch_cpp(
                     po[comp[i]] = std::exp2(log2_c + beta[i]);
                 }
             }
+        }
+    }
+    return out;
+}
+
+
+inline std::vector<double> transition_maxlfq_batch_cpp(
+    const double* F_batch,     // (n_up, n_runs, n_frags), 0 = absent
+    const double* M1_batch,    // (n_up, n_runs) or nullptr, 0 = absent
+    const int64_t* pg_starts,  // (n_pg,)
+    const int64_t* pg_ends,    // (n_pg,)
+    int64_t n_pg,
+    int64_t n_runs,
+    int64_t n_frags,
+    int n_threads = 0
+) {
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+    std::vector<double> out(static_cast<size_t>(std::max<int64_t>(0, n_pg) * std::max<int64_t>(0, n_runs)), qnan);
+    if (n_pg <= 0 || n_runs <= 0 || n_frags <= 0) return out;
+    constexpr double kDelta = 0.01;
+    constexpr double kDelta2 = kDelta * kDelta;
+    constexpr double kCNeg = 0.50;
+
+    int nt = n_threads;
+#ifdef _OPENMP
+    if (nt <= 0) nt = omp_get_max_threads();
+    #pragma omp parallel num_threads(nt) if(nt > 1 && n_pg >= 64)
+#else
+    (void)n_threads; (void)nt;
+#endif
+    {
+        const size_t nr = static_cast<size_t>(n_runs);
+        const size_t nf = static_cast<size_t>(n_frags);
+        std::vector<double> T;
+        std::vector<double> Ws;
+        std::vector<uint8_t> obs;
+        std::vector<uint8_t> is_ms2;
+        std::vector<double> buf;
+        std::vector<double> fbuf(nf);
+        std::vector<uint8_t> has_any(nr);
+        std::vector<uint8_t> vis(nr);
+        std::vector<size_t> comp;
+        comp.reserve(nr);
+        std::vector<size_t> q_bfs;
+        q_bfs.reserve(nr);
+        std::vector<double> x0(nr);
+        std::vector<double> prof(nr);
+        std::vector<double> lap(nr * nr);
+        std::vector<double> rhs(nr);
+        std::vector<double> mat_a(nr * nr);
+        std::vector<double> vec_b(nr);
+        std::vector<double> sol(nr);
+        std::vector<uint8_t> adj_has(nr * nr);
+        std::vector<double> adj_r(nr * nr);
+        std::vector<double> adj_w(nr * nr);
+        std::vector<size_t> act_t;
+        std::vector<double> alpha;
+        std::vector<double> Wc;
+        std::vector<double> e_abs;
+
+        auto nanmed = [](double* data, size_t cnt) noexcept -> double {
+            if (cnt == 0) return std::numeric_limits<double>::quiet_NaN();
+            size_t mid = cnt / 2;
+            std::nth_element(data, data + static_cast<std::ptrdiff_t>(mid), data + cnt);
+            double hi = data[mid];
+            if (cnt % 2 == 1) return hi;
+            double lo = *std::max_element(data, data + static_cast<std::ptrdiff_t>(mid));
+            return 0.5 * (lo + hi);
+        };
+
+        auto log2sumexp_vec = [](const double* vals, size_t cnt) noexcept -> double {
+            if (cnt == 0) return std::numeric_limits<double>::quiet_NaN();
+            double mx = vals[0];
+            for (size_t i = 1; i < cnt; ++i) {
+                if (vals[i] > mx) mx = vals[i];
+            }
+            double s = 0.0;
+            for (size_t i = 0; i < cnt; ++i) {
+                s += std::exp2(vals[i] - mx);
+            }
+            return mx + std::log2(std::max(s, 1e-300));
+        };
+
+        auto solve_pinned_lap = [&](size_t k) {
+            sol.assign(k, 0.0);
+            if (k <= 1) return;
+            const double inv_k = 1.0 / static_cast<double>(k);
+            mat_a.resize(k * k);
+            vec_b.resize(k);
+            for (size_t i = 0; i < k; ++i) {
+                vec_b[i] = rhs[i];
+                for (size_t j = 0; j < k; ++j) {
+                    mat_a[i * k + j] = lap[i * k + j] + inv_k;
+                }
+            }
+            for (size_t col = 0; col < k; ++col) {
+                size_t piv = col;
+                double mx = std::fabs(mat_a[col * k + col]);
+                for (size_t r = col + 1; r < k; ++r) {
+                    const double v = std::fabs(mat_a[r * k + col]);
+                    if (v > mx) { mx = v; piv = r; }
+                }
+                if (mx <= 1e-18 || !std::isfinite(mx)) continue;
+                if (piv != col) {
+                    for (size_t j = col; j < k; ++j) std::swap(mat_a[col * k + j], mat_a[piv * k + j]);
+                    std::swap(vec_b[col], vec_b[piv]);
+                }
+                const double inv_p = 1.0 / mat_a[col * k + col];
+                for (size_t r = col + 1; r < k; ++r) {
+                    const double fac = mat_a[r * k + col] * inv_p;
+                    if (fac == 0.0) continue;
+                    for (size_t j = col + 1; j < k; ++j) mat_a[r * k + j] -= fac * mat_a[col * k + j];
+                    vec_b[r] -= fac * vec_b[col];
+                }
+            }
+            for (size_t ii = k; ii-- > 0;) {
+                double s = vec_b[ii];
+                for (size_t j = ii + 1; j < k; ++j) s -= mat_a[ii * k + j] * sol[j];
+                const double diag = mat_a[ii * k + ii];
+                sol[ii] = (std::fabs(diag) > 1e-18) ? (s / diag) : 0.0;
+            }
+            double mn = 0.0;
+            for (size_t i = 0; i < k; ++i) mn += sol[i];
+            mn /= static_cast<double>(k);
+            for (size_t i = 0; i < k; ++i) sol[i] -= mn;
+        };
+
+#ifdef _OPENMP
+        #pragma omp for schedule(dynamic, 16)
+#endif
+        for (int64_t g = 0; g < n_pg; ++g) {
+            double* po = out.data() + static_cast<size_t>(g) * nr;
+            const int64_t s_i = pg_starts[g];
+            const int64_t e_i = pg_ends[g];
+            if (e_i <= s_i) continue;
+            const size_t n_p = static_cast<size_t>(e_i - s_i);
+            const size_t max_t = n_p * (nf + (M1_batch != nullptr ? 1u : 0u));
+            T.clear(); Ws.clear(); obs.clear(); is_ms2.clear();
+            T.reserve(max_t * nr); Ws.reserve(max_t * nr);
+            obs.reserve(max_t * nr); is_ms2.reserve(max_t);
+
+            std::fill(has_any.begin(), has_any.end(), uint8_t(0));
+            for (int64_t p = s_i; p < e_i; ++p) {
+                const double* Fp = F_batch + static_cast<size_t>(p) * nr * nf;
+                // Compute per-(p, r) MS2 median and relative SNR weights
+                std::vector<double> rm_r(nr, 0.0);
+                for (size_t r = 0; r < nr; ++r) {
+                    size_t cnt = 0;
+                    const double* Fpr = Fp + r * nf;
+                    for (size_t f = 0; f < nf; ++f) {
+                        const double v = Fpr[f];
+                        if (std::isfinite(v) && v > 0.0) fbuf[cnt++] = v;
+                    }
+                    if (cnt > 0) rm_r[r] = nanmed(fbuf.data(), cnt);
+                }
+                for (size_t f = 0; f < nf; ++f) {
+                    bool any_f = false;
+                    for (size_t r = 0; r < nr; ++r) {
+                        const double v = Fp[r * nf + f];
+                        if (std::isfinite(v) && v > 0.0) { any_f = true; break; }
+                    }
+                    if (!any_f) continue;
+                    is_ms2.push_back(1);
+                    for (size_t r = 0; r < nr; ++r) {
+                        const double v = Fp[r * nf + f];
+                        if (std::isfinite(v) && v > 0.0) {
+                            T.push_back(std::log2(v));
+                            double wr = 1.0;
+                            if (rm_r[r] > 0.0) {
+                                const double s = v / rm_r[r];
+                                if (s > kDelta) {
+                                    const double d_s = kDelta / s;
+                                    wr = 1.0 / (1.0 + d_s * d_s);
+                                } else {
+                                    const double s2 = s * s;
+                                    wr = s2 / (s2 + kDelta2);
+                                }
+                            }
+                            Ws.push_back(wr);
+                            obs.push_back(1);
+                            has_any[r] = 1;
+                        } else {
+                            T.push_back(qnan);
+                            Ws.push_back(0.0);
+                            obs.push_back(0);
+                        }
+                    }
+                }
+                if (M1_batch != nullptr) {
+                    const double* M1p = M1_batch + static_cast<size_t>(p) * nr;
+                    bool any_m1 = false;
+                    for (size_t r = 0; r < nr; ++r) {
+                        if (std::isfinite(M1p[r]) && M1p[r] > 0.0) { any_m1 = true; break; }
+                    }
+                    if (any_m1) {
+                        is_ms2.push_back(0);
+                        for (size_t r = 0; r < nr; ++r) {
+                            const double v = M1p[r];
+                            if (std::isfinite(v) && v > 0.0) {
+                                T.push_back(std::log2(v));
+                                Ws.push_back(1.0);
+                                obs.push_back(1);
+                                has_any[r] = 1;
+                            } else {
+                                T.push_back(qnan);
+                                Ws.push_back(0.0);
+                                obs.push_back(0);
+                            }
+                        }
+                    }
+                }
+            }
+
+            const size_t nt_tot = is_ms2.size();
+            if (nt_tot == 0) continue;
+
+            // Stage 1: Exact pairwise median MaxLFQ
+            std::fill(adj_has.begin(), adj_has.end(), uint8_t(0));
+            buf.reserve(nt_tot);
+            for (size_t i = 0; i < nr; ++i) {
+                if (!has_any[i]) continue;
+                for (size_t j = i + 1; j < nr; ++j) {
+                    if (!has_any[j]) continue;
+                    buf.clear();
+                    for (size_t t = 0; t < nt_tot; ++t) {
+                        if (obs[t * nr + i] && obs[t * nr + j]) {
+                            buf.push_back(T[t * nr + i] - T[t * nr + j]);
+                        }
+                    }
+                    if (!buf.empty()) {
+                        const double r_ij = nanmed(buf.data(), buf.size());
+                        const double w_ij = std::sqrt(static_cast<double>(buf.size()));
+                        adj_has[i * nr + j] = adj_has[j * nr + i] = 1;
+                        adj_r[i * nr + j] = r_ij;  adj_r[j * nr + i] = -r_ij;
+                        adj_w[i * nr + j] = w_ij;  adj_w[j * nr + i] = w_ij;
+                    }
+                }
+            }
+
+            std::fill(x0.begin(), x0.end(), qnan);
+            std::fill(vis.begin(), vis.end(), uint8_t(0));
+            for (size_t st = 0; st < nr; ++st) {
+                if (vis[st] || !has_any[st]) continue;
+                comp.clear(); q_bfs.clear();
+                q_bfs.push_back(st); vis[st] = 1;
+                for (size_t head = 0; head < q_bfs.size(); ++head) {
+                    const size_t u = q_bfs[head];
+                    comp.push_back(u);
+                    for (size_t v = 0; v < nr; ++v) {
+                        if (!vis[v] && adj_has[u * nr + v]) {
+                            vis[v] = 1; q_bfs.push_back(v);
+                        }
+                    }
+                }
+                std::sort(comp.begin(), comp.end());
+                const size_t k = comp.size();
+                if (k == 1) {
+                    const size_t u = comp[0];
+                    buf.clear();
+                    for (size_t t = 0; t < nt_tot; ++t) {
+                        if (is_ms2[t] && obs[t * nr + u]) buf.push_back(T[t * nr + u]);
+                    }
+                    if (buf.empty()) {
+                        for (size_t t = 0; t < nt_tot; ++t) {
+                            if (obs[t * nr + u]) buf.push_back(T[t * nr + u]);
+                        }
+                    }
+                    x0[u] = log2sumexp_vec(buf.data(), buf.size());
+                    continue;
+                }
+                lap.assign(k * k, 0.0);
+                rhs.assign(k, 0.0);
+                for (size_t i = 0; i < k; ++i) {
+                    const size_t ui = comp[i];
+                    for (size_t j = i + 1; j < k; ++j) {
+                        const size_t uj = comp[j];
+                        if (!adj_has[ui * nr + uj]) continue;
+                        const double wij = adj_w[ui * nr + uj];
+                        const double rij = adj_r[ui * nr + uj];
+                        lap[i * k + i] += wij; lap[j * k + j] += wij;
+                        lap[i * k + j] -= wij; lap[j * k + i] -= wij;
+                        rhs[i] += wij * rij;   rhs[j] -= wij * rij;
+                    }
+                }
+                solve_pinned_lap(k);
+                // Preserve MS2 total raw intensity scale across component
+                buf.clear();
+                for (size_t i = 0; i < k; ++i) {
+                    const size_t ui = comp[i];
+                    for (size_t t = 0; t < nt_tot; ++t) {
+                        if (is_ms2[t] && obs[t * nr + ui]) buf.push_back(T[t * nr + ui]);
+                    }
+                }
+                if (buf.empty()) {
+                    for (size_t i = 0; i < k; ++i) {
+                        const size_t ui = comp[i];
+                        for (size_t t = 0; t < nt_tot; ++t) {
+                            if (obs[t * nr + ui]) buf.push_back(T[t * nr + ui]);
+                        }
+                    }
+                }
+                const double sh = log2sumexp_vec(buf.data(), buf.size()) - log2sumexp_vec(sol.data(), k);
+                for (size_t i = 0; i < k; ++i) x0[comp[i]] = sol[i] + sh;
+            }
+
+            // Stage 2: Smooth 1-step asymmetric Cauchy residual-weighted pairwise Laplacian
+            act_t.clear();
+            size_t n_fin_x0 = 0;
+            for (size_t r = 0; r < nr; ++r) {
+                if (std::isfinite(x0[r])) ++n_fin_x0;
+            }
+            for (size_t t = 0; t < nt_tot; ++t) {
+                size_t deg = 0;
+                for (size_t r = 0; r < nr; ++r) deg += obs[t * nr + r];
+                if (deg >= 2) act_t.push_back(t);
+            }
+            if (act_t.size() < 2 || n_fin_x0 < 2) {
+                for (size_t r = 0; r < nr; ++r) po[r] = x0[r];
+                continue;
+            }
+            const size_t na = act_t.size();
+            alpha.resize(na);
+            e_abs.clear();
+            e_abs.reserve(na * nr);
+            for (size_t ai = 0; ai < na; ++ai) {
+                const size_t t = act_t[ai];
+                buf.clear();
+                for (size_t r = 0; r < nr; ++r) {
+                    if (obs[t * nr + r] && std::isfinite(x0[r])) buf.push_back(T[t * nr + r] - x0[r]);
+                }
+                const double al = nanmed(buf.data(), buf.size());
+                alpha[ai] = al;
+                if (std::isfinite(al)) {
+                    for (size_t r = 0; r < nr; ++r) {
+                        if (obs[t * nr + r] && std::isfinite(x0[r])) {
+                            e_abs.push_back(std::fabs((T[t * nr + r] - x0[r]) - al));
+                        }
+                    }
+                }
+            }
+            double sc = 0.5;
+            if (e_abs.size() >= 4) {
+                const double mad = nanmed(e_abs.data(), e_abs.size());
+                if (std::isfinite(mad)) sc = std::max(0.25, 1.4826 * mad);
+            }
+            Wc.assign(na * nr, 0.0);
+            for (size_t ai = 0; ai < na; ++ai) {
+                const size_t t = act_t[ai];
+                const double al = alpha[ai];
+                for (size_t r = 0; r < nr; ++r) {
+                    if (obs[t * nr + r] && std::isfinite(x0[r]) && std::isfinite(al)) {
+                        const double z = ((T[t * nr + r] - x0[r]) - al) / sc;
+                        const double c_w = (z > 0.0) ? (1.0 / (1.0 + z * z)) : (1.0 / (1.0 + kCNeg * z * z));
+                        Wc[ai * nr + r] = Ws[t * nr + r] * c_w;
+                    }
+                }
+            }
+
+            std::fill(adj_has.begin(), adj_has.end(), uint8_t(0));
+            for (size_t i = 0; i < nr; ++i) {
+                if (!has_any[i]) continue;
+                for (size_t j = i + 1; j < nr; ++j) {
+                    if (!has_any[j]) continue;
+                    double ws = 0.0, num = 0.0;
+                    for (size_t ai = 0; ai < na; ++ai) {
+                        const size_t t = act_t[ai];
+                        if (obs[t * nr + i] && obs[t * nr + j]) {
+                            const double wp = Wc[ai * nr + i] * Wc[ai * nr + j];
+                            ws += wp;
+                            num += wp * (T[t * nr + i] - T[t * nr + j]);
+                        }
+                    }
+                    if (ws > 0.0 && std::isfinite(ws)) {
+                        const double r_ij = num / ws;
+                        const double w_ij = std::sqrt(ws);
+                        adj_has[i * nr + j] = adj_has[j * nr + i] = 1;
+                        adj_r[i * nr + j] = r_ij;  adj_r[j * nr + i] = -r_ij;
+                        adj_w[i * nr + j] = w_ij;  adj_w[j * nr + i] = w_ij;
+                    }
+                }
+            }
+
+            std::fill(prof.begin(), prof.end(), qnan);
+            std::fill(vis.begin(), vis.end(), uint8_t(0));
+            for (size_t st = 0; st < nr; ++st) {
+                if (vis[st] || !has_any[st]) continue;
+                comp.clear(); q_bfs.clear();
+                q_bfs.push_back(st); vis[st] = 1;
+                for (size_t head = 0; head < q_bfs.size(); ++head) {
+                    const size_t u = q_bfs[head];
+                    comp.push_back(u);
+                    for (size_t v = 0; v < nr; ++v) {
+                        if (!vis[v] && adj_has[u * nr + v]) {
+                            vis[v] = 1; q_bfs.push_back(v);
+                        }
+                    }
+                }
+                std::sort(comp.begin(), comp.end());
+                const size_t k = comp.size();
+                if (k == 1) {
+                    prof[comp[0]] = x0[comp[0]];
+                    continue;
+                }
+                lap.assign(k * k, 0.0);
+                rhs.assign(k, 0.0);
+                for (size_t i = 0; i < k; ++i) {
+                    const size_t ui = comp[i];
+                    for (size_t j = i + 1; j < k; ++j) {
+                        const size_t uj = comp[j];
+                        if (!adj_has[ui * nr + uj]) continue;
+                        const double wij = adj_w[ui * nr + uj];
+                        const double rij = adj_r[ui * nr + uj];
+                        lap[i * k + i] += wij; lap[j * k + j] += wij;
+                        lap[i * k + j] -= wij; lap[j * k + i] -= wij;
+                        rhs[i] += wij * rij;   rhs[j] -= wij * rij;
+                    }
+                }
+                solve_pinned_lap(k);
+                buf.clear();
+                for (size_t i = 0; i < k; ++i) {
+                    if (std::isfinite(x0[comp[i]])) buf.push_back(x0[comp[i]] - sol[i]);
+                }
+                const double sh = buf.empty() ? 0.0 : nanmed(buf.data(), buf.size());
+                for (size_t i = 0; i < k; ++i) prof[comp[i]] = sol[i] + sh;
+            }
+            for (size_t r = 0; r < nr; ++r) po[r] = prof[r];
         }
     }
     return out;

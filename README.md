@@ -6,14 +6,14 @@ It runs strictly on CPU using a C++20/OpenMP core and open formats (centroided `
 
 ## Key capabilities
 
-- **Self-calibrating DIA and DDA:** Auto-detects high-resolution vs. ion-trap MS2, derives Pass-2 `ms2_tol` from exact `Student-t(df=4)` vs. empirical Poisson MS2 peak density and `rt_w_coel` from empirical MAD ratio (3 cliffs / 9 open constants remain), with an outlier-capped 99.5th-percentile RT window.
-- **Fast DDA & streaming sharded nonspecific search:** Searches 137k Orbitrap spectra in 22.44 s on 16 CPUs. Streaming I/L-hash sharding searches the full 20,414-protein human proteome (421.76M nonspecific peptidoforms) in 282.8 s at 9.97 GiB `VmHWM` (28,014/28,014 I/L-verified).
-- **Standalone C++20 HistGBDT & bit-exact L1-tiled speedups:** Zero `scikit-learn` runtime dependency (`-ffp-contract=off`, 1t == 4t == 16t exact 0.0), L1-tiled branchless quantile binning, L1D tree-tiled scoring, vectorized picked protein-group FDR, final-distribution HGB early stopping, and duplicate-free golden-ratio Weyl subsampling.
-- **Thread-local paged DIA storage & exact shuffle invariance:** Thread-local `page_rows` scratch, immediate chunk release, streaming winner joins, and content-canonical spectrum ordering (1.000000 Jaccard & 0.0 diff under intra-file XML `<spectrum>` permutation on both DDA & DIA).
-- **108-feature DIA rescoring & bitwise column quotient:** Uses 4 fragment log-ratio interference asymmetry features and 3 T/D-blind same-apex crowding features, deduplicates dual-seed positives by `entity_key`, and drops exact-constant/duplicate columns before HGB fitting with 0.0 parity.
-- **Stationary Sinkhorn DIA decoys & evidence-weighted protein FDR:** Generates 3 collision-free paired decoys per target (`m = 3`) via conditional `p`-stationary Sinkhorn-Knopp transport, a 124-parameter Ridge `iRT` model, and 5-fold out-of-fold evidence-weighted Occam parsimony.
-- **Derived `r / r_delta(C)` DIA-PTM & Godambe DDA-PTM:** Mean-centered `r / r_delta(C)` backbone XIC weighting (keeping single-scan apex peaks—both censored site ions and apex-only noise—while suppressing flat/out-of-phase chimeras) lifts real wet-lab DIA human phosphosites (`DIAphos_15min_01`, `PXD014525`) by +20.6% vs. 0.6.0 at 1% FLR (666 to 803 sites, 0.953% PYRFU eFDP, 0 `pAla`) and +17.3% at 5% FLR (1124 to 1319).
-- **Custom modifications, TMT10/TMTpro & 8 proteases:** DDA-mode custom static/variable mods (DIA fails closed), `TMT10`/`TMT11`/`TMTpro` reporter quant with calibrated MS2 shift, and 8 proteases (`trypsin`, `semi-tryptic`, `lysc`, `chymotrypsin`, `gluc`, `aspn`, `argc`, `nonspecific`/`hla`).
+- **Self-trained library-free DIA:** Trains C++20 convolutional intensity (`SpecConvModel`) and retention-time (`RtConvModel`) models from the FASTA and run data with zero external weights, across tryptic, semi-tryptic, nonspecific, and custom-mod searches.
+- **Self-calibrating DIA and DDA:** Auto-detects high-res vs. ion-trap MS2, derives DDA precursor tolerance via Grenander-PAVA tail estimation (4–40 ppm bounds, `<20`-match parametric fallback), and derives Pass-2 DIA `ms2_tol` via Student-t(4) vs. Poisson peak density (1 open cliff remains in `C3_CONSTANT_AUDIT.md`).
+- **Chimeric DDA unmixing & 1-AA neighbor sharing:** Spectral unmixing, learned fragment modeling, and DDA-only directed 1-AA neighbor sharing lift 1% PSMs by +37% to +141% and protein groups by +6.5% to +40.4% across Orbitrap and TripleTOF benchmarks.
+- **Exact standalone C++20 HistGBDT & packed forest scoring:** Zero `scikit-learn` runtime dependency, zero random thinning, L1D flipped-loop binning, bit-exact packed depth-5 scoring, and deterministic C++20 linear algebra (0.0 diff across OpenBLAS thread counts on identical CPU ISAs).
+- **Decoy-only continuous fragment competition:** Sets the competition floor from decoy winners, claims theoretical `b`/`y` ions (symmetric on library-free DIA; external TSV decoys strip mod tags in 0.8.0), and keeps exact-sequence positional PTM isomers separate from `I`/`L` orthologs.
+- **Asymmetric-Cauchy transition MaxLFQ & strict MBR:** Cuts 9-fold Yeast quantification bias by 79% and *E. coli* bias by 33% on 4-run Exploris HYE while lowering absent-species MBR donor-conditioned transfer 4x–5x below 1% (0.806% Yeast, 0.471% *E. coli*).
+- **PTM localization & subgroup FDR:** Derived `r / r_delta(C)` DIA-PTM XIC weighting and Godambe DDA-PTM localization with per-modification subgroup Multi-Knockoff+ FDR.
+- **8 proteases, custom mods & TMT:** Supports `trypsin`, `semi-tryptic`, `lysc`, `chymotrypsin`, `gluc`, `aspn`, `argc`, and `nonspecific`/`hla` in DDA and library-free DIA, plus DDA-only `TMT10`/`TMT11`/`TMTpro` reporter quantification.
 
 ## Installation
 
@@ -28,201 +28,109 @@ pip install ".[anndata,fast-io]"
 ## Quick start
 
 ```bash
-# DDA search (auto-detects ITMS vs. FTMS; zero tolerance flags)
-cupella search run.mzML --fasta proteome.fasta --out results_dda/
+# DDA search against a FASTA database
+cupella search sample.mzML --fasta proteome.fasta --out results_dda/
 
-# Library-based DIA search (with per-run gating and symmetric MBR for >= 2 runs)
-cupella search run1.mzML run2.mzML --library lib.tsv --out results_dia/ --h5ad
+# Library-free DIA search from FASTA alone (self-trained C++20 models)
+cupella search dia_run.mzML --fasta proteome.fasta --out results_dia_libfree/
 
-# Phosphorylation site localization with pAla calibration (DDA or DIA)
-cupella search phospho.mzML --fasta proteome.fasta --mod Phospho@STY --mod pAla --out results_ptm/
-
-# TMT-10plex + oxidation/deamidation, Asp-N/Arg-C, or full-proteome nonspecific / HLA-I search
-cupella search tmt.mzML --fasta proteome.fasta --mod TMT10 --mod Oxidation@M --mod Deamidation@NQ --out results_tmt/
-cupella search aspn.mzML --fasta proteome.fasta --enzyme aspn --out results_aspn/
-cupella search hla.mzML --fasta proteome.fasta --enzyme nonspecific --out results_hla/
+# Library-based DIA search with an optional TSV spectral library
+cupella search dia_run1.mzML dia_run2.mzML --library lib.tsv --out results_dia/
 ```
 
 ```python
 import cupella
 
-res = cupella.search(["run1.mzML", "run2.mzML"], library="lib.tsv")
-# res.psms includes decoys (is_target == False, DECOY_1..3|); there is no is_decoy or q_value column.
-hits_dda = res.psms[res.psms["is_target"] & (res.psms["spectrum_q"] <= 0.01)]  # DDA
-hits_dia = res.psms[res.psms["is_target"] & (res.psms["precursor_q"] <= 0.01) & (res.psms["protein_q"] <= 0.01)]  # DIA
-# Optional strict per-run protein FDR (default protein_matrix gates on run_precursor_q <= fdr only):
-hits_strict = hits_dia[(hits_dia["run_precursor_q"] <= 0.01) & (hits_dia["run_protein_q"] <= 0.01)]
-adata = res.to_anndata()
+res = cupella.search("sample.mzML", fasta="proteome.fasta", threads=8)
+res.psms            # precursor / PSM table with spectrum_q, precursor_q, protein_q
+res.peptides        # peptide-level table
+res.proteins        # protein-group table
+res.protein_matrix  # MaxLFQ log2 protein-group quantities across runs
 ```
-
-The single public entry point accepts only `(spectra, fasta=None, *, library=None, modifications=None, enzyme="trypsin", design=None, fdr=0.01, flr=0.01, threads=None)` with zero user-facing tuning knobs.
 
 ## Benchmarks
 
-![Identification, speed, entrapment FDP, and PTM FLR](figures/fig1_identification_calibration.png)
+All paired 0.7.0 vs. 0.8.0 timings and peak RSS (`VmHWM`) below were measured sequentially inside the same container (`x86_64`, `avx2`/`fma` for heavy DIA; `avx512` for DDA and *E. coli*) with zero `scikit-learn` installed.
 
-All 0.7.0 DIA runs use the built-in standalone C++20 HistGBDT (zero `scikit-learn` runtime dependency, `-ffp-contract=off`, 16 CPU threads, 0 GPU).
+![CUPELLA 0.8.0 compared with 0.7.0: DDA identifications, library-free DIA, entrapment error, phosphosites and negative controls](figures/fig1_identification_calibration.png)
 
-Compared with live 0.6.0, 0.7.0 trims balanced AB/BA SWATH wall time by 2.8% (-14.7 s mean: AB 539.0 to 510.0 s, BA 524.3 to 523.7 s; flat RSS +21.9 MiB: AB -7.3, BA +51.1 MiB), finishes Exploris 4-run in 1,112.5 s unpaired (8,065 proteins at 2.67% PG eFDP), and runs unmodified full-human nonspecific DDA in 9.97 GiB.
+### DDA identification & PTM localization (0.7.0 vs. 0.8.0)
 
-Entrapment FDP uses `eFDP = E * (1 + 1/r) / (T + E)` at nominal 1% `q`-value.
+| Dataset | 0.7.0 PSMs | 0.8.0 PSMs | 0.7.0 PGs | 0.8.0 PGs | 0.8.0 PG eFDP (%) | 0.7.0 Wall (s) | 0.8.0 Wall (s) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Yeast UPS1 2 fmol | 8,682 | 12,590 (+45.0%) | 1,574 | 1,825 (+15.9%) | 1.415 | 7.50 | 23.46 |
+| Yeast UPS1 50 fmol | 6,382 | 8,742 (+37.0%) | 927 | 1,057 (+14.0%) | 1.316 | 6.02 | 17.16 |
+| Orbitrap *E. coli* 01 | 20,624 | 42,381 (+105.5%) | 1,361 | 1,450 (+6.5%) | 4.318 | 9.19 | 35.88 |
+| Orbitrap Human 01 | 69,647 | 168,140 (+141.4%) | 4,486 | 5,098 (+13.6%) | 1.560 | 28.56 | 108.53 |
+| TripleTOF Guo 002 | 22,077 | 36,935 (+67.3%) | 2,189 | 3,073 (+40.4%) | 1.608 | 19.53 | 86.02 |
+| TripleTOF Petrik 005 | 11,188 | 16,742 (+49.6%) | 2,937 | 3,485 (+18.7%) | 1.420 | 19.23 | 68.10 |
 
-### DDA identification and speed (16 CPU threads, CPU vs. CPU)
+Chimeric unmixing and learned fragment models add 2.9x–4.4x DDA runtime in exchange for the +37% to +141% PSM and +6.5% to +40.4% protein-group gains above. Co-isolated secondary DDA matches carry slightly higher entrapment error (2.3%–2.9% vs. 0.5%–0.8% for primary matches), while pooled spectrum entrapment stays near 1% (0.96%–1.42%).
 
-Incumbents required manual analyzer tolerances (±0.5 Da ITMS or ±20 ppm FTMS); CUPELLA auto-detected both with no flags. Table 1 reports isolated 16-CPU cloud-container medians for 0.7.0 (median faster on 7/7 paired DDA sets vs. 0.6.0, 1/7 beyond run-to-run range on HYE Cond. B, with bit-exact counts).
+On `PXD007058`, 1% FLR phosphosites rise +89% across the 3 HCD-OT pools (247 to 467) and 29 to 32 on EThcD-OT (unmodified yeast stays 0 at 1% and 5% FLR). Pooled HCD-OT ground-truth wrong-site error moves from 3.77% to 5.26% at 1% FLR and 5.65% to 8.94% at 5% FLR (pool 1: 5.05%->4.02% / 7.21%->7.39%; pool 2: 8.16%->5.08% / 7.23%->7.69%; pool 3: 0.00%->7.19% / 2.80%->11.98%).
 
-Full 20,414-protein unmodified human nonspecific DDA (`pxd028735_dda_human_01`) runs in 282.8 s at 9.97 GiB yielding 45,920 PSMs and 4,104 proteins (28,014/28,014 I/L-verified).
+On the 2 ion-trap HCD-IT pools, 0.8.0 rescues +79% to +98% more low-SNR PSMs (215 to 426, 221 to 395), lowering the fitted Godambe `pAla` temperature (0.454 to 0.321, 1.000 to 0.372). That trims 1% FLR sites from 51 to 41 on pool 1 (true FLR 4.00%->2.44%, 5% FLR 3.96%->2.50% with 102->121 sites) and 113 to 56 on pool 3 (true FLR 2.70%->5.45%, 5% FLR 7.94%->8.78%).
 
-| Dataset & method (split) | Tolerance | Wall (s) | PSM (1% q) | PSM eFDP | Pep (1% q) | Prot (1% q) | Prot eFDP |
-|---|---|---:|---:|---:|---:|---:|---:|
-| DDA 2 fmol — CUPELLA 0.7.0 (dev, ITMS) | auto | 5.42 | 8,644 | 0.85% | 7,155 | 1,574 | 0.84% |
-| DDA 2 fmol — Sage 0.14.6 (dev, ITMS) | ±0.5 Da | 21.00 | 7,179 | 0.79% | 6,111 | 1,526 | 0.62% |
-| DDA 2 fmol — Sage 0.14.6 default (dev, ITMS) | ±20 ppm | — | 452 | 2.14% | — | — | — |
-| DDA 2 fmol — Comet + Percolator (dev, ITMS) | 1.0005 bin | 11.38 | 7,120 | 1.14% | 6,018 | — | — |
-| DDA 3-run — CUPELLA 0.7.0 (dev, ITMS) | auto | 10.54 | 23,194 | 1.24% | 9,182 | 1,616 | 0.81% |
-| DDA 3-run — Sage 0.14.6 (dev, ITMS) | ±0.5 Da | 40.22 | 19,151 | 1.05% | 7,998 | 1,573 | 0.96% |
-| DDA 25 fmol — CUPELLA 0.7.0 (0.1 holdout) | auto | 4.64 | 6,939 | 1.15% | 5,300 | 1,054 | 1.60% |
-| DDA 25 fmol — Sage 0.14.6 (0.1 holdout) | ±0.5 Da | 22.07 | 5,659 | 1.85% | 4,614 | 1,051 | 1.78% |
-| DDA 50 fmol r2 — CUPELLA 0.7.0 (0.2 holdout) | auto | 4.77 | 6,353 | 0.92% | 4,809 | 969 | 1.35% |
-| DDA 50 fmol r2 — Sage 0.14.6 (0.2 holdout) | ±0.5 Da | 15.80 | 4,939 | 1.22% | 4,032 | 947 | 1.19% |
-| HYE Cond. A — CUPELLA 0.7.0 (0.2 holdout, FTMS) | auto (high-res) | 23.55 | 63,717 | 0.89% | 42,013 | 6,117 | 0.95% |
-| HYE Cond. A — Sage 0.14.6 (0.2 holdout, FTMS) | ±20 ppm | 46.73 | 58,211 | 0.94% | 39,048 | 5,931 lead (6,677 raw) | 1.13% |
-| HYE Cond. B — CUPELLA 0.7.0 (blind, FTMS) | auto (high-res) | 22.44 | 64,891 | 0.98% | 41,983 | 5,956 | 1.13% |
-| HYE Cond. B — Sage 0.14.6 (blind, FTMS) | ±20 ppm | 47.28 | 59,019 | 0.89% | 39,231 | 5,881 lead (6,639 raw) | 0.94% |
+### DIA identification, library-free search & calibration (0.7.0 vs. 0.8.0)
 
-### DIA identification, calibration, and speed
+| Dataset & mode | 0.7.0 Precs | 0.8.0 Precs | 0.8.0 pf eFDP (%) | 0.8.0 PGs | 0.8.0 PG eFDP (%) | 0.7.0 Wall (s) | 0.8.0 Wall (s) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| *E. coli* 6-frag (LIB) | 10,004 | 10,123 | 0.733 | 1,563 | 4.255 | 59.86 | 68.14 |
+| *E. coli* (Library-free) | 7,275 | 12,877 | 0.866 | 1,549 | 4.543 | 78.61 | 172.50 |
+| DIAphos 15min (Phospho LIB) | 1,577 seq / 2,493 rows | 1,637 seq / 3,923 rows | 1.171 | 1,119 | 2.731 | 212.71 | 220.76 |
+| SWATH Kidney (LIB) | 14,960 | 15,073 | 0.199 | 2,405 | 0.718 | 491.06 | 479.79 |
+| SWATH Kidney (Library-free) | — | 20,280 | 0.158 | 2,377 | 1.088 | — | 1233.52 |
+| HeLa 2h mHRM (LIB) | 66,539 | 66,094 | 0.302 | 6,568 | 2.830 | 395.40 | 391.93 |
+| HeLa 2h mHRM (Library-free) | — | 98,114 | 0.171 | 6,464 | 1.925 | — | 1619.79 |
+| Mouse Cortex (LIB) | 70,373 | 69,755 | 0.318 | 7,012 | 2.433 | 428.67 | 436.21 |
+| Mouse Cortex (Library-free) | — | 105,413 | 0.171 | 6,989 | 1.786 | — | 1157.24 |
+| Exploris 4-run HYE (LIB) | 57,393 | 57,196 | 0.325 | 8,065 | 2.094 | 1329.51 | 1281.43 |
 
-AlphaDIA 2.8.0 timed out after 1,200 s loading `.mzML` on a single run, so AlphaDIA was timed from pre-converted HDF files on a GPU-equipped host. Because AlphaDIA enforces both `precursor.qval <= 0.01` and `pg.qval <= 0.01`, we also report CUPELLA's matching double-filtered precursor eFDP (`Prot-filt eFDP`).
+In 5 of 7 library-based DIA benchmarks (SWATH 22 to 15, HeLa 131 to 100, Mouse 122 to 111, Exploris 116 to 93, Null-MBR 158 to 140), 0.8.0 lowers protein-filtered entrapment hits by 9% to 32%, while *E. coli* rises 46 to 48 and DIAphos rises 3 to 6.
 
-| Dataset & method (split) | Hardware / Input | Wall (s) | Prec (1% q) | Prec eFDP | Prot-filt eFDP | Prot (1% q) | Prot eFDP |
-|---|---|---:|---:|---:|---:|---:|---:|
-| *E. coli* 6-frag — CUPELLA 0.7.0 (dev) | CPU 16t / mzML | 48.32 | 10,081 | 1.72% | 0.71% | 1,553 | 4.17% |
-| *E. coli* top-12 — CUPELLA 0.7.0 (dev) | CPU 16t / mzML | 80.49 | 10,238 | 1.84% | 0.67% | 1,557 | 4.16% |
-| *E. coli* lib-free — CUPELLA 0.7.0 (dev) | CPU 16t / mzML | 69.53 | 7,356 | 1.64% | — | 1,322 | 3.51% |
-| *E. coli* top-12 — AlphaDIA 2.8.0 (dev) | CPU+GPU host / HDF | 196.37 | 10,016 | 0.94% | 0.94% | 1,502 | 4.91% |
-| HYE 4-run — CUPELLA 0.7.0 (dev) | CPU 16t / mzML | 1368.85 | 75,358 | 1.35% | 0.25% | 9,076 | 1.75% |
-| HYE 4-run — AlphaDIA 2.8.0 (dev) | CPU+GPU host / HDF | 870.20 | 73,038 | 1.04% | 1.04% | 9,356 | 2.57% |
-| HYE Gamma 2-run — CUPELLA 0.7.0 (0.1 holdout) | CPU 16t / mzML | 789.95 | 74,976 | 1.38% | 0.23% | 8,899 | 1.71% |
-| HeLa 0.5h — CUPELLA 0.7.0 (0.1 holdout) | CPU 16t / mzML | 315.39 | 33,995 | 1.26% | 0.23% | 4,438 | 1.66% |
-| HeLa 1h — CUPELLA 0.7.0 (0.2 holdout) | CPU 16t / mzML | 402.71 | 51,384 | 1.32% | 0.22% | 5,493 | 1.72% |
-| Yeast 1-run — CUPELLA 0.7.0 (0.2 holdout) | CPU 16t / mzML | 320.90 | 43,382 | 1.19% | 0.23% | 3,986 | 2.20% |
-| Human 1-run — CUPELLA 0.7.0 (0.3 holdout) | CPU 16t / mzML | 323.16 | 58,585 | 1.30% | 0.27% | 6,022 | 1.98% |
+On `DIAphos 15min` (`Phospho@STY` + `pAla`), distinct phosphopeptide sequences rise +3.8% (1,577 to 1,637) and protein groups rise +3.1% (1,085 to 1,119).
 
-On HYE 4-run, 0.7.0 reports 75,358 global precursors (1.35% eFDP), 74,560 protein-filtered precursors (0.25% eFDP), and 9,076 proteins (1.75% eFDP) in 1,368.9 s (25.50 GiB; Human-centered E. coli median -2.008, bias 0.008).
+Co-eluting positional phospho-isomers are listed as separate peptidoform rows (2,493 to 3,923, +57.4%) because precursor FDR does not resolve positional isomers; localized sites are 797 at 1% FLR (vs. 804) and 1,341 at 5% FLR (vs. 1,326).
 
-Multi-run DIA `psms.tsv` emits one row per `(precursor, run)` with `precursor_q`, `run_precursor_q`, and `run_protein_q`. At 1% with `protein_q <= 0.01`, HYE 4-run has 295,074 raw rows, 74,560 unique global, and 78,766 union-of-per-run (mean 57,044.25/run).
+Library-free *E. coli* gains +77.0% total precursors (7,275 to 12,877, including 2,565 oxidized forms; unmodified precursors rise +41.7% from 7,432 to 10,531) and +227 protein groups at 2.19x wall time (78.6 to 172.5 s).
 
-HYE Gamma has 148,019 raw rows, 74,081 unique global, and 76,201 union-of-per-run (mean 67,598.0/run). Exploris 4-run has 228,420 raw rows, 57,393 unique global, and 61,034 union-of-per-run (mean 46,678.75/run).
+![CUPELLA 0.8.0 compared with 0.7.0: quantification accuracy, false match-between-runs transfer, run time and repeatability](figures/fig2_quantification_blind.png)
 
-### Null controls, seed spread, and shuffle invariance
+### Quantification accuracy & negative controls
 
-Strict never-run *P. furiosus* (`PYRFU`, 34,756) and *A. thaliana* (`ARATH`, 257,470) return 0/0/0 on 0.7.0 (`used_rescoring=False`), as do all 8 proteases (plus sharded nonspecific) and `TMT10` wrong-species nulls, 4 DIA structureless sizes, 2 real-DIA shift/TIC-ramp nulls, Mouse Cortex DIA, and 4 DDA structureless sizes.
+| Benchmark | 0.7.0 | 0.8.0 | Change |
+|---|---:|---:|---|
+| Exploris HYE Human bias / IQR / n | 0.0073 / 0.2371 / 5,215 | 0.0092 / 0.2111 / 4,997 | Tighter IQR, -4.2% quantified proteins |
+| Exploris HYE Yeast bias / IQR / n | 0.0762 / 0.5485 / 486 | 0.0161 / 0.4543 / 411 | 79% lower bias, tighter IQR, -15.4% n |
+| Exploris HYE *E. coli* bias / IQR / n | 0.1859 / 0.4694 / 304 | 0.1245 / 0.3974 / 275 | 33% lower bias, tighter IQR, -9.5% n |
+| Null-MBR absent Yeast donor-cond. (%) | 3.940 | 0.806 | 4.9x lower (1.527% -> 0.806% strict) |
+| Null-MBR absent *E. coli* donor-cond. (%) | 1.848 | 0.471 | 3.9x lower (0.698% -> 0.471% strict) |
+| 5-seed real DIA mean p1_T / SD / flip_any (%) | 10,084.2 / 8.23 / 1.271 | 10,182.8 / 6.87 / 1.220 | +99 mean precs at similar spread (seed 0: 10,081 -> 10,189) |
+| Clean wrong-species DIA (3 stripped LIB + Kidney library-free) | 0 | 0 | Exact 0/0 at 1% FDR |
+| Clean wrong-species DDA (5/5 non-eukaryote pairs) | 0 | 0 | Exact 0/0/0 at 1% FDR |
+| Unstripped DIA *E. coli* vs. human lib (p1 / g1) | 0 / 0 | 40 / 44 | HeLa carry-over + chloroplast homologs |
+| Unstripped DIA *E. coli* vs. mouse lib (p1 / g1) | 0 / 0 | 0 / 35 | Protein-level homologs / carry-over |
+| Entrap-mixed DDA Yeast vs. *E. coli*+ARATH (psm / pep / pg) | 56 / 0 / 0 | 61 / 35 / 0 | 98.4% ARATH entries (96.7% exact yeast seqs) |
+| Entrap-mixed DDA *E. coli* vs. human+ARATH (psm / pep / pg) | 75 / 0 / 0 | 176 / 39 / 35 | ARATH orthologs + HeLa carry-over |
+| Entrap-mixed DDA Human vs. *E. coli*+ARATH (psm / pep / pg) | 600 / 138 / 76 | 1310 / 154 / 85 | 95.6% ARATH entries (83.4% exact human seqs) |
+| Intensity-gradient & 3-size noise nulls | 0 | 0 | Exact 0/0/0 across all sizes |
+| FASTA shuffle & OpenBLAS thread parity | 0 diff | 0 diff | Exact 0 symmetric diff |
 
-| Null control | 1% FDR | 5% FDR | Protein 1% |
-|---|---:|---:|---:|
-| Yeast DDA vs. *A. thaliana* + *P. furiosus* | 0 | 0 | 0 |
-| Yeast DDA vs. *P. furiosus* | 0 | 0 | 0 |
-| Yeast DDA vs. *E. coli* | 0 | 0 | 0 |
-| *E. coli* DIA vs. *P. furiosus* only (34,756 precs, never run) | 0 | 0 | 0 |
-| *E. coli* DIA vs. *A. thaliana* only (257,470 precs, never run) | 0 | 0 | 0 |
-| *E. coli* DIA vs. Yeast + *P. furiosus* (see Known issues) | 0 | 8 | 0 |
-| Mouse Cortex DIA vs. *E. coli* + *P. furiosus* | 0 | 0 | 0 |
-| Held-out 50 fmol r2 DDA vs. *P. furiosus* | 0 | 0 | 0 |
-| Synthetic random 500-spectrum MGF | 0 | 0 | — |
-| Real yeast MS2, +7.31 Th shift | 0 | 0 | 0 |
-| Real yeast MS2, -9.77 Th shift | 0 | 0 | 0 |
-| Real yeast MS2, +7.31 Th + 1,000x TIC ramp | 0 | 0 | 0 |
-| Structureless DDA (500 / 2,000 / 10,000 / 30,000) | 0 | 0 | 0 |
+## Scope & honest limitations
 
-Intra-file XML `<spectrum>` permutation + index renumbering gives `max|score diff| = 0.0` and protein Jaccard 1.000000 on both DDA and DIA. Two-run DIA rename + reversal (1,927,582 rows), *E. coli* 6-frag (`1t == 4t == 16t`), HGB column-quotient parity (570,253 rows), and Mouse Cortex (4,510,578 rows, `8t` vs. `16t`) all give `max|score diff| = 0.0` and `max|q diff| = 0.0`.
+- **FDR guarantees:** Exact finite-sample Multi-Knockoff+ (`m = 3`) holds for independent-family peptide, precursor, and protein-group FDR, excluding modified sibling forms sharing a window with their plain parent; `spectrum_q` assumes spectrum independence, and subgroup FDR needs >=34 targets.
+- **Wide-window DIA `Ox@M` siblings:** On 20–40 Th windows in library-free DIA, false `Ox@M` siblings share fragments with their plain parent that decoys cannot model and can exceed 1% per run (44.7% [428/958] zero-MS1 oxidized vs. 4.35% plain in HeLa; 3.3% vs. 3.7% Mouse; 6.5% vs. 5.8% *E. coli*).
+- **Cross-species carry-over & eukaryotic homologs:** Clean wrong-species controls give 0/0/0 across 5/5 DDA and 4/4 DIA pairs; unstripped entrapment databases include eukaryotic *Arabidopsis* (`ARATH`) proteins shared with Human/Yeast, and `PXD028735` *E. coli* runs contain HeLa carry-over (both listed above).
+- **Semi-tryptic & nonspecific DIA caveats:** Wide windows (40 Th) can retain elevated wrong-truncation calls vs. 10 Th. If a semi-tryptic or nonspecific library-free DIA run yields zero MS1 survey seeds, the unlearned analytical fallback in 0.8.0 covers only shard 0 (unmodified, capped at 200,000 precursors).
+- **Determinism:** Deterministic across thread counts and OpenBLAS thread settings on an identical CPU ISA and `libm`, rather than bit-identical across different CPU ISAs (e.g., AVX2 vs. AVX-512).
+- **Remaining open constant:** One open constant cliff (`ms2_tol` Student-t `df = 4`) remains in `C3_CONSTANT_AUDIT.md` (8 of 9 formerly open constants retired in 0.8.0).
 
-### DDA & DIA phosphorylation site localization FLR
+## Documentation & citation
 
-Removing the `any_hit` filter from the Godambe sandwich eliminates `beta_0 = 1.0` upper-bound clamping across all 12 tested DDA runs.
+- Architecture and verified source map: [METHOD.md](METHOD.md)
+- Verified guarantees and non-claims: [CLAIM.md](CLAIM.md)
+- Full constant sensitivity audit: [C3_CONSTANT_AUDIT.md](C3_CONSTANT_AUDIT.md)
+- Release history: [CHANGELOG.md](CHANGELOG.md)
+- Citation metadata: [CITATION.cff](CITATION.cff)
 
-On real wet-lab DIA phosphoproteomics (`DIAphos_15min_01`, `PXD014525`, 329,373-precursor Human + *P. furiosus* library, `r = 0.150`), derived `r / r_delta(C)` weighting lifts sites at 1% FLR from 666 (0.6.0) and 681 (raw apex) to 803 (+20.6% vs. 0.6.0, 0.953% PYRFU eFDP, 1 entrapment site in both arms, 0 `pAla`), and at 5% FLR from 1124 (4.74%) to 1319 (+17.3%, 4.05% eFDP) in 181.5 s (vs. 199.6 s in 0.6.0).
-
-| Split & mode | Ambiguous | Top-1 acc. | Sites (1% FLR) | Emp. FLR (1%) | Sites (5% FLR) | Emp. FLR (5%) |
-|---|---:|---:|---:|---:|---:|---:|
-| Pools 1–3 single-pool kmatch (dev) | 321 | 90.65% | 220 | 0.91% | 273 | 3.66% |
-| Pools 1–3 single-pool raw (dev) | 339 | 85.84% | 225 | 3.11% | 283 | 7.07% |
-| Pools 1–3 pooled 3-run kmatch (dev) | 321 | 90.34% | 156 | 0.00% | 230 | 0.00% |
-| Pools 4–5 single-pool kmatch (0.1 holdout) | 284 | 85.92% | 132 | 2.27% | 179 | 3.91% |
-| Pools 4–5 pooled 2-run kmatch (0.1 holdout) | 284 | 86.62% | 139 | 1.44% | 192 | 2.60% |
-| Pools 4–5 single-pool raw (0.1 holdout) | 329 | 74.16% | 145 | 11.03% | 204 | 15.69% |
-| Pools 4–5 pooled 2-run raw (0.1 holdout) | 323 | 76.16% | 150 | 8.67% | 215 | 13.02% |
-
-### Quantification and blind generalization
-
-![Quantitative accuracy and blind generalization](figures/fig2_quantification_blind.png)
-
-Multi-run DIA `protein_matrix` is strictly gated per run on `run_precursor_q <= fdr` (0% ungated transfer fill).
-
-| Dataset & species | Expected log2 A/B | CUPELLA n | CUPELLA med | CUPELLA IQR | CUPELLA miss | AlphaDIA med | AlphaDIA IQR | AlphaDIA miss |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| HYE 4-run Human (dev) | 0.00 | 5,353 | 0.000 | 0.193 | 7.29% | 0.000 | 0.201 | 6.23% |
-| HYE 4-run Yeast (dev) | 1.00 | 2,114 | 1.030 | 0.252 | 19.11% | 1.206 | 0.310 | 13.45% |
-| HYE 4-run *E. coli* all (dev) | -2.00 | 381 | -2.008 | 0.313 | 28.35% | -2.328 | 0.407 | 22.58% |
-| HYE Gamma Human (0.1 holdout) | 0.00 | 5,312 | 0.000 | 0.130 | 2.01% | — | — | — |
-| HYE Gamma Yeast (0.1 holdout) | 1.00 | 2,158 | 0.971 | 0.191 | 9.22% | — | — | — |
-| HYE Gamma *E. coli* all (0.1 holdout) | -2.00 | 344 | -2.075 | 0.252 | 24.93% | — | — | — |
-
-On the PXD002099 4-run DDA MaxLFQ dilution series (`n = 46` UPS1 proteins, 4-run wall 13.10 s), median log2 fold changes are +2.278 (10/2, expected +2.322), +3.977 (25/2, expected +3.644), and +4.922 (50/2, expected +4.644), with yeast at -0.015, -0.014, and -0.046.
-
-### Open-tier benchmark (0.6.0 vs. 0.7.0)
-
-On the open-tier DIA suite (4 datasets, 16 CPU threads, rev 2 unique precursors), 0.7.0 leads AlphaDIA 2.8.0 on **4/4** by +2.7% to +93.0% for protein-filtered precursors, beats disjoint AlphaDIA `pg.master_protein` on **4/4** and legacy Exploris `pg.matrix` (8,065 vs. 7,970), and finishes Exploris 4-run in 1,112.5 s unpaired (1.83x faster unpaired than AlphaDIA 2,040 s on 8 CPUs + L4 GPU).
-
-Point estimates for all-foreign PG eFDP are lower than AlphaDIA on **4/4** (1.22%, 3.07%, 2.43%, 2.67%; Fig. 2d shows 95% counting intervals), and 0.7.0 beats AlphaDIA on both Yeast and *E. coli* 9-fold bias. Disjoint AlphaDIA `pg.master_protein` counts are 1,531 (SWATH), 6,492 (HeLa 2h), 6,927 (Mouse), and 7,563 (Exploris).
-
-| Open-tier benchmark | CUPELLA 0.6.0 | AlphaDIA 2.8.0 | CUPELLA 0.7.0 |
-|---|---:|---:|---:|
-| SWATH Kidney (PXD000954) pf precs | 15,103 | 7,750 | 14,960 |
-| SWATH Kidney proteins (1% q) | 2,423 | 1,665 | 2,413 |
-| SWATH Kidney all-foreign PG eFDP | 1.22% | 2.14% | 1.22% |
-| HeLa 2h DIA pf precs | 66,394 | 63,506 | 66,539 |
-| HeLa 2h DIA proteins (1% q) | 6,587 | 7,218 | 6,584 |
-| HeLa 2h DIA all-foreign PG eFDP | 3.01% | 4.71% | 3.07% |
-| HeLa 2h DIA *P. furiosus* PG eFDP | 1.17% | — | 1.17% |
-| Mouse Cortex DIA pf precs | 70,501 | 68,510 | 70,373 |
-| Mouse Cortex DIA proteins (1% q) | 7,050 | 7,925 | 7,026 |
-| Mouse Cortex DIA all-foreign PG eFDP | 2.45% | 2.81% | 2.43% |
-| Mouse Cortex DIA *P. furiosus* PG eFDP | 1.34% | — | 1.08% |
-| Exploris HYE 4-run unique pf precs | 57,052 | 55,181 | 57,393 |
-| Exploris HYE 4-run proteins (1% q) | 7,992 | 7,970 | 8,065 |
-| Exploris HYE 4-run all-foreign PG eFDP | 2.86% | 2.94% | 2.67% |
-| Exploris HYE 4-run *P. furiosus* PG eFDP | 1.21% | 1.82% | 1.60% |
-| Exploris HYE 4-run `psms.tsv` (MiB) | 496.24 | — | 493.52 |
-| Exploris HYE 4-run wall (s) | 1,538.65 | 2,040.15 | 1,112.45 |
-| Exploris 9-fold HYE Yeast abs bias | 0.091 | 0.385 | 0.076 |
-| Exploris 9-fold HYE *E. coli* abs bias | 0.199 | 0.188 | 0.186 |
-| DIA MBR null absent Yeast (%) | 3.97% | — | 4.49% |
-| DIA MBR null absent *E. coli* (%) | 2.19% | — | 2.44% |
-| DIA MBR null absent Entrapment (k) | 49 | — | 59 |
-
-Exploris 4-run `psms.tsv` is 493.52 MiB (517.50 decimal MB; `peptides.tsv` 101.88 MiB). Default Exploris 9-fold quant is 5,215 Human / 486 Yeast / 304 *E. coli* (AlphaDIA: 5,364 / 472 / 288); Yeast IQR tightens to 0.548 (*E. coli* 0.469).
-
-Standalone no-MBR control: searching the Human-only HeLa 2h run alone against the HYE library yields 6,509 Human, 35 Yeast, 12 *E. coli*, and 79 Entrapment at 1% protein q-value, confirming opt-in `run_protein_q <= 0.01` MBR (26 Yeast, 9 *E. coli*, 40 Entrapment) adds zero false transfer above the standalone floor.
-
-## Search space, build flags & internal scaling
-
-- **Hard-wired search space:** Default `trypsin` DDA searches 7–35 aa, up to 2 missed cleavages, up to 2 variable mods, charge 2–4, and 400–6000 Da (non-tryptic `enzyme`, custom mods, and `TMT` are DDA-only; DIA fails closed with `ValueError`). Library-free DIA searches 7–25 aa, 0 missed cleavages, charge 2–3.
-- **Additional options & zero `scikit-learn`:** `modifications` accepts `no_carbamidomethyl` (`noc`); `CUPELLA_DISABLE_OPENMP=1` compiles single-threaded. Version 0.7.0 requires only `numpy`, `scipy`, and `pandas` (built-in C++20 HistGBDT, zero `scikit-learn` runtime dependency).
-- **Rescoring architecture:** DIA rescoring blends C++20 HistGBDT (`max_depth=5`, `max_leaf_nodes=31`, `min_samples_leaf=40`, `l2=10` outer / 20 joint, `lr=0.05` / 0.20) with L2 IRLS (0.8 / 0.2) above 200 positive and 500 negative anchors, linear IRLS below that, or base score on nulls (`diagnostics["rescoring"]["rescorer_backend"]`).
-- **Multi-run & streaming DDA scaling:** Leave-one-run-out profile features run for `n_runs <= 32`; nearest-neighbor RT alignment caps at `max_nbr = 8` above 16 runs; large nonspecific or semi-tryptic DDA proteomes (`> 12M` estimated occurrences) stream across `<= 32` disjoint I/L-hash shards (9.97 GiB on unmodified full-human nonspecific; ~12.3 GiB on full-human semi-tryptic; ~0.6–0.7% PSM delta vs. unsharded).
-
-## Known issues (0.7.0)
-
-Compared with live 0.6.0, 0.7.0 improves 96 metrics and trades 93 minor regressions across 389 tracked metrics (200 tied, including 6 new-in-0.7.0 placeholder-base rows; 0 keys dropped from 0.6.0).
-
-- **Weyl + early-stop redraw, DIA-phospho precursor/RSS & container jitter (17 eFDP, 19 depth, 24 quant, 6 wall/load, 15 RSS, 5 seed, 4 twin-entrapment, 3 MBR):** Duplicate-free golden-ratio Weyl stratification and final-distribution early stopping redraw subsamples symmetrically while keeping all 4 open-tier PG eFDPs below AlphaDIA (1.22%–3.07%) and trimming balanced AB/BA SWATH wall time (-2.8% mean; flat RSS +21.9 MiB).
-- **Negative-control, semi-tryptic & cross-species tails:** Yeast + *P. furiosus* DIA vs. *E. coli* gives 0 at 1% and 8 precursors at 5%; unmodified yeast PTM (Phospho@STY-only) gives 0 at 1% and 6 at 5%; *E. coli* DDA vs. human gives 34 PSMs at 1% (0 PGs, 59 at 5%) from 12 exact conserved homologs. Semi-tryptic DDA on 2 fmol yeast gives ~1.35% eFDP at 1% q-value.
-- **Open constants (9) & ceilings:** Three open cliffs (`pre_tol`, `ms2_tol t4 df = 4`, `a4_min_unclaimed = 2`) plus 6 flat/infra seed-path constants across 53 swept entries in `C3_CONSTANT_AUDIT.md`. `HGB cap = 600` and `oof_max = 4` bind on large DIA sets; unfiltered `E/(D_E/3)` spans 1.08–1.81.
-
-## Documentation & Audit Artifacts
-
-- `METHOD.md`: architecture and verified `file:line` map (`src_sha256` formula documented).
-- `CLAIM.md`: verified guarantees (187 `pytest` tests, zero `scikit-learn` runtime) and non-claims.
-- `C3_CONSTANT_AUDIT.md`: constant sensitivity sweeps (53 swept constants; 9 open, 3 cliffs).
-- `CHANGELOG.md`: version history from 0.1.0 through 0.7.0.
-- `LICENSE`: Apache License 2.0 (`NOTICE` and `CITATION.cff` included).
+Licensed under the [Apache License 2.0](LICENSE).

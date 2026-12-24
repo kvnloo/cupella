@@ -120,17 +120,29 @@ inline double leaf_val(double g, double h, double l2) noexcept {
     return -g / ((h + l2) + kHessExtra);
 }
 
+inline double fast_exp_neg(double x) noexcept {
+    if (x < -708.0) return 0.0;
+    constexpr double INV_LN2 = 1.44269504088896340736;
+    constexpr double LN2_HI  = 0.693147180559945309417232121458176568;
+    constexpr double LN2_LO  = 2.31904681384629955841777101222481e-17;
+    const double kd = std::rint(x * INV_LN2);
+    const int64_t k = static_cast<int64_t>(kd);
+    const double r = (x - kd * LN2_HI) - kd * LN2_LO;
+    const double p = 1.0 + r * (1.0 + r * (0.5 + r * (1.66666666666666657e-1 + r * (4.16666666666666644e-2
+                   + r * (8.33333333333333322e-3 + r * (1.38888888888888894e-3 + r * (1.98412698412698413e-4
+                   + r * (2.48015873015873016e-5 + r * 2.75573192239858925e-6))))))));
+    const u64 bits = static_cast<u64>(k + 1023) << 52;
+    double scale;
+    std::memcpy(&scale, &bits, sizeof(double));
+    return p * scale;
+}
+
 inline bool logistic_deriv(float y, double raw, float& g_out, float& h_out) noexcept {
     if (!std::isfinite(raw)) return false;
-    double p;
-    if (raw >= 0.0) {
-        double e = std::exp(-raw);
-        p = 1.0 / (1.0 + e);
-    } else {
-        double e = std::exp(raw);
-        p = e / (1.0 + e);
-    }
-    double g = p - static_cast<double>(y);
+    const double e = fast_exp_neg(-std::abs(raw));
+    const double inv = 1.0 / (1.0 + e);
+    const double p = (raw >= 0.0) ? inv : (e * inv);
+    const double g = p - static_cast<double>(y);
     double h = p * (1.0 - p);
     if (h < 1e-16) h = 1e-16;
     g_out = static_cast<float>(g);
@@ -331,7 +343,7 @@ inline BinnedData bin_indexed_f32(
     #pragma omp parallel num_threads(nt)
 #endif
     {
-        std::vector<byte> tile(kTileR * static_cast<size_t>(d_use));
+        std::vector<float> ftile(static_cast<size_t>(d_use) * kTileR);
         std::vector<uint8_t> loc_nan(static_cast<size_t>(d_use), 0);
 #ifdef _OPENMP
         #pragma omp for schedule(static)
@@ -344,16 +356,22 @@ inline BinnedData bin_indexed_f32(
                 const int32_t row = idx[r_lo + k];
                 const float* xb_r = X_base + static_cast<int64_t>(row) * d_base;
                 const float* xd_r = (d_dyn > 0) ? (X_dyn + static_cast<int64_t>(row) * d_dyn) : nullptr;
-                byte* t_row = tile.data() + k * static_cast<size_t>(d_use);
                 for (int32_t c = 0; c < d_use; ++c) {
                     const int32_t rc = col_map[c];
-                    const float v = (rc < d_base) ? xb_r[rc] : xd_r[rc - d_base];
+                    ftile[static_cast<size_t>(c) * kTileR + k] = (rc < d_base) ? xb_r[rc] : xd_r[rc - d_base];
+                }
+            }
+            for (int32_t c = 0; c < d_use; ++c) {
+                const float* fv_c = ftile.data() + static_cast<size_t>(c) * kTileR;
+                const double* tp = th_pad.data() + static_cast<size_t>(c) * 256;
+                byte* dst = bd.x_col.data() + static_cast<size_t>(c) * static_cast<size_t>(n_fit) + r_lo;
+                uint8_t any_n = 0;
+                for (size_t k = 0; k < nr; ++k) {
+                    const float v = fv_c[k];
                     if (!std::isfinite(v)) {
-                        t_row[c] = 255;
-                        loc_nan[static_cast<size_t>(c)] = 1;
+                        dst[k] = 255; any_n = 1;
                     } else {
                         const double dv = static_cast<double>(v);
-                        const double* tp = th_pad.data() + static_cast<size_t>(c) * 256;
                         int lo = 0;
                         lo += (dv > tp[lo + 128]) ? 128 : 0;
                         lo += (dv > tp[lo +  64]) ?  64 : 0;
@@ -364,13 +382,10 @@ inline BinnedData bin_indexed_f32(
                         lo += (dv > tp[lo +   2]) ?   2 : 0;
                         lo += (dv > tp[lo +   1]) ?   1 : 0;
                         lo += (dv > tp[lo]) ? 1 : 0;
-                        t_row[c] = static_cast<byte>(lo);
+                        dst[k] = static_cast<byte>(lo);
                     }
                 }
-            }
-            for (int32_t c = 0; c < d_use; ++c) {
-                byte* dst = bd.x_col.data() + static_cast<size_t>(c) * static_cast<size_t>(n_fit) + r_lo;
-                for (size_t k = 0; k < nr; ++k) dst[k] = tile[k * static_cast<size_t>(d_use) + static_cast<size_t>(c)];
+                loc_nan[static_cast<size_t>(c)] |= any_n;
             }
         }
 #ifdef _OPENMP
@@ -384,13 +399,30 @@ inline BinnedData bin_indexed_f32(
     return bd;
 }
 
+// First and second derivative of the objective with respect to the raw score of every row.
+// `operator()(t, workers, raw, out)` fills the share of thread t and returns false on a non-finite score.
+struct LogisticLoss {
+    const float* labels;
+    int n;
+    inline bool operator()(int t, int workers, const double* raw, Gradient* out) const noexcept {
+        const int end = lower_bound_of(n, workers, t + 1);
+        for (int j = lower_bound_of(n, workers, t); j < end; ++j) {
+            Gradient a{};
+            if (!logistic_deriv(labels[j], raw[j], a.g, a.h)) return false;
+            out[j] = a;
+        }
+        return true;
+    }
+};
+
 // Level-wise parallel OpenMP tree grower (adapted from audited flat_team.cpp,
-// generalized to arbitrary l2, lr, depth <= 6, leaves == (1 << depth) - 1, min_samples_leaf,
+// generalized to any row-wise loss, l2, lr, depth <= 6, leaves == (1 << depth) - 1, min_samples_leaf,
 // accepts granted OpenMP team size, handles NaN missing bin 255, and exports directly into HgbModel).
+template <class Loss>
 struct FlatForest {
     const BinnedData& bd;
     const int32_t* col_map;
-    const float* labels;
+    const Loss loss;
     const int n, d, depth_lim, max_leaves, min_leaf;
     const double lr, l2;
     const int n_internal;
@@ -421,11 +453,11 @@ struct FlatForest {
     std::atomic<int> error{0};
 
     FlatForest(
-        const BinnedData& b, const int32_t* cmap, const float* y,
+        const BinnedData& b, const int32_t* cmap, const Loss& objective,
         double baseline, double learning_rate, double l2_reg,
         int max_depth, int max_leaf_nodes, int min_samples_leaf
     )
-        : bd(b), col_map(cmap), labels(y), n(b.n), d(b.d),
+        : bd(b), col_map(cmap), loss(objective), n(b.n), d(b.d),
           depth_lim(max_depth), max_leaves(max_leaf_nodes), min_leaf(min_samples_leaf),
           lr(learning_rate), l2(l2_reg), n_internal((1 << max_depth) - 1),
           raw(static_cast<size_t>(b.n), baseline),
@@ -495,12 +527,8 @@ struct FlatForest {
 
     inline void derivatives(int t, int workers) noexcept {
         const int end = lower_bound_of(n, workers, t + 1);
-        for (int j = lower_bound_of(n, workers, t); j < end; ++j) {
-            order[static_cast<size_t>(j)] = static_cast<u32>(j);
-            Gradient a{};
-            if (!logistic_deriv(labels[j], raw[static_cast<size_t>(j)], a.g, a.h)) { failed(11); return; }
-            root[static_cast<size_t>(j)] = a;
-        }
+        for (int j = lower_bound_of(n, workers, t); j < end; ++j) order[static_cast<size_t>(j)] = static_cast<u32>(j);
+        if (!loss(t, workers, raw.data(), root.data())) failed(11);
     }
 
     template <int Width, bool Parent>
@@ -900,7 +928,7 @@ inline HgbModel fit_hgb_indexed_cpp(
     mdl.tree_off.reserve(static_cast<size_t>(max_iter) + 1);
     mdl.tree_off.push_back(0);
     auto bd = hgb_detail::bin_indexed_f32(X_base, d_base, X_dyn, d_dyn, fit_idx, n_fit, col_map, d_use, seed, n_threads);
-    hgb_detail::FlatForest forest(bd, col_map, y_fit, b0, lr, l2_reg, max_depth, max_leaf_nodes, min_samples_leaf);
+    hgb_detail::FlatForest forest(bd, col_map, hgb_detail::LogisticLoss{y_fit, n_fit}, b0, lr, l2_reg, max_depth, max_leaf_nodes, min_samples_leaf);
     int rc = forest.grow_trees(max_iter, true, n_threads, mdl);
     if (rc != 0) throw std::runtime_error("fit_hgb_indexed_cpp failed with rc=" + std::to_string(rc));
     return mdl;
@@ -930,7 +958,7 @@ inline int32_t fit_hgb_early_stop_indexed_cpp(
     mdl.tree_off.reserve(static_cast<size_t>(cap) + 1);
     mdl.tree_off.push_back(0);
     auto bd = hgb_detail::bin_indexed_f32(X_base, d_base, X_dyn, d_dyn, it_idx, n_it, col_map, d_use, seed, n_threads);
-    hgb_detail::FlatForest forest(bd, col_map, y_it, b0, lr, l2_reg, max_depth, max_leaf_nodes, min_samples_leaf);
+    hgb_detail::FlatForest forest(bd, col_map, hgb_detail::LogisticLoss{y_it, n_it}, b0, lr, l2_reg, max_depth, max_leaf_nodes, min_samples_leaf);
 
     std::vector<double> zv(static_cast<size_t>(n_iv), b0);
     std::vector<int32_t> pos_loc, neg_loc;

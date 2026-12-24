@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 from scipy.optimize import isotonic_regression
+
+from . import _cupella_ext as ext
 
 
 def robust_mad(x: np.ndarray, floor: float = 1e-6) -> float:
@@ -103,10 +106,54 @@ class MassCalibration:
     iso_log_prior: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
 
 
+def fit_error_core(error: np.ndarray, window: float) -> tuple[float, float, float]:
+    """Centre and spread of the true errors among chance matches, and the share of chance matches (scalar IEEE-754 C++20 EM)."""
+    if not (np.isfinite(window) and window > 0.0):
+        raise ValueError("fit_error_core: window must be finite and positive")
+    arr = np.ascontiguousarray(np.asarray(error, dtype=np.float64).ravel())
+    c, s, ch = ext.det_fit_error_core(arr, float(window))
+    return float(c), float(s), float(ch)
+
+
+def estimate_precursor_tolerance(
+    hits: dict[str, np.ndarray],
+    pre_shift: float,
+    pre_sig: float,
+    wide_precursor: float,
+    n_decoys_per_target: int = 3,
+    alpha: float = 0.01,
+) -> float:
+    """Zero-parameter Youden + Grenander-PAVA monotone target-vs-decoy precursor survival (1 - alpha) tolerance."""
+    _ = wide_precursor
+    m = max(1, int(n_decoys_per_target))
+    r0 = (hits["rank"] == 0) & (hits["isotope_err"] == 0) & np.isfinite(hits["pre_ppm"])
+    ep = np.abs(hits["pre_ppm"][r0].astype(np.float64) - float(pre_shift))
+    ist_b = hits["decoy_rank"][r0] == 0
+    if ep.size >= 20:
+        sc = (
+            hits["comb_score"][r0].astype(np.float64)
+            if "comb_score" in hits
+            else (hits["hyperscore"][r0].astype(np.float64) + 0.5 * hits["poisson_ll"][r0].astype(np.float64))
+        )
+        ord_y = np.lexsort((~ist_b, ep, -sc))
+        cum_j = np.cumsum(np.where(ist_b[ord_y], 1.0, -1.0 / float(m)))
+        k_star = int(np.argmax(cum_j))
+        if float(cum_j[k_star]) > 0.0:
+            sel = sc >= float(sc[ord_y[k_star]])
+            if int(sel.sum()) >= 20:
+                ep = ep[sel]
+                ist_b = ist_b[sel]
+    abs_e = np.ascontiguousarray(ep, dtype=np.float64)
+    ist = np.ascontiguousarray(ist_b.astype(np.uint8), dtype=np.uint8)
+    tau = float(ext.det_grenander_precursor_tol(abs_e, ist, float(pre_sig), m, float(alpha) / float(m)))
+    return float(np.clip(tau, 4.0, 40.0))
+
+
 def calibrate_dda_mass(
     pass1_hits: dict[str, np.ndarray],
     is_high_res_ms2: bool,
     ms2_p5_spacing_da: float,
+    wide_precursor: float = 35.0,
 ) -> MassCalibration:
     """Fit robust systematic shift and MAD scale from confident Pass-1 target excess anchors."""
     rank0 = pass1_hits["rank"] == 0
@@ -136,7 +183,7 @@ def calibrate_dda_mass(
         pre_ppm = pre_ppm[iso0]
     pre_shift = float(np.median(pre_ppm))
     pre_sig = robust_mad(pre_ppm - pre_shift, floor=0.5)
-    pre_tol = float(np.clip(6.0 * pre_sig, 4.0, 40.0))
+    pre_tol = estimate_precursor_tolerance(pass1_hits, pre_shift, pre_sig, wide_precursor)
     # Empirical Laplace-smoothed isotope-error log-prior for iso in {-1, 0, +1, +2} relative to iso=0
     iso_anch = pass1_hits["isotope_err"][rank0][anch_mask]
     iso_cnts = np.array([float(np.sum(iso_anch == k)) for k in (-1, 0, 1, 2)], dtype=np.float64)
@@ -270,292 +317,190 @@ def fit_monotone_rt(
     return MonotoneRTModel(ux, res.x, sig, rt_min, rt_max, True)
 
 
-_AA_ORDER = "ACDEFGHIKLMNPQRSTVWY"
-_AA_LUT = np.full(128, -1, dtype=np.int8)
-for _idx, _ch in enumerate(_AA_ORDER):
-    _AA_LUT[ord(_ch)] = _idx
-# Krokhin-like RP-C18 hydrophobicity scale aligned to _AA_ORDER
-_RC_VEC = np.array(
-    [0.8, -0.8, -0.5, 0.0, 10.5, -0.9, -1.3, 8.4, -1.9, 9.6,
-     5.8, -1.2, 0.2, -0.9, -1.3, -0.8, 0.4, 5.0, 11.0, 4.0],
-    dtype=np.float64,
-)
-_KD_VEC = np.array(
-    [1.8, 2.5, -3.5, -3.5, 2.8, -0.4, -3.2, 4.5, -3.9, 3.8,
-     1.9, -3.5, -1.6, -3.5, -4.5, -0.8, -0.7, 4.2, -0.9, -1.3],
-    dtype=np.float64,
-)
-
-
-_HYDRO_CLASS = np.zeros(20, dtype=np.int8)
-for _i, _c in enumerate(_AA_ORDER):
-    if _c in "VLIM":
-        _HYDRO_CLASS[_i] = 0
-    elif _c in "FWY":
-        _HYDRO_CLASS[_i] = 1
-    elif _c in "AGPST":
-        _HYDRO_CLASS[_i] = 2
-    elif _c in "NQC":
-        _HYDRO_CLASS[_i] = 3
-    elif _c in "DE":
-        _HYDRO_CLASS[_i] = 4
-    else:
-        _HYDRO_CLASS[_i] = 5
-
-
-def _featurize_peptides_rt(
-    sequences: list[str],
-    n_ox_m: np.ndarray,
-    n_phospho: np.ndarray,
-    charge: np.ndarray,
-    irts: np.ndarray,
-) -> np.ndarray:
-    """Build sequence-composition, length-scaled, terminal, and amphipathic RT features."""
-    n = len(sequences)
-    # 20 cnt + 20 cnt/sqrt(L) + 20 cnt/log(L+2) + 20 frac + 20*6 terminal + 5 pos_rc + 36 class-dipep + 20 global = 261
-    X = np.zeros((n, 261), dtype=np.float64)
-    for i, s in enumerate(sequences):
-        L = len(s)
-        if L == 0:
-            continue
-        arr = _AA_LUT[np.frombuffer(s.encode("ascii", errors="ignore"), dtype=np.uint8)]
-        arr = arr[arr >= 0]
-        m = arr.size
-        if m == 0:
-            continue
-        cnt = np.bincount(arr, minlength=20).astype(np.float64)
-        inv_L = 1.0 / m
-        inv_sq = 1.0 / np.sqrt(m)
-        inv_lg = 1.0 / np.log(m + 2.0)
-        X[i, 0:20] = cnt
-        X[i, 20:40] = cnt * inv_sq
-        X[i, 40:60] = cnt * inv_lg
-        X[i, 60:80] = cnt * inv_L
-        X[i, 80 + int(arr[0])] = 1.0
-        X[i, 100 + int(arr[min(1, m - 1)])] = 1.0
-        X[i, 120 + int(arr[min(2, m - 1)])] = 1.0
-        X[i, 140 + int(arr[max(0, m - 3)])] = 1.0
-        X[i, 160 + int(arr[max(0, m - 2)])] = 1.0
-        X[i, 180 + int(arr[-1])] = 1.0
-        rc = _RC_VEC[arr]
-        kd = _KD_VEC[arr]
-        for b in range(5):
-            j0 = (b * m) // 5
-            j1 = max(j0 + 1, ((b + 1) * m) // 5)
-            X[i, 200 + b] = float(np.sum(rc[j0:j1]))
-        if m >= 2:
-            ca = _HYDRO_CLASS[arr]
-            dp = ca[:-1].astype(np.int32) * 6 + ca[1:].astype(np.int32)
-            X[i, 205:241] = np.bincount(dp, minlength=36).astype(np.float64)
-            adj_rc = float(np.dot(rc[:-1], rc[1:]))
-        else:
-            adj_rc = 0.0
-        ang = np.arange(m, dtype=np.float64) * (100.0 * np.pi / 180.0)
-        hm_a = float(np.hypot(np.dot(rc, np.cos(ang)), np.dot(rc, np.sin(ang))))
-        hm_b = float(abs(np.dot(rc, np.where((np.arange(m) & 1) == 0, 1.0, -1.0))))
-        s_rc = float(np.sum(rc))
-        X[i, 241] = float(m)
-        X[i, 242] = float(np.log(m))
-        X[i, 243] = float(np.sqrt(m))
-        X[i, 244] = inv_L
-        X[i, 245] = s_rc
-        X[i, 246] = float(np.sum(kd))
-        X[i, 247] = s_rc * inv_sq
-        X[i, 248] = s_rc * inv_lg
-        X[i, 249] = float(np.log1p(max(0.0, s_rc)))
-        X[i, 250] = float(np.sum(rc[rc > 0.0]))
-        X[i, 251] = float(np.sum(rc[rc < 0.0]))
-        X[i, 252] = hm_a
-        X[i, 253] = hm_a * inv_sq
-        X[i, 254] = hm_b
-        X[i, 255] = adj_rc
-        X[i, 256] = adj_rc * inv_L
-    X[:, 257] = irts
-    X[:, 258] = n_ox_m.astype(np.float64)
-    X[:, 259] = n_phospho.astype(np.float64)
-    X[:, 260] = charge.astype(np.float64)
-    return X
+def _det_matvec(X: np.ndarray, w: np.ndarray, bias: float = 0.0, n_threads: int = 1) -> np.ndarray:
+    return np.asarray(
+        ext.det_matvec_f64(np.ascontiguousarray(X, dtype=np.float64), np.ascontiguousarray(w, dtype=np.float64), float(bias), int(max(1, n_threads))),
+        dtype=np.float64,
+    )
 
 
 def _fit_ridge_gcv(Z: np.ndarray, y: np.ndarray, weights: np.ndarray | None = None) -> np.ndarray:
-    """Closed-form GCV-selected ridge regression on standardized Z and centered y."""
-    n, _ = Z.shape
-    if weights is not None:
-        sw = np.sqrt(np.maximum(0.0, weights))
-        Zw = Z * sw[:, None]
-        yw = y * sw
-    else:
-        Zw = Z
-        yw = y
-    # Fast closed-form GCV via p x p symmetric eigendecomposition (p << n)
-    G = Zw.T @ Zw
-    evals, evecs = np.linalg.eigh(G)
-    s2 = np.maximum(0.0, evals)
-    Vty = evecs.T @ (Zw.T @ yw)
-    y_norm2 = float(np.dot(yw, yw))
-    # ||U^T y||^2 = sum (V^T Z^T y)^2 / s^2 over positive eigenvalues
-    pos = s2 > 1e-12
-    proj2 = np.zeros_like(s2)
-    proj2[pos] = (Vty[pos] ** 2) / s2[pos]
-    u_norm2 = float(np.sum(proj2))
-    best_lam = 100.0
-    best_gcv = np.inf
-    n_eff = float(np.sum(weights)) if weights is not None else float(n)
-    for lam in (1.0, 3.0, 10.0, 30.0, 100.0, 300.0, 1000.0, 3000.0, 10000.0, 30000.0):
-        shrink = lam / (s2 + lam)
-        rss = max(0.0, y_norm2 - u_norm2) + float(np.sum((shrink * shrink) * proj2))
-        df = float(np.sum(s2 / (s2 + lam)))
-        denom = max(1e-3, 1.0 - df / max(1.0, n_eff))
-        gcv = rss / (denom * denom)
-        if gcv < best_gcv:
-            best_gcv = gcv
-            best_lam = lam
-    return evecs @ (Vty / (s2 + best_lam))
+    """Closed-form GCV-selected ridge regression in BLAS/LAPACK-free deterministic IEEE-754 C++20."""
+    Zc = np.ascontiguousarray(Z, dtype=np.float64)
+    yc = np.ascontiguousarray(y, dtype=np.float64)
+    wc = np.ascontiguousarray(weights, dtype=np.float64) if weights is not None else None
+    return np.asarray(ext.det_fit_ridge_gcv(Zc, yc, wc), dtype=np.float64)
 
 
-def fit_oof_ridge_rt(
-    sequences: list[str],
-    rts: np.ndarray,
-    irts: np.ndarray,
-    n_ox_m: np.ndarray,
-    n_phospho: np.ndarray,
-    charge: np.ndarray,
-    folds: np.ndarray,
-    anchor_mask: np.ndarray,
-    rt_min: float,
-    rt_max: float,
-    n_folds: int = 3,
-    seq_features: np.ndarray | None = None,
-    per_fold_anchors: list[np.ndarray] | None = None,
-    seq_inv: np.ndarray | None = None,
-) -> tuple[np.ndarray, float, bool]:
-    """Strictly out-of-fold ridge RT predictor with GCV regularization, Huber weights, and PAVA gradient curve.
+# Columns of the sequence features (chemistry.hpp) that the trees see: residue counts, hydrophobicity along the peptide in
+# five parts, and global terms.
+_TREE_FEATURES = np.r_[0:20, 200:205, 241:257]
+_RT_BLOCK = 65_536              # rows per call of the trees; limits memory
+_RT_CONV_MAX_EPOCHS = 16        # upper bound for early-stopped 1D sequence conv net
 
-    Every row in fold `f` (both target and all m paired decoys sharing `pair_id`) is evaluated using
-    the model trained strictly on anchors from folds != `f`. Falls back cleanly to out-of-fold
-    monotone isotonic iRT alignment when a fold has fewer than 180 unique anchors.
-    Returns (rt_pred, median_oof_sigma_min, valid).
-    """
-    n = len(sequences)
-    rts = np.asarray(rts, dtype=np.float64)
-    irts = np.asarray(irts, dtype=np.float64)
-    rt_pred = np.full(n, 0.5 * (rt_min + rt_max), dtype=np.float64)
+
+def _optimal_l1_blend(y: np.ndarray, p_tree: np.ndarray, p_conv: np.ndarray) -> float:
+    """Exact minimizer alpha in [0, 1] of sum_i |y_i - ((1 - alpha) * p_tree_i + alpha * p_conv_i)|."""
+    diff = p_conv - p_tree
+    rem = y - p_tree
+    nz = np.abs(diff) > 1e-9
+    if not nz.any():
+        return 0.0
+    knots = np.unique(np.concatenate(([0.0, 1.0], np.clip(rem[nz] / diff[nz], 0.0, 1.0))))
+    if knots.size > 256:
+        knots = np.unique(np.concatenate(([0.0, 1.0], np.quantile(knots, np.linspace(0.0, 1.0, 129)))))
+    losses = np.abs(rem[:, None] - diff[:, None] * knots[None, :]).sum(axis=0)
+    best = int(np.argmin(losses))
+    return float(knots[best]) if losses[best] < losses[0] - 1e-9 else 0.0
+
+
+@dataclass
+class RtPart:
+    """Ridge model on peptide features, its monotone calibration to the gradient, and boosted trees + sequence conv net on what both leave.
+    Without weights only the calibration, applied to the analytical index."""
+    curve: MonotoneRTModel
+    weights: np.ndarray | None = None
+    bias: float = 0.0
+    trees: Any | None = None
+    conv: Any | None = None
+    conv_alpha: float = 0.0
+
+    def ridge(self, seq_features: np.ndarray, inverse: np.ndarray, others: np.ndarray) -> np.ndarray:
+        assert self.weights is not None
+        d = seq_features.shape[1]
+        return _det_matvec(seq_features, self.weights[:d], self.bias)[inverse] + _det_matvec(others, self.weights[d:], 0.0)
+
+    def times(
+        self, seq_features: np.ndarray, ends: np.ndarray, inverse: np.ndarray, others: np.ndarray, n_threads: int,
+        sequences: list[str] | None = None,
+    ) -> np.ndarray:
+        """`seq_features`, `ends`, and `sequences` belong to unique sequences, `inverse` and `others` to the rows."""
+        ridge = self.ridge(seq_features, inverse, others)
+        base = self.curve.predict(ridge) if self.curve.valid else ridge
+        use_trees = self.trees is not None and self.trees.n_trees > 0 and self.conv_alpha < 1.0
+        use_conv = self.conv is not None and self.conv.valid and self.conv_alpha > 0.0 and sequences is not None
+        if not use_trees and not use_conv:
+            return base
+        out = base.copy()
+        inv_i64 = np.ascontiguousarray(inverse, dtype=np.int64)
+        for a in range(0, ridge.size, _RT_BLOCK):
+            part = slice(a, min(a + _RT_BLOCK, ridge.size))
+            cols = tree_columns(seq_features, ends, inv_i64[part], others[part], ridge[part])
+            pt = self.trees.predict(cols, base[part], n_threads) if use_trees else base[part]
+            if not use_conv:
+                out[part] = pt
+            else:
+                assert sequences is not None
+                u_idx, sub_inv = np.unique(inv_i64[part], return_inverse=True)
+                u_seqs = [sequences[i] for i in u_idx.tolist()]
+                pc = self.conv.predict_indexed(u_seqs, np.ascontiguousarray(sub_inv, dtype=np.int64), cols, base[part], n_threads)
+                out[part] = (1.0 - self.conv_alpha) * pt + self.conv_alpha * pc
+        return out
+
+
+def tree_columns(seq_features: np.ndarray, ends: np.ndarray, inverse: np.ndarray, others: np.ndarray, ridge: np.ndarray) -> np.ndarray:
+    return np.ascontiguousarray(np.hstack([seq_features[np.ix_(inverse, _TREE_FEATURES)], ends[inverse], others[:, 1:], ridge[:, None]]), dtype=np.float32)
+
+
+@dataclass
+class OofRtModel:
+    """Out-of-fold retention-time model of one run, one part per cross-validation fold."""
+    parts: dict[int, RtPart]
+    centre: float
+    sigma: float
+    valid: bool
+
+    def predict(
+        self, seq_features: np.ndarray | None, ends: np.ndarray | None, seq_inv: np.ndarray, irts: np.ndarray, n_ox_m: np.ndarray, n_phospho: np.ndarray,
+        charge: np.ndarray, folds: np.ndarray, n_threads: int = 1, sequences: list[str] | None = None,
+    ) -> np.ndarray:
+        """Retention times of further peptides, each from the part that never saw its family."""
+        out = np.full(irts.size, self.centre, dtype=np.float64)
+        others = np.column_stack([irts, n_ox_m, n_phospho, charge]).astype(np.float64)
+        for f, part in self.parts.items():
+            m = np.flatnonzero(folds == f)
+            if m.size == 0:
+                continue
+            if part.weights is None:
+                out[m] = part.curve.predict(irts[m])
+                continue
+            assert seq_features is not None and ends is not None
+            out[m] = part.times(seq_features, ends, seq_inv[m], others[m], n_threads, sequences=sequences)
+        return out
+
+
+def fit_rt_model(
+    sequences: list[str], inverse: np.ndarray, rts: np.ndarray, irts: np.ndarray, n_ox_m: np.ndarray, n_phospho: np.ndarray, charge: np.ndarray,
+    folds: np.ndarray, anchors: list[np.ndarray], rt_min: float, rt_max: float, n_threads: int = 1,
+) -> tuple[np.ndarray, OofRtModel]:
+    """Retention times of all rows from models that never saw their peptide family, and the models.
+
+    `sequences` are unique and `inverse` gives the sequence of every row. `anchors[f]` marks the rows that may train the
+    part of fold f; rows of fold f are left out. With 180 different anchors or more a part is a ridge model, its
+    calibration to the gradient and boosted trees on top, all robust to wrong anchors; with fewer it is a monotone
+    calibration of the analytical index."""
     span = max(1e-6, rt_max - rt_min)
-    if n == 0 or int(anchor_mask.sum()) < 20:
-        return rt_pred, max(1.0, 0.5 * span), False
-
-    X_all = None
-    oof_sigmas = []
-    valid_any = False
-
-    for f in range(n_folds):
-        val_m = folds == f
-        if not val_m.any():
+    model = OofRtModel({}, 0.5 * (rt_min + rt_max), max(1.0, 0.5 * span), False)
+    rts, irts = np.asarray(rts, dtype=np.float64), np.asarray(irts, dtype=np.float64)
+    used = np.any(anchors, axis=0) if len(rts) else np.zeros(0, dtype=bool)
+    if int(used.sum()) < 20:
+        return np.full(len(rts), model.centre), model
+    others = np.column_stack([irts, n_ox_m, n_phospho, charge]).astype(np.float64)
+    features = ends = None
+    for f, may_train in enumerate(anchors):
+        rows = np.flatnonzero(may_train & (folds != f) & np.isfinite(rts))
+        if rows.size < 15:
+            oof_u = np.flatnonzero(used & (folds != f) & np.isfinite(rts))
+            if oof_u.size >= 2:
+                model.parts[f] = RtPart(fit_monotone_rt(irts[oof_u], rts[oof_u], rt_min, rt_max))
+            else:
+                model.parts[f] = RtPart(MonotoneRTModel(np.array([0.0, 1.0]), np.array([rt_min, rt_max]), model.sigma, rt_min, rt_max, False))
             continue
-        am_f = per_fold_anchors[f] if per_fold_anchors is not None else anchor_mask
-        tr_anch = np.flatnonzero(am_f & (~val_m) & np.isfinite(rts))
-        if tr_anch.size < 15:
-            mod = fit_monotone_rt(irts[anchor_mask], rts[anchor_mask], rt_min, rt_max)
-            rt_pred[val_m] = mod.predict(irts[val_m])
-            oof_sigmas.append(mod.sigma_rt)
-            valid_any = valid_any or mod.valid
+        # One row per peptide form: its median time.
+        rows = rows[np.lexsort((rts[rows], charge[rows], n_phospho[rows], n_ox_m[rows], inverse[rows]))]
+        key = np.column_stack([inverse[rows], n_ox_m[rows], n_phospho[rows], charge[rows]])
+        first = np.flatnonzero(np.concatenate(([True], np.any(key[1:] != key[:-1], axis=1))))
+        size = np.diff(np.concatenate((first, [rows.size])))
+        time = 0.5 * (rts[rows[first + (size - 1) // 2]] + rts[rows[first + size // 2]])
+        rows = rows[first]
+        if rows.size < 180:
+            model.parts[f] = RtPart(fit_monotone_rt(irts[rows], time, rt_min, rt_max))
             continue
-
-        # Deduplicate training anchors by (sequence, n_ox_m, n_phospho, charge) using median RT
-        groups: dict[tuple[str, int, int, int], list[int]] = {}
-        ox_l = n_ox_m
-        ph_l = n_phospho
-        ch_l = charge
-        for idx in tr_anch.tolist():
-            key = (sequences[idx], int(ox_l[idx]), int(ph_l[idx]), int(ch_l[idx]))
-            groups.setdefault(key, []).append(idx)
-        n_uniq = len(groups)
-
-        def _fast_group_medians() -> tuple[np.ndarray, np.ndarray]:
-            ri_a = np.empty(n_uniq, dtype=np.int64)
-            rr_a = np.empty(n_uniq, dtype=np.float64)
-            for gi, vs in enumerate(groups.values()):
-                ri_a[gi] = vs[0]
-                lv = len(vs)
-                if lv == 1:
-                    rr_a[gi] = rts[vs[0]]
-                elif lv == 2:
-                    rr_a[gi] = 0.5 * (rts[vs[0]] + rts[vs[1]])
-                else:
-                    rr_a[gi] = float(np.median(rts[vs]))
-            return ri_a, rr_a
-
-        if n_uniq < 180:
-            rep_idx, rep_rt = _fast_group_medians()
-            mod = fit_monotone_rt(irts[rep_idx], rep_rt, rt_min, rt_max)
-            rt_pred[val_m] = mod.predict(irts[val_m])
-            oof_sigmas.append(mod.sigma_rt)
-            valid_any = valid_any or mod.valid
-            continue
-
-        rep_idx, rep_rt = _fast_group_medians()
-        if seq_features is not None:
-            d_seq = int(seq_features.shape[1])
-            X_tr = np.empty((n_uniq, d_seq + 4), dtype=np.float64)
-            X_tr[:, :d_seq] = seq_features[seq_inv[rep_idx]] if seq_inv is not None else seq_features[rep_idx]
-            X_tr[:, d_seq] = irts[rep_idx]
-            X_tr[:, d_seq + 1] = n_ox_m[rep_idx]
-            X_tr[:, d_seq + 2] = n_phospho[rep_idx]
-            X_tr[:, d_seq + 3] = charge[rep_idx]
-        else:
-            if X_all is None:
-                X_all = _featurize_peptides_rt(sequences, n_ox_m, n_phospho, charge, irts)
-            X_tr = X_all[rep_idx]
-
-        mu = np.mean(X_tr, axis=0)
-        sd = np.std(X_tr, axis=0)
+        if features is None:
+            features, ends = np.asarray(ext.featurize_peptides_rt(sequences, n_threads)), np.asarray(ext.terminal_hydrophobicity(sequences))
+            held = (np.asarray(ext.blake2b_64([s.replace("I", "L") for s in sequences])) >> np.uint64(61)) == 0
+        x = np.hstack([features[inverse[rows]], others[rows]])
+        mu, sd = x.mean(axis=0), x.std(axis=0)
         active = sd > 1e-8
-        if not active.any():
-            continue
-        Z_tr = (X_tr[:, active] - mu[active]) / sd[active]
-        y_mu = float(np.median(rep_rt))
-        yc = rep_rt - y_mu
-
-        # Pass 1 ridge + 1-step Huber IRLS reweighting to resist false-positive anchors
-        w1 = _fit_ridge_gcv(Z_tr, yc)
-        res1 = yc - (Z_tr @ w1)
-        sig1 = robust_mad(res1, floor=0.25)
-        delta = 2.5 * sig1
-        huber_w = np.where(np.abs(res1) <= delta, 1.0, delta / np.maximum(1e-9, np.abs(res1)))
-        w2 = _fit_ridge_gcv(Z_tr, yc, weights=huber_w)
-
-        yt_hat = y_mu + (Z_tr @ w2)
-        # Fold standardization into w_full/bias_eff to score validation rows with zero full-matrix copy
-        w_full = np.zeros(X_tr.shape[1], dtype=np.float64)
-        w_full[active] = w2 / sd[active]
-        bias_eff = y_mu - float(np.dot(mu[active], w_full[active]))
-        if seq_features is not None:
-            d_seq = int(seq_features.shape[1])
-            seq_scores_all = seq_features @ w_full[:d_seq]
-            seq_val = seq_scores_all[seq_inv[val_m]] if seq_inv is not None else seq_scores_all[val_m]
-            yv_hat = (
-                bias_eff
-                + seq_val
-                + irts[val_m] * w_full[d_seq]
-                + n_ox_m[val_m] * w_full[d_seq + 1]
-                + n_phospho[val_m] * w_full[d_seq + 2]
-                + charge[val_m] * w_full[d_seq + 3]
-            )
-        else:
-            yv_hat = bias_eff + (X_all[val_m] @ w_full)
-        # Monotone isotonic post-calibration captures nonlinear LC gradient ramps strictly inside training fold
-        pava = fit_monotone_rt(yt_hat, rep_rt, rt_min, rt_max, weights=huber_w)
-        if pava.valid:
-            rt_pred[val_m] = pava.predict(yv_hat)
-        else:
-            rt_pred[val_m] = yv_hat
-        oof_sigmas.append(pava.sigma_rt)
-        valid_any = True
-
-    if not valid_any or not oof_sigmas:
-        return rt_pred, max(1.0, 0.5 * span), False
-    anch_res = rts[anchor_mask] - rt_pred[anchor_mask]
-    sig_oof = robust_mad(anch_res, floor=0.1) if anch_res.size >= 20 else float(np.median(oof_sigmas))
-    if sig_oof >= 0.45 * span:
-        return rt_pred, sig_oof, False
-    return rt_pred, sig_oof, True
+        z = (x[:, active] - mu[active]) / sd[active]
+        centre = float(np.median(time))
+        # Ridge, once more with the weight of large errors cut (Huber)
+        error = time - centre - _det_matvec(z, _fit_ridge_gcv(z, time - centre), 0.0)
+        delta = 2.5 * robust_mad(error, floor=0.25)
+        weight = np.where(np.abs(error) <= delta, 1.0, delta / np.maximum(1e-9, np.abs(error)))
+        w = np.zeros(x.shape[1], dtype=np.float64)
+        w[active] = _fit_ridge_gcv(z, time - centre, weights=weight) / sd[active]
+        b0 = centre - float(_det_matvec(mu[None, :], w, 0.0)[0])
+        ridge = _det_matvec(x, w, b0)
+        part = RtPart(fit_monotone_rt(ridge, time, rt_min, rt_max, weights=weight), w, b0)
+        start = part.curve.predict(ridge) if part.curve.valid else ridge
+        cols_tr = tree_columns(features, ends, inverse[rows], others[rows], ridge)
+        held_tr = held[inverse[rows]].astype(np.uint8)
+        part.trees = ext.boost_regression(cols_tr, time, start, held_tr, delta, n_threads)
+        row_seqs = [sequences[i] for i in inverse[rows].tolist()]
+        mod_p = np.full((rows.size, 2), -1, dtype=np.int16)
+        mod_t = np.zeros((rows.size, 2), dtype=np.uint8)
+        conv = ext.fit_rt_conv(row_seqs, cols_tr, time, start, held_tr, mod_p, mod_t, _RT_CONV_MAX_EPOCHS, n_threads)
+        if conv.valid:
+            va = np.flatnonzero(held_tr != 0)
+            pt_va = part.trees.predict(cols_tr[va], start[va], n_threads) if part.trees.n_trees > 0 else start[va]
+            pc_va = conv.predict([row_seqs[i] for i in va.tolist()], cols_tr[va], start[va], None, None, n_threads)
+            alpha = _optimal_l1_blend(time[va], pt_va, pc_va)
+            if alpha > 0.0:
+                part.conv = conv
+                part.conv_alpha = alpha
+        model.parts[f] = part
+    predicted = model.predict(features, ends, inverse, irts, n_ox_m, n_phospho, charge, folds, n_threads, sequences=sequences)
+    model.sigma = robust_mad(rts[used] - predicted[used], floor=0.1)
+    model.valid = bool(model.sigma < 0.45 * span)
+    return predicted, model

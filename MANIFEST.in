@@ -1,3 +1,4 @@
 include LICENSE NOTICE C3_CONSTANT_AUDIT.md README.md METHOD.md CLAIM.md CHANGELOG.md CITATION.cff pyproject.toml setup.py
 recursive-include src/cupella/_core *.hpp *.cpp
 global-exclude __pycache__ *.py[cod] *.so *.dylib *.dll *.pyd
+recursive-include tests *.py

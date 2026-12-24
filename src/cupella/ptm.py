@@ -217,6 +217,41 @@ def compute_global_flr(site_probs: np.ndarray) -> np.ndarray:
     return out
 
 
+def fit_phospho_frag_model(
+    ext: Any,
+    run: Any,
+    anchors: list[dict[str, Any]],
+    frag_tol_ppm: float,
+    frag_tol_da: float,
+    frag_shift_ppm: float,
+    frag_shift_da: float,
+    static_carbam_c: bool = True,
+) -> Any:
+    """Conditional-on-active-slot fragmentation model of one run, fitted strictly from non-site-determining
+    fragments of confident target anchors (sorted deterministically for exact thread and database-order invariance)."""
+    if not anchors:
+        return ext.PtmFragModel()
+    anchors_sorted = sorted(
+        anchors,
+        key=lambda r: (str(r.get("run_id", "")), int(r["spec_idx"]), str(r["sequence"])),
+    )
+    return ext.estimate_ptm_frag_model(
+        run,
+        [int(r["spec_idx"]) for r in anchors_sorted],
+        [str(r["sequence"]) for r in anchors_sorted],
+        [int(r.get("charge", 2)) for r in anchors_sorted],
+        [int(r.get("k_phospho", 1)) for r in anchors_sorted],
+        [[int(x) for x in r.get("fixed_var_pos", [])] for r in anchors_sorted],
+        [[float(x) for x in r.get("fixed_var_mass", [])] for r in anchors_sorted],
+        79.96633089,
+        float(frag_tol_ppm),
+        float(frag_tol_da),
+        float(frag_shift_ppm),
+        float(frag_shift_da),
+        bool(static_carbam_c),
+    )
+
+
 def score_phospho_psms_raw(
     ext: Any,
     run: Any,
@@ -228,38 +263,18 @@ def score_phospho_psms_raw(
     include_pala_decoy: bool = False,
     static_carbam_c: bool = True,
     model_psms: list[dict[str, Any]] | None = None,
+    frag_model: Any | None = None,
 ) -> list[dict[str, Any]]:
     """Score positional isomer log-Bayes-factors for one run without retaining spectrum arrays.
 
-    Fits the conditional-on-active-slot fragmentation model strictly from non-site-determining
-    fragments of `model_psms` (confident target anchors, sorted deterministically for exact
-    thread and database-order invariance).
-    """
+    Uses `frag_model` when given, otherwise fits one from `model_psms` (default: all targets of `psms`)."""
     if not psms:
         return []
-    anchors = model_psms if model_psms is not None else [r for r in psms if r.get("is_target", True)]
-    anchors_sorted = sorted(
-        anchors,
-        key=lambda r: (str(r.get("run_id", "")), int(r["spec_idx"]), str(r["sequence"])),
-    )
-    if anchors_sorted:
-        frag_model = ext.estimate_ptm_frag_model(
-            run,
-            [int(r["spec_idx"]) for r in anchors_sorted],
-            [str(r["sequence"]) for r in anchors_sorted],
-            [int(r.get("charge", 2)) for r in anchors_sorted],
-            [int(r.get("k_phospho", 1)) for r in anchors_sorted],
-            [[int(x) for x in r.get("fixed_var_pos", [])] for r in anchors_sorted],
-            [[float(x) for x in r.get("fixed_var_mass", [])] for r in anchors_sorted],
-            79.96633089,
-            float(frag_tol_ppm),
-            float(frag_tol_da),
-            float(frag_shift_ppm),
-            float(frag_shift_da),
-            bool(static_carbam_c),
+    if frag_model is None:
+        frag_model = fit_phospho_frag_model(
+            ext, run, model_psms if model_psms is not None else [r for r in psms if r.get("is_target", True)],
+            frag_tol_ppm, frag_tol_da, frag_shift_ppm, frag_shift_da, static_carbam_c,
         )
-    else:
-        frag_model = ext.PtmFragModel()
 
     raw_records: list[dict[str, Any]] = []
     for row in psms:

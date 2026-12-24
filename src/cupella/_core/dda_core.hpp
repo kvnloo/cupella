@@ -1,5 +1,8 @@
 #pragma once
+// Search of data-dependent fragment spectra against a peptide database.
+#include "candidate_tiles.hpp"
 #include "chemistry.hpp"
+#include "fragment_peaks.hpp"
 #include "mzml_reader.hpp"
 #include <algorithm>
 #include <array>
@@ -7,6 +10,8 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <string_view>
+#include <tuple>
 #include <vector>
 #ifdef _OPENMP
 #include <omp.h>
@@ -14,8 +19,16 @@
 
 namespace cupella {
 
+// What to search, and which peaks are invisible to it.
+struct DdaQueries {
+    const DdaQuery* list = nullptr;
+    int64_t n = 0;
+    const uint8_t* claimed = nullptr;   // per peak of the run: 1 = already explained, invisible to this search
+};
+
 struct PsmHit {
     int32_t spec_idx = -1;
+    int32_t query_idx = -1;     // position in the query list (one query per spectrum by default)
     int32_t scan_num = 0;
     int32_t pf_idx = -1;
     int32_t pair_id = -1;
@@ -26,6 +39,7 @@ struct PsmHit {
     uint8_t mod_type[2] = {0, 0};
     uint8_t n_mods = 0;
     uint8_t missed = 0;
+    uint8_t semi = 0;
     int8_t  charge = 2;
     int8_t  isotope_err = 0;
     uint8_t rank = 0;           // 0 = best overall, 1.. = runner-ups
@@ -140,18 +154,16 @@ inline int find_best_indexed(
     return best;
 }
 
+// cell_off[c] = first peak at or above c Da. Peaks beyond the last cell belong to it.
 inline void build_cell_index(const double* mz, int n, int32_t* cell_off) {
-    int p = 0;
-    for (int c = 0; c < DDA_IDX_SZ; ++c) {
-        cell_off[c] = p;
-        double edge = static_cast<double>(c + 1);
-        if (c == DDA_IDX_SZ - 1) {
-            p = n;
-        } else {
-            while (p < n && mz[p] < edge) ++p;
-        }
+    int next = 0;
+    for (int i = 0; i < n; ++i) {
+        const int c = std::min(static_cast<int>(std::min(std::max(mz[i], 0.0), 1e6)), DDA_IDX_SZ - 1);
+        if (c < next) continue;
+        std::fill(cell_off + next, cell_off + c + 1, i);
+        next = c + 1;
     }
-    cell_off[DDA_IDX_SZ] = n;
+    std::fill(cell_off + next, cell_off + DDA_IDX_SZ + 1, n);
 }
 
 // Integrate MS1 XIC peak area around MS2 retention time via local hill-climb + valley peak-following.
@@ -343,20 +355,6 @@ inline void integrate_ms1_xic(
 }
 
 // Strictly label-free deterministic tie-break hash (never touches decoy_rank, seq_idx, or pf_idx).
-// Strict mathematical upper bound on ln(x) for finite x > 0:
-// Writing x = m * 2^e with m in [1, 2), ln(m) <= m - 1 (exact concavity of ln).
-// Adds a tiny +1e-5 guard against IEEE-754 float32 rounding. Zero branches, 4 integer ops.
-inline double fast_log_ub(double x) {
-    float xf = static_cast<float>(x);
-    if (!(xf > 0.0f) || xf >= 1e30f) return std::log(std::max(1e-30, x));
-    uint32_t bits = 0;
-    std::memcpy(&bits, &xf, sizeof(bits));
-    int e = static_cast<int>((bits >> 23) & 0xFFU) - 127;
-    uint32_t mbits = (bits & 0x007FFFFFU) | 0x3F800000U;
-    float m = 1.0f;
-    std::memcpy(&m, &mbits, sizeof(m));
-    return static_cast<double>(e) * 0.6931471805599453 + static_cast<double>(m - 1.0f) + 1e-5;
-}
 
 inline uint64_t label_free_cand_hash(
     const Peptidoform& pf,
@@ -380,1491 +378,499 @@ inline uint64_t label_free_cand_hash(
 
 } // namespace detail
 
-// Score all MS2 spectra against DigestDB using exact precursor-mass binary search.
-// Unified zero-tuning, resolution-agnostic pipeline:
-//   1. Removes residual precursor (+M+1/+M+2) and primary H2O/NH3 neutral-loss peaks.
-//   2. Computes continuous ±75 Da background-subtracted XCorr (xcorr, Bennett-Chernoff tail log-surprise xcorr_z)
-//      on 100-Da-normalized sqrt-intensity peaks via O(1) prefix sums.
-//   3. Applies occupancy-bounded per-100-Da denoising (2*tol*K/100 <= 0.10) for hyperscore & Poisson-LLR
-//      (suppresses low-res ITMS baseline noise grass while retaining all peaks on high-res FTMS/TOF).
-//   4. Combines fragment score with continuous Student-t precursor mass LL, fragment-mass Bayes factor,
-//      and empirical isotope-error log-prior for top-K selection.
-//   5. Integrates MS1 XIC peak area for retained hits.
-// Disjoint-slice parallel over spectra: 1t == Nt byte-identical!
-inline std::vector<PsmHit> search_dda(
-    const SpectraRun& run,
-    const DigestDB& db,
-    double pre_tol_ppm,
-    double pre_shift_ppm,
-    double frag_tol_ppm,
-    double frag_tol_da,
-    double frag_shift_ppm,
-    double frag_shift_da,
-    int min_iso_err,
-    int max_iso_err,
-    int min_charge,
-    int max_charge,
-    int top_k_per_spec,
-    bool static_carbam_c,
-    bool include_phospho_nl,
-    int n_threads = 0,
-    double pre_sigma_ppm = 0.0,
-    double frag_sigma_ppm = 0.0,
-    double frag_sigma_da = 0.0,
-    std::array<double, 4> iso_log_prior = {0.0, 0.0, 0.0, 0.0},
-    int max_spectra = 0,
-    bool compute_ms1 = true
-) {
-    (void)static_carbam_c;
-    const auto& aa = db.aa_table;
-    const double static_nterm_mass = db.static_nterm_mass;
-    const double static_cterm_mass = db.static_cterm_mass;
-    const auto& vm_mass = db.var_mod_mass;
-    const int64_t n_spec = run.n_spectra;
-    const int64_t n_pf = static_cast<int64_t>(db.peptidoforms.size());
-    if (n_spec == 0 || n_pf == 0) return {};
+// Full score of one candidate against one fragment spectrum, with the evidence it is made of.
+struct ScoredCandidate {
+    int32_t pf_idx = -1;
+    int8_t charge = 0;
+    int8_t iso_err = 0;
+    double hyperscore = 0.0, poisson_ll = 0.0, xcorr = 0.0, xcorr_z = 0.0, nl_xcorr = 0.0;
+    double matched_int_frac = 0.0, sqrt_cosine = 0.0, series_cont = 0.0, max_run = 0.0;
+    double n_b = 0.0, n_y = 0.0, n_b2 = 0.0, n_y2 = 0.0, n_theo = 0.0;
+    double frag_rms_err = 0.0, frag_mass_ll = 0.0, pre_ppm = 0.0, pre_da = 0.0;
+    double comb = 0.0;
+};
 
+// Second stage of the search: one prepared spectrum and the full score of single candidates.
+//   xcorr        background-subtracted signal on square-root intensities, scaled within 100 Da; the background is the
+//                average within +-75 Da. xcorr_z is its Bennett tail bound.
+//   hyperscore   b! y! times the matched intensity, on the peaks that stand out from the noise
+//   poisson_ll   evidence of matched and missed ions against chance matches, on the same peaks
+//   frag_mass_ll evidence of the fragment mass errors
+// The combined score adds the evidence of the precursor mass error and the isotope offset.
+class SpectrumScorer {
+public:
+    static constexpr int kCells = detail::DDA_IDX_SZ;       // 1 Da each
+    static constexpr int kMostResidues = 128;
+    static constexpr int kReach = 75;                       // cells on either side that make up the background
+
+    SpectrumScorer(const DigestDB& db, const SearchSettings& set)
+        : db_(db), set_(set), ppm_(set.fragment.ppm * 1e-6), scale_(1.0 + set.fragment.shift_ppm * 1e-6), constant_(set.fragment.ppm <= 0.0),
+          inverse_sigma_(1.0 / std::max(0.8, set.precursor_sigma_ppm)), cell_(kCells + 1), kept_cell_(kCells + 1), sum_(kCells + 1), sum_sq_(kCells + 1),
+          mean_(kCells), mean_sq_(kCells), near_(kCells * kSlots / 64) {}
+
+    // False if the spectrum has too few peaks to search.
+    bool load(const SpectraRun& run, int64_t spectrum, const uint8_t* claimed, const std::vector<Interval>& hidden) {
+        if (!peaks_.load(run, spectrum, claimed, hidden, set_.fragment)) return false;
+        const CleanPeaks& c = peaks_;
+        const size_t n = c.mz.size();
+        detail::build_cell_index(c.mz.data(), static_cast<int>(n), cell_.data());
+        double y = 0.0, y_sq = 0.0;
+        size_t below = 0;
+        for (size_t i = 0; i < n; ++i) {        // sums over all peaks below each cell
+            const size_t at = static_cast<size_t>(detail::clamp_bin(c.mz[i], kCells)) + 1;
+            if (at > below) {
+                std::fill(sum_.begin() + static_cast<std::ptrdiff_t>(below), sum_.begin() + static_cast<std::ptrdiff_t>(at), y);
+                std::fill(sum_sq_.begin() + static_cast<std::ptrdiff_t>(below), sum_sq_.begin() + static_cast<std::ptrdiff_t>(at), y_sq);
+                below = at;
+            }
+            const double v = static_cast<double>(c.relative[i]);
+            y += v;
+            y_sq += v * v;
+        }
+        std::fill(sum_.begin() + static_cast<std::ptrdiff_t>(below), sum_.end(), y);
+        std::fill(sum_sq_.begin() + static_cast<std::ptrdiff_t>(below), sum_sq_.end(), y_sq);
+        first_cell_ = detail::clamp_bin(c.mz.front() - 2.0, kCells);
+        last_cell_ = detail::clamp_bin(c.mz.back() + 2.0, kCells);
+        const auto mean = [&](int k) {
+            const size_t lo = static_cast<size_t>(std::max(0, k - kReach)), hi = static_cast<size_t>(std::min(kCells, k + kReach + 1)), u = static_cast<size_t>(k);
+            const double inverse = 1.0 / static_cast<double>(hi - lo);
+            mean_[u] = (sum_[hi] - sum_[lo]) * inverse;
+            mean_sq_[u] = (sum_sq_[hi] - sum_sq_[lo]) * inverse;
+        };
+        const int inner = std::max(first_cell_, kReach), outer = std::min(last_cell_, kCells - kReach - 1);
+        for (int k = first_cell_; k < std::min(inner, last_cell_ + 1); ++k) mean(k);
+        for (int k = std::max(inner, outer + 1); k <= last_cell_; ++k) mean(k);
+        const double *a = sum_.data(), *b = sum_sq_.data();
+        for (int k = inner; k <= outer; ++k) {
+            mean_[static_cast<size_t>(k)] = (a[k + kReach + 1] - a[k - kReach]) * (1.0 / (2 * kReach + 1));
+            mean_sq_[static_cast<size_t>(k)] = (b[k + kReach + 1] - b[k - kReach]) * (1.0 / (2 * kReach + 1));
+        }
+        kept_mz_.clear(); kept_intensity_.clear(); kept_root_.clear();
+        for (size_t i = 0; i < n; ++i) {
+            if (c.kept[i] == 0) continue;
+            kept_mz_.push_back(c.mz[i]);
+            kept_intensity_.push_back(c.intensity[i]);
+            kept_root_.push_back(std::sqrt(c.intensity[i]));
+        }
+        detail::build_cell_index(kept_mz_.data(), static_cast<int>(kept_mz_.size()), kept_cell_.data());
+        for (int bin = 0; bin < CleanPeaks::kBins; ++bin) {
+            const size_t u = static_cast<size_t>(bin);
+            log_rate_[u] = constant_ ? 0.0 : -std::log(std::max(1e-30, 2.0 * ppm_ * c.density[u]));
+            const double chance = c.chance(bin, set_.fragment.da);
+            surprise_[u] = -std::log(chance);
+            penalty_[u] = surprise_[u] * chance * c.mean_weight[u];
+        }
+        // Most ions lie near no peak at all; one bit per 1/32 Da tells.
+        std::fill(near_.begin(), near_.end(), 0);
+        for (double m : c.mz) {
+            const double half = std::max(set_.fragment.da, m * ppm_) * 1.002 + 1e-3;
+            const int64_t lo = std::clamp<int64_t>(static_cast<int64_t>((m - half) * kSlots), 0, kCells * kSlots - 1), hi = std::clamp<int64_t>(static_cast<int64_t>((m + half) * kSlots), 0, kCells * kSlots - 1);
+            for (int64_t k = lo; k <= hi; ++k) near_[static_cast<size_t>(k >> 6)] |= uint64_t{1} << (k & 63);
+        }
+        inverse_strongest_ = 1.0 / c.strongest;
+        inverse_current_ = 1.0 / c.kept_current;
+        inverse_root_current_ = 1.0 / std::sqrt(c.kept_current);
+        lowest_ = c.mz.front() - 1.0;
+        highest_ = c.mz.back() + 1.0;
+        return true;
+    }
+
+    // False if the candidate explains too little to be reported.
+    bool score(const RoughScores::Candidate& candidate, const DdaQuery& query, ScoredCandidate& out) {
+        const Peptidoform& pf = db_.peptidoforms[static_cast<size_t>(candidate.peptidoform)];
+        const std::string_view seq = db_.seq_view(pf.seq_idx);
+        const size_t length = seq.size();
+        if (length < 3 || length > static_cast<size_t>(kMostResidues)) return false;
+        const double z = static_cast<double>(candidate.charge), true_mz = query.precursor_mz / (1.0 + set_.precursor_shift_ppm * 1e-6);
+        const double calc_mz = (pf.neutral_mass + static_cast<double>(candidate.isotope) * MASS_C13_DIFF) / z + MASS_PROTON;
+        out = {};
+        out.pf_idx = candidate.peptidoform; out.charge = candidate.charge; out.iso_err = candidate.isotope;
+        out.pre_da = (true_mz - calc_mz) * z;
+        out.pre_ppm = 1e6 * (true_mz - calc_mz) / calc_mz;
+        const double z_precursor = out.pre_ppm * inverse_sigma_;
+        const double precursor_ll = set_.precursor_sigma_ppm > 0.0 ? -2.5 * std::log1p(0.25 * z_precursor * z_precursor) : 0.0;
+
+        Tally t;
+        set_masses(pf, seq);
+        visit_ions(seq, candidate.charge, [&](double mz, Ion ion, int charge) { count(mz, ion, charge, t); });
+
+        const int nb = t.n_b + t.n_b2, ny = t.n_y + t.n_y2;
+        if (nb + ny > 0) out.hyperscore = log_factorial(nb) + log_factorial(ny) + std::log(std::max(1e-12, (t.matched * inverse_strongest_) * 100.0));
+        if (t.signal > 0.0) {
+            const double v = std::max(1e-6, t.variance), u = t.signal / v;
+            out.xcorr_z = v * (u < 1e-4 ? 0.5 * u * u : (1.0 + u) * std::log1p(u) - u);
+        } else if (t.signal < 0.0) {
+            out.xcorr_z = t.signal / std::sqrt(std::max(1.0, t.variance));
+        }
+        out.poisson_ll = t.evidence;
+        out.frag_mass_ll = t.mass_evidence;
+        out.comb = 0.50 * out.hyperscore + 0.30 * t.evidence + 0.35 * out.xcorr_z + 0.35 * t.mass_evidence + precursor_ll + set_.isotope_prior(candidate.isotope);
+        if (nb + ny < 2 && !(t.evidence > 2.0) && !(out.xcorr_z > 4.0)) return false;
+        out.xcorr = t.signal;
+        out.matched_int_frac = std::min(1.0, t.matched * inverse_current_);
+        out.sqrt_cosine = std::min(1.0, t.matched_root * inverse_root_current_ / std::sqrt(static_cast<double>(std::max(1, t.n_theo))));
+        out.series_cont = static_cast<double>(t.b_pairs + t.y_pairs) / static_cast<double>(2 * (length - 2));
+        out.max_run = static_cast<double>(t.longest);
+        out.n_b = t.n_b; out.n_y = t.n_y; out.n_b2 = t.n_b2; out.n_y2 = t.n_y2; out.n_theo = t.n_theo;
+        out.frag_rms_err = t.n_errors > 0 ? std::sqrt(t.squared_errors / static_cast<double>(t.n_errors)) : 1.0;
+        return true;
+    }
+
+    // Background-subtracted signal of the a2 ion and of the losses of water and ammonia from b and y ions.
+    double neutral_losses(int32_t pf_idx) {
+        const Peptidoform& pf = db_.peptidoforms[static_cast<size_t>(pf_idx)];
+        const std::string_view seq = db_.seq_view(pf.seq_idx);
+        const size_t length = seq.size();
+        set_masses(pf, seq);
+        std::array<uint8_t, kMostResidues> water{}, ammonia{};
+        uint8_t w = 0, a = 0;
+        for (size_t k = 0; k < length; ++k) {
+            w = static_cast<uint8_t>(w + (seq[k] == 'S' || seq[k] == 'T' || seq[k] == 'E' || seq[k] == 'D'));
+            a = static_cast<uint8_t>(a + (seq[k] == 'R' || seq[k] == 'K' || seq[k] == 'Q' || seq[k] == 'N'));
+            water[k] = w; ammonia[k] = a;
+        }
+        constexpr double kCarbonMonoxide = 27.99491461957;
+        double sum = 0.0;
+        const auto add = [&](double mz) {
+            if (mz < lowest_ || mz > highest_) return;
+            const double at = mz * scale_ + set_.fragment.shift_da, half = std::max(set_.fragment.da, at * ppm_);
+            const int c = std::clamp(detail::clamp_bin(at, kCells), first_cell_, last_cell_), lo = std::max(0, c - kReach), hi = std::min(kCells, c + kReach + 1);
+            const double share = std::min(1.0, 2.0 * half / static_cast<double>(hi - lo));
+            const int p = near(at) ? detail::find_best_indexed(peaks_.mz.data(), peaks_.relative.data(), cell_.data(), at, half) : -1;
+            sum += (p >= 0 ? static_cast<double>(peaks_.relative[static_cast<size_t>(p)]) : 0.0) - share * (sum_[static_cast<size_t>(hi)] - sum_[static_cast<size_t>(lo)]);
+        };
+        add(prefix_[1] - kCarbonMonoxide + MASS_PROTON);
+        for (size_t k = 1; k + 1 < length; ++k) {
+            const double b = prefix_[k] + MASS_PROTON;
+            if (water[k] > 0) add(b - MASS_H2O);
+            if (ammonia[k] > 0) add(b - MASS_NH3);
+            const size_t cut = length - 1 - k;
+            const double y = (total_ - prefix_[cut - 1]) + MASS_H2O + MASS_PROTON;
+            if (w > water[cut - 1]) add(y - MASS_H2O);
+            if (a > ammonia[cut - 1]) add(y - MASS_NH3);
+        }
+        return sum / std::sqrt(static_cast<double>(length));
+    }
+
+    // Median and median absolute deviation of the fragment mass errors, in ppm and Da.
+    void mass_errors(PsmHit& h) {
+        const Peptidoform& pf = db_.peptidoforms[static_cast<size_t>(h.pf_idx)];
+        const std::string_view seq = db_.seq_view(pf.seq_idx);
+        set_masses(pf, seq);
+        errors_ppm_.clear(); errors_da_.clear();
+        visit_ions(seq, h.charge, [&](double mz, Ion, int) {
+            if (mz < lowest_ || mz > highest_) return;
+            const double at = mz * scale_ + set_.fragment.shift_da;
+            const int p = near(at) ? detail::find_best_indexed(kept_mz_.data(), kept_intensity_.data(), kept_cell_.data(), at, std::max(set_.fragment.da, at * ppm_)) : -1;
+            if (p < 0) return;
+            const double error = kept_mz_[static_cast<size_t>(p)] - at;
+            errors_ppm_.push_back(1e6 * error / at);
+            errors_da_.push_back(error);
+        });
+        if (errors_ppm_.empty()) return;
+        const auto spread = [](std::vector<double>& v, double& median, double& mad) {
+            const auto middle = v.begin() + static_cast<std::ptrdiff_t>(v.size() / 2);
+            std::nth_element(v.begin(), middle, v.end());
+            median = *middle;
+            for (double& x : v) x = std::abs(x - median);
+            std::nth_element(v.begin(), middle, v.end());
+            mad = 1.4826 * *middle;
+        };
+        spread(errors_ppm_, h.frag_med_ppm, h.frag_mad_ppm);
+        spread(errors_da_, h.frag_med_da, h.frag_mad_da);
+    }
+
+private:
+    static constexpr int kSlots = 32;       // per Da
+    enum class Ion : uint8_t { b, y, other };       // `other` adds signal but does not count as b or y
+
+    struct Tally {
+        int n_b = 0, n_y = 0, n_b2 = 0, n_y2 = 0, n_theo = 0;
+        int b_run = 0, y_run = 0, b_pairs = 0, y_pairs = 0, longest = 0;
+        int n_errors = 0;
+        double squared_errors = 0.0;
+        double signal = 0.0, variance = 0.0, evidence = 0.0, mass_evidence = 0.0;
+        double matched = 0.0, matched_root = 0.0;
+    };
+
+    static inline double log_factorial(int n) noexcept {
+        static const std::array<double, 256> table = [] { std::array<double, 256> t{}; for (int k = 0; k < 256; ++k) t[static_cast<size_t>(k)] = std::lgamma(k + 1.0); return t; }();
+        return table[static_cast<size_t>(std::min(n, 255))];
+    }
+
+    inline bool near(double at) const noexcept {
+        if (!(at >= 0.0 && at < static_cast<double>(kCells))) return true;
+        const uint32_t k = static_cast<uint32_t>(at * kSlots);
+        return (near_[k >> 6] >> (k & 63U)) & 1U;
+    }
+
+    // Masses of the first k + 1 residues with their modifications, and the number of phosphorylated S and T among them.
+    void set_masses(const Peptidoform& pf, std::string_view seq) noexcept {
+        double mass = db_.static_nterm_mass;
+        uint8_t phospho = 0;
+        for (size_t k = 0; k < seq.size(); ++k) {
+            mass += db_.aa_table[static_cast<unsigned char>(seq[k])];
+            for (uint8_t m = 0; m < pf.n_mods; ++m) {
+                if (pf.mod_pos[m] != static_cast<int8_t>(k)) continue;
+                mass += db_.var_mod_mass[pf.mod_type[m]];
+                phospho = static_cast<uint8_t>(phospho + (pf.mod_type[m] == 2 && (seq[k] == 'S' || seq[k] == 'T')));
+            }
+            prefix_[k] = mass;
+            phospho_[k] = phospho;
+        }
+        total_ = mass + db_.static_cterm_mass;
+    }
+
+    // b2 to b(n-1) and y2 to y(n-1), doubly charged too for precursors of charge 3 and more, then y1. Phosphorylated
+    // fragments also lose phosphoric acid.
+    template <class Visit>
+    inline void visit_ions(std::string_view seq, int charge, const Visit& visit) const {
+        const size_t n = seq.size();
+        const uint8_t phospho = phospho_[n - 1];
+        for (int z = 1; z <= (charge >= 3 ? 2 : 1); ++z) {
+            const double inverse = 1.0 / static_cast<double>(z);
+            for (size_t k = 1; k + 1 < n; ++k) {
+                visit((prefix_[k] + z * MASS_PROTON) * inverse, Ion::b, z);
+                if (set_.phospho_losses && z == 1 && phospho_[k] > 0) visit(prefix_[k] - MASS_H3PO4 + MASS_PROTON, Ion::other, 1);
+            }
+            for (size_t k = 1; k + 1 < n; ++k) {
+                const size_t before = n - 2 - k;        // last residue in front of the fragment
+                const double y = (total_ - prefix_[before]) + MASS_H2O;
+                visit((y + z * MASS_PROTON) * inverse, Ion::y, z);
+                if (set_.phospho_losses && z == 1 && phospho > phospho_[before]) visit(y - MASS_H3PO4 + MASS_PROTON, Ion::other, 1);
+            }
+        }
+        visit(db_.aa_table[static_cast<unsigned char>(seq[n - 1])] + db_.static_cterm_mass + MASS_H2O + MASS_PROTON, Ion::other, 1);
+    }
+
+    inline void count(double mz, Ion ion, int charge, Tally& t) const noexcept {
+        if (mz < lowest_ || mz > highest_) return;
+        const double at = mz * scale_ + set_.fragment.shift_da, half = std::max(set_.fragment.da, at * ppm_), window = 2.0 * half;
+        const size_t c = static_cast<size_t>(std::clamp(detail::clamp_bin(at, kCells), first_cell_, last_cell_));
+        const double share = std::min(window, 2.0 * kReach + 1.0), background = share * mean_[c], square = share * mean_sq_[c];
+        int p = -1, k = -1;
+        if (near(at)) {
+            p = detail::find_best_indexed(peaks_.mz.data(), peaks_.relative.data(), cell_.data(), at, half);
+            if (p >= 0) k = detail::find_best_indexed(kept_mz_.data(), kept_intensity_.data(), kept_cell_.data(), at, half);
+        }
+        const double y = p >= 0 ? static_cast<double>(peaks_.relative[static_cast<size_t>(p)]) : 0.0, weight = charge == 1 ? 1.0 : 0.75;
+        t.signal += weight * (y - background);
+        t.variance += weight * weight * std::max(1e-6, square - background * background);
+
+        // Surprise of a chance match, and the expected cost of an ion without peak.
+        const size_t b = static_cast<size_t>(CleanPeaks::bin(at));
+        double surprise = surprise_[b], penalty = penalty_[b];
+        if (!constant_) {
+            const double rate = window * peaks_.density[b];
+            if (rate > 1e-8 && rate < 0.02 && at * ppm_ >= set_.fragment.da && at >= 10.0 && at < 4096.0) {
+                const double chance = rate * (1.0 - rate * (0.5 - rate * 0.16666666666666666));
+                surprise = log_rate_[b] - quick_log_mz(at) + rate * (0.5 + rate * 0.041666666666666664);
+                penalty = surprise * chance * peaks_.mean_weight[b];
+            } else {
+                const double chance = peaks_.chance(static_cast<int>(b), half);
+                surprise = -std::log(chance);
+                penalty = surprise * chance * peaks_.mean_weight[b];
+            }
+        }
+        ++t.n_theo;
+        int& run = ion == Ion::b ? t.b_run : t.y_run;
+        if (k < 0) {
+            t.evidence -= penalty;
+            if (ion != Ion::other && charge == 1) run = 0;
+            return;
+        }
+        const double root = static_cast<double>(kept_root_[static_cast<size_t>(k)]);
+        t.evidence += surprise * peaks_.weight_of_root(root) - penalty;
+        t.matched += static_cast<double>(kept_intensity_[static_cast<size_t>(k)]);
+        t.matched_root += root;
+        const double error = kept_mz_[static_cast<size_t>(k)] - at, relative = error / half;
+        t.squared_errors += relative * relative;
+        ++t.n_errors;
+        if (set_.fragment_sigma_ppm > 0.0 || set_.fragment_sigma_da > 0.0) {
+            const double sigma = std::max({set_.fragment_sigma_da, at * set_.fragment_sigma_ppm * 1e-6, 0.1 * half}), e = error / sigma;
+            t.mass_evidence += std::clamp(std::log(0.7978845608028654 * half / sigma) - 2.5 * std::log1p(0.25 * e * e), -2.5, 2.5);
+        }
+        if (ion == Ion::other) return;
+        if (charge == 2) { ++(ion == Ion::b ? t.n_b2 : t.n_y2); return; }
+        ++(ion == Ion::b ? t.n_b : t.n_y);
+        if (++run >= 2) ++(ion == Ion::b ? t.b_pairs : t.y_pairs);
+        t.longest = std::max(t.longest, run);
+    }
+
+    // Logarithm of an m/z between 1 and 4096: that of its integer part and two terms of the series for the rest.
+    static inline double quick_log_mz(double at) noexcept {
+        static const auto table = [] { std::array<std::array<double, 2>, 4097> t{}; for (int k = 1; k <= 4096; ++k) t[static_cast<size_t>(k)] = {std::log(static_cast<double>(k)), 1.0 / k}; return t; }();
+        const auto& [whole, inverse] = table[static_cast<size_t>(at)];
+        const double d = (at - static_cast<double>(static_cast<int>(at))) * inverse;
+        return whole + d * (1.0 - 0.5 * d);
+    }
+
+    const DigestDB& db_;
+    const SearchSettings& set_;
+    const double ppm_, scale_;
+    const bool constant_;               // the tolerance does not grow with m/z
+    const double inverse_sigma_;
+    CleanPeaks peaks_;
+    std::vector<double> kept_mz_, errors_ppm_, errors_da_;
+    std::vector<float> kept_intensity_, kept_root_;
+    std::vector<int32_t> cell_, kept_cell_;
+    std::vector<double> sum_, sum_sq_, mean_, mean_sq_;     // relative intensity below each cell; its average per Da around it
+    std::vector<uint64_t> near_;
+    std::array<double, CleanPeaks::kBins> log_rate_{}, surprise_{}, penalty_{};
+    std::array<double, kMostResidues> prefix_{};
+    std::array<uint8_t, kMostResidues> phospho_{};
+    double total_ = 0.0, lowest_ = 0.0, highest_ = 0.0;
+    double inverse_strongest_ = 0.0, inverse_current_ = 0.0, inverse_root_current_ = 0.0;
+    int first_cell_ = 0, last_cell_ = 0;
+};
+
+namespace detail {
+
+// Sorts the scored candidates of one query and writes the best `top_k` different peptides.
+inline void report(const SpectraRun& run, const DigestDB& db, SpectrumScorer& scorer, const DdaQuery& query, const RoughScores::Total& all,
+                   std::vector<ScoredCandidate>& scored, int top_k, std::vector<PsmHit>& out) {
+    if (scored.empty()) return;
+    const auto form = [&](const ScoredCandidate& c) -> const Peptidoform& { return db.peptidoforms[static_cast<size_t>(c.pf_idx)]; };
+    // Ties are settled without reference to targets and decoys or to positions in the database.
+    const auto better = [&](const ScoredCandidate& a, const ScoredCandidate& b) {
+        if (a.comb != b.comb) return a.comb > b.comb;
+        if (a.xcorr_z != b.xcorr_z) return a.xcorr_z > b.xcorr_z;
+        if (a.hyperscore != b.hyperscore) return a.hyperscore > b.hyperscore;
+        if (a.poisson_ll != b.poisson_ll) return a.poisson_ll > b.poisson_ll;
+        const Peptidoform &p = form(a), &q = form(b);
+        const std::string_view s = db.seq_view(p.seq_idx), t = db.seq_view(q.seq_idx);
+        const auto key = [](const ScoredCandidate& c, const Peptidoform& f, std::string_view text) {
+            return std::make_tuple(label_free_cand_hash(f, text, c.charge, c.iso_err), text, c.charge, c.iso_err, f.n_mods, f.mod_type[0], f.mod_pos[0], f.mod_type[1], f.mod_pos[1], f.neutral_mass, f.pair_id);
+        };
+        return key(a, p, s) < key(b, q, t);
+    };
+    std::sort(scored.begin(), scored.end(), better);
+    const size_t refined = std::min<size_t>(16, scored.size());
+    for (size_t i = 0; i < refined; ++i) {
+        scored[i].nl_xcorr = scorer.neutral_losses(scored[i].pf_idx);
+        scored[i].comb += 0.6 * scored[i].nl_xcorr;
+    }
+    std::sort(scored.begin(), scored.begin() + static_cast<std::ptrdiff_t>(refined), better);
+
+    for (size_t i = 0; i < scored.size() && static_cast<int>(out.size()) < top_k; ++i) {
+        const ScoredCandidate& c = scored[i];
+        const Peptidoform& pf = form(c);
+        if (std::any_of(out.begin(), out.end(), [&](const PsmHit& h) { return h.seq_idx == pf.seq_idx; })) continue;
+        const auto next = std::find_if(scored.begin(), scored.end(), [&](const ScoredCandidate& o) { return form(o).seq_idx != pf.seq_idx; });
+        const ScoredCandidate other = next == scored.end() ? ScoredCandidate{} : *next;
+        PsmHit h{};
+        h.spec_idx = query.spec_idx;
+        h.scan_num = run.scan_num[static_cast<size_t>(query.spec_idx)];
+        h.pf_idx = c.pf_idx; h.pair_id = pf.pair_id; h.decoy_rank = pf.decoy_rank; h.orig_pep_id = pf.orig_pep_id; h.seq_idx = pf.seq_idx;
+        for (int m = 0; m < 2; ++m) { h.mod_pos[m] = pf.mod_pos[m]; h.mod_type[m] = pf.mod_type[m]; }
+        h.n_mods = pf.n_mods; h.missed = pf.missed; h.semi = pf.semi; h.charge = c.charge; h.isotope_err = c.iso_err;
+        h.rank = static_cast<uint8_t>(out.size());
+        h.exp_mz = query.precursor_mz; h.calc_mass = pf.neutral_mass; h.pre_ppm = c.pre_ppm; h.pre_da = c.pre_da;
+        h.hyperscore = c.hyperscore; h.poisson_ll = c.poisson_ll; h.xcorr = c.xcorr; h.xcorr_z = c.xcorr_z; h.nl_xcorr = c.nl_xcorr; h.comb_score = c.comb;
+        h.delta_xcorr = (c.xcorr - other.xcorr) / std::max(0.5, std::abs(c.xcorr));
+        h.delta_next = c.comb - other.comb;
+        h.delta_poisson = c.poisson_ll - other.poisson_ll;
+        h.matched_int_frac = c.matched_int_frac; h.sqrt_cosine = c.sqrt_cosine; h.series_cont = c.series_cont; h.max_run = c.max_run;
+        h.n_b = c.n_b; h.n_y = c.n_y; h.n_b2 = c.n_b2; h.n_y2 = c.n_y2; h.n_theo = c.n_theo;
+        h.frag_rms_err = c.frag_rms_err; h.frag_mass_ll = c.frag_mass_ll;
+        scorer.mass_errors(h);
+        h.spec_cand_count = static_cast<double>(all.n); h.spec_score_mean = all.mean(); h.spec_score_std = all.sd(); h.spec_score_max2 = other.comb;
+        out.push_back(h);
+    }
+}
+
+} // namespace detail
+// Full scores for the best candidates of the queries first <= q < last, and the best `top_k` peptides of each. The result
+// does not depend on the number of threads or on how the queries are divided into calls.
+inline std::vector<PsmHit> full_search(const SpectraRun& run, const DigestDB& db, const SearchSettings& set, const DdaQueries& queries, const RoughScores& rough,
+                                       int64_t first, int64_t last, int top_k, bool compute_ms1, [[maybe_unused]] int n_threads) {
     std::vector<int32_t> ms1_indices;
     std::vector<float> ms1_rts;
-    std::vector<int32_t> all_ms2;
-    for (int64_t i = 0; i < n_spec; ++i) {
-        if (run.ms_level[static_cast<size_t>(i)] == 1) {
-            ms1_indices.push_back(static_cast<int32_t>(i));
-            ms1_rts.push_back(run.rt_min[static_cast<size_t>(i)]);
-        } else if (run.ms_level[static_cast<size_t>(i)] == 2) {
-            all_ms2.push_back(static_cast<int32_t>(i));
-        }
+    if (compute_ms1) {
+        for (int64_t i = 0; i < run.n_spectra; ++i) if (run.ms_level[static_cast<size_t>(i)] == 1) ms1_indices.push_back(static_cast<int32_t>(i));
+        std::stable_sort(ms1_indices.begin(), ms1_indices.end(), [&](int32_t a, int32_t b) {
+            const float x = run.rt_min[static_cast<size_t>(a)], y = run.rt_min[static_cast<size_t>(b)];
+            return std::isnan(x) != std::isnan(y) ? !std::isnan(x) : x < y;
+        });
+        for (int32_t s : ms1_indices) ms1_rts.push_back(run.rt_min[static_cast<size_t>(s)]);
     }
-    if (all_ms2.empty()) return {};
-    if (ms1_rts.size() > 1) {
-        auto rt_less = [](float a, float b) noexcept {
-            const bool na = std::isnan(a), nb = std::isnan(b);
-            if (na != nb) return !na;
-            return a < b;
-        };
-        if (!std::is_sorted(ms1_rts.begin(), ms1_rts.end(), rt_less)) {
-            std::stable_sort(ms1_indices.begin(), ms1_indices.end(), [&](int32_t a, int32_t b) {
-                return rt_less(run.rt_min[static_cast<size_t>(a)], run.rt_min[static_cast<size_t>(b)]);
-            });
-            for (size_t i = 0; i < ms1_indices.size(); ++i) {
-                ms1_rts[i] = run.rt_min[static_cast<size_t>(ms1_indices[i])];
-            }
-        }
-    }
-
-    std::vector<int32_t> ms2_indices;
-    if (max_spectra > 0 && static_cast<int64_t>(all_ms2.size()) > max_spectra) {
-        size_t step = std::max<size_t>(1, all_ms2.size() / static_cast<size_t>(max_spectra));
-        ms2_indices.reserve(all_ms2.size() / step + 1);
-        for (size_t i = 0; i < all_ms2.size(); i += step) ms2_indices.push_back(all_ms2[i]);
-    } else {
-        ms2_indices.swap(all_ms2);
-    }
-    const int64_t n_ms2 = static_cast<int64_t>(ms2_indices.size());
-    if (n_ms2 == 0) return {};
-
-    const bool use_pre_ll = (pre_sigma_ppm > 0.0);
-    const double pre_sig_eff = std::max(0.8, pre_sigma_ppm);
-    const double inv_pre_sig_eff = 1.0 / pre_sig_eff;
-    const bool use_frag_ll = (frag_sigma_ppm > 0.0 || frag_sigma_da > 0.0);
-    constexpr double SQRT_2_OVER_PI = 0.7978845608028654;
-    const double sh_scale = 1.0 + frag_shift_ppm * 1e-6;
-    const double frag_ppm_scale = frag_tol_ppm * 1e-6;
-    const bool tbl_shift_ok = (!db.has_neg_mod) && (std::abs(frag_shift_da) < 0.9 && std::abs(frag_shift_ppm) < 5000.0);
-
-    // Precomputed lgamma(n+1) table and Student-t(df=4) precursor LL LUT
-    static const std::array<double, 4097> log_cell_tbl = []() {
-        std::array<double, 4097> t{};
-        t[0] = 0.0;
-        for (int i = 1; i <= 4096; ++i) t[static_cast<size_t>(i)] = std::log(static_cast<double>(i));
-        return t;
-    }();
-    static const std::array<double, 4097> inv_cell_tbl = []() {
-        std::array<double, 4097> t{};
-        t[0] = 1.0;
-        for (int i = 1; i <= 4096; ++i) t[static_cast<size_t>(i)] = 1.0 / static_cast<double>(i);
-        return t;
-    }();
-    static const std::array<double, 128> lgamma_tbl = []() {
-        std::array<double, 128> t{};
-        for (int i = 0; i < 128; ++i) t[static_cast<size_t>(i)] = std::lgamma(static_cast<double>(i + 1));
-        return t;
-    }();
-    static constexpr int PRE_LUT_N = 256;
-    static constexpr double PRE_LUT_MAX = 12.0;
-    static constexpr double PRE_LUT_SCALE = static_cast<double>(PRE_LUT_N - 1) / PRE_LUT_MAX;
-    static const std::array<double, PRE_LUT_N> ll_pre_lut = []() {
-        std::array<double, PRE_LUT_N> t{};
-        for (int i = 0; i < PRE_LUT_N; ++i) {
-            double pz = static_cast<double>(i) / PRE_LUT_SCALE;
-            t[static_cast<size_t>(i)] = -2.5 * std::log1p(0.25 * pz * pz);
-        }
-        return t;
-    }();
-
-    // Fixed-point 1/2^19 Da tables for rank-0-exact L2-resident 1/128-Da (0.0078125 Da) packed upper-bound score table
-    constexpr int TBL_SCALE = 128;
-    constexpr int TBL_SHIFT = 12; // 128 * 2^12 = 524288 = 2^19
-    constexpr double FP_SCALE = static_cast<double>(TBL_SCALE << TBL_SHIFT);
-    constexpr int TBL_BITS = detail::DDA_IDX_SZ * TBL_SCALE; // 4096 * 128 = 524288 uint16_t (1 MB per thread)
-    constexpr double W_QUANT = 32.0;                         // low byte: ceil((0.30*info*w_int + 0.35*fmass_ub) * 32)
-    constexpr double INV_W_QUANT = 1.0 / W_QUANT;
-    constexpr double Y_QUANT = 250.0;                        // high byte: ceil(cln_y * 250)
-    constexpr double INV_Y_QUANT = 1.0 / Y_QUANT;
-
-    uint32_t aa_fp[128] = {};
-    uint32_t mod_fp[256] = {};
-    uint32_t nterm_fp = 0U;
-    uint32_t h_fp = 0U, h2_fp = 0U, h2o_h_fp = 0U;
-    const double sh_fp_scale = sh_scale * FP_SCALE;
-    const double y_fp_off = (MASS_PROTON * sh_scale + frag_shift_da) * FP_SCALE + 0.5;
-    const double y2_fp_off = (2.0 * MASS_PROTON * sh_scale + 2.0 * frag_shift_da) * FP_SCALE + 0.5;
-    if (tbl_shift_ok) {
-        for (int c = 0; c < 128; ++c) {
-            if (aa[static_cast<size_t>(c)] > 0.0) {
-                aa_fp[c] = static_cast<uint32_t>(std::llround(aa[static_cast<size_t>(c)] * sh_scale * FP_SCALE));
-            }
-        }
-        for (int m = 1; m < 256; ++m) {
-            if (vm_mass[static_cast<size_t>(m)] > 0.0) {
-                mod_fp[m] = static_cast<uint32_t>(std::llround(vm_mass[static_cast<size_t>(m)] * sh_scale * FP_SCALE));
-            }
-        }
-        nterm_fp = static_cast<uint32_t>(std::llround(static_nterm_mass * sh_scale * FP_SCALE));
-        h_fp = static_cast<uint32_t>(std::llround((MASS_PROTON * sh_scale + frag_shift_da) * FP_SCALE));
-        h2_fp = static_cast<uint32_t>(std::llround((2.0 * MASS_PROTON * sh_scale + 2.0 * frag_shift_da) * FP_SCALE));
-        h2o_h_fp = static_cast<uint32_t>(std::llround(((MASS_H2O + static_cterm_mass + MASS_PROTON) * sh_scale + frag_shift_da) * FP_SCALE));
-    }
-
-    const int64_t n_mbins = static_cast<int64_t>(DigestDB::MASS_BIN_HI - DigestDB::MASS_BIN_LO);
-    const double* sm_data = db.sorted_masses.data();
-    const PfFast* ff_data = db.pf_fast.data();
-    const char* pf_chars = db.pf_seq_chars.data();
-    const bool has_mbin = (static_cast<int64_t>(db.mass_bin_off.size()) == n_mbins + 1);
-    const bool has_pffast = (static_cast<int64_t>(db.pf_fast.size()) == n_pf);
-
-    std::vector<std::vector<PsmHit>> per_spec(static_cast<size_t>(n_ms2));
-
+    const DdaQuery* list = queries.list;
+    std::vector<int64_t> spectrum;              // first query of every spectrum in the range
+    for (int64_t q = first; q < last; ++q) if (q == first || list[q].spec_idx != list[q - 1].spec_idx) spectrum.push_back(q);
+    const int64_t n_spectra = static_cast<int64_t>(spectrum.size());
+    spectrum.push_back(last);
+    std::vector<std::vector<PsmHit>> found(static_cast<size_t>(std::max<int64_t>(0, last - first)));
 #ifdef _OPENMP
-    int nt = n_threads > 0 ? n_threads : omp_get_max_threads();
-    #pragma omp parallel num_threads(nt)
-#else
-    (void)n_threads;
+    #pragma omp parallel num_threads(n_threads > 0 ? n_threads : omp_get_max_threads())
 #endif
     {
-        struct CandScore {
-            int32_t pf_idx;
-            int8_t charge;
-            int8_t iso_err;
-            double hyperscore;
-            double poisson_ll;
-            double xcorr;
-            double xcorr_z;
-            double nl_xcorr;
-            double matched_int_frac;
-            double sqrt_cosine;
-            double series_cont;
-            double max_run;
-            double n_b, n_y, n_b2, n_y2, n_theo;
-            double frag_rms_err;
-            double frag_mass_ll;
-            double pre_ppm;
-            double pre_da;
-            double comb;
-        };
-        struct Stage1Cand {
-            int32_t pi;
-            float ub;
-            float approx;
-            int8_t z;
-            int8_t iso;
-        };
-        struct Span {
-            int lo;
-            int hi;
-        };
-        std::vector<CandScore> cands;
-        cands.reserve(256);
-        struct LowCand {
-            int32_t pi;
-            float approx;
-            uint16_t sw;
-            uint16_t sy;
-            int8_t z;
-            int8_t iso;
-            uint8_t h_prim;
-            uint8_t h_cln;
-        };
-        std::vector<Stage1Cand> s1_cands;
-        s1_cands.reserve(2048);
-        std::vector<LowCand> s1_low;
-        s1_low.reserve(4096);
-        std::vector<Span> touched;
-        touched.reserve(1024);
-        std::vector<uint16_t> tbl_wy;
-        if (has_pffast && tbl_shift_ok) tbl_wy.assign(TBL_BITS, 0U);
-        std::vector<float> den_int_sorted;
-        den_int_sorted.reserve(512);
-        std::vector<size_t> kept_idx;
-        kept_idx.reserve(16);
-        std::vector<double> b_mass;
-        std::vector<double> err_ppm;
-        std::vector<double> err_da;
-        b_mass.reserve(64);
-        err_ppm.reserve(128);
-        err_da.reserve(128);
-
-        // Thread-local per-spectrum cleaned/normalized & denoised peak buffers
-        std::vector<double> cln_mz, den_mz;
-        std::vector<float>  cln_int, cln_y, den_int, den_sq;
-        std::vector<uint8_t> cln_is_den;
-        cln_mz.reserve(1024); cln_int.reserve(1024); cln_y.reserve(1024); cln_is_den.reserve(1024);
-        den_mz.reserve(512);  den_int.reserve(512);  den_sq.reserve(512);
-
-        constexpr int N_BINS = 40;
-        constexpr double BIN_W = 100.0;
-        std::vector<int> bin_pks[N_BINS];
-        for (int b = 0; b < N_BINS; ++b) bin_pks[b].reserve(64);
-        double bin_max_sq[N_BINS];
-        int32_t bin_cnt_den[N_BINS];
-        double bin_mean_w[N_BINS];
-        double bin_rho[N_BINS];
-        double bin_log_base[N_BINS]; // -log(2 * frag_ppm_scale * bin_rho[b])
-        double bin_info[N_BINS];
-        double bin_miss_pen[N_BINS];
-        double bin64_var_min[64];    // strict lower bound on per-ion cell variance in each 64-Da band
-        const bool const_frag_tol = (frag_tol_ppm <= 0.0);
-
-        int32_t cln_off[detail::DDA_IDX_SZ + 1];
-        int32_t den_off[detail::DDA_IDX_SZ + 1];
-        double pref_y[detail::DDA_IDX_SZ + 1];
-        double pref_y2[detail::DDA_IDX_SZ + 1];
-        double cell_y_avg[detail::DDA_IDX_SZ];
-        double cell_y2_avg[detail::DDA_IDX_SZ];
-        double null_frag_z[2][64];
-        double log_top_int[65];
-
+        SpectrumScorer scorer(db, set);
+        std::vector<Interval> traces;
+        std::vector<ScoredCandidate> scored;
 #ifdef _OPENMP
         #pragma omp for schedule(dynamic, 32)
 #endif
-        for (int64_t mi = 0; mi < n_ms2; ++mi) {
-            int32_t sidx = ms2_indices[static_cast<size_t>(mi)];
-            int64_t lo = run.offsets[static_cast<size_t>(sidx)];
-            int64_t hi = run.offsets[static_cast<size_t>(sidx + 1)];
-            if (hi - lo < 6) continue;
-            double pmz = run.precursor_mz[static_cast<size_t>(sidx)];
-            if (pmz <= 100.0) continue;
-
-            int32_t obs_z = run.precursor_charge[static_cast<size_t>(sidx)];
-            int z_lo = (obs_z >= min_charge && obs_z <= std::max(max_charge, 6)) ? obs_z : min_charge;
-            int z_hi = (obs_z >= min_charge && obs_z <= std::max(max_charge, 6)) ? obs_z : max_charge;
-            if (obs_z == 1 && min_charge == 1) { z_lo = 1; z_hi = 1; }
-
-            // Step 1: Exclude residual precursor (+M+1/+M+2) and primary H2O/NH3 neutral-loss peaks
-            double tol_pmz = std::max(frag_tol_da, pmz * frag_ppm_scale);
-            double exc_iso = std::max(0.01, 1.2 * tol_pmz);
-            double exc_nl  = std::max(0.01, tol_pmz);
-            double exc_z = (obs_z >= 1 && obs_z <= 8) ? static_cast<double>(obs_z) : 0.0;
-
-            cln_mz.clear(); cln_int.clear();
-            double max_i_raw = 0.0;
-            for (int64_t p = lo; p < hi; ++p) {
-                float fi = run.intensity[static_cast<size_t>(p)];
-                if (fi <= 0.0f) continue;
-                double m = run.mz[static_cast<size_t>(p)];
-                bool drop = (std::abs(m - pmz) <= exc_iso);
-                if (!drop && exc_z > 0.0) {
-                    if (std::abs(m - (pmz + MASS_C13_DIFF / exc_z)) <= exc_iso ||
-                        std::abs(m - (pmz + 2.0 * MASS_C13_DIFF / exc_z)) <= exc_iso ||
-                        std::abs(m - (pmz - MASS_H2O / exc_z)) <= exc_nl ||
-                        std::abs(m - (pmz - MASS_NH3 / exc_z)) <= exc_nl) {
-                        drop = true;
-                    }
-                    if (!drop && include_phospho_nl && std::abs(m - (pmz - MASS_H3PO4 / exc_z)) <= exc_nl) {
-                        drop = true;
-                    }
-                }
-                if (drop) continue;
-                cln_mz.push_back(m);
-                cln_int.push_back(fi);
-                if (static_cast<double>(fi) > max_i_raw) max_i_raw = static_cast<double>(fi);
+        for (int64_t g = 0; g < n_spectra; ++g) {
+            const int64_t a = spectrum[static_cast<size_t>(g)], b = spectrum[static_cast<size_t>(g) + 1];
+            bool any = false;
+            for (int64_t q = a; q < b; ++q) any = any || !rough.empty(q);
+            if (!any) continue;
+            const int32_t s = list[a].spec_idx;
+            int64_t begin = a, end = b;         // all queries of the spectrum, also those outside the range
+            while (begin > 0 && list[begin - 1].spec_idx == s) --begin;
+            while (end < queries.n && list[end].spec_idx == s) ++end;
+            traces.clear();
+            for (int64_t q = begin; q < end; ++q) add_precursor_traces(list[q].precursor_mz, list[q].charge, set.phospho_losses, set.fragment, traces);
+            if (!scorer.load(run, s, queries.claimed, traces)) continue;
+            const float minute = run.rt_min[static_cast<size_t>(s)];
+            int32_t survey = -1;
+            if (!ms1_rts.empty()) {
+                const auto next = std::lower_bound(ms1_rts.begin(), ms1_rts.end(), minute);
+                survey = static_cast<int32_t>(next - ms1_rts.begin());
+                if (next == ms1_rts.end() || (next != ms1_rts.begin() && minute - *(next - 1) <= *next - minute)) --survey;
             }
-            const int n_cln = static_cast<int>(cln_mz.size());
-            if (n_cln < 5 || max_i_raw <= 0.0) continue;
-
-            // Step 2: 100-Da window sqrt-intensity normalization (with soft floor against empty-bin noise inflation)
-            for (int b = 0; b < N_BINS; ++b) {
-                bin_pks[b].clear();
-                bin_max_sq[b] = 0.0;
-                bin_cnt_den[b] = 0;
-                bin_mean_w[b] = 0.5;
-            }
-            cln_y.resize(static_cast<size_t>(n_cln));
-            for (int i = 0; i < n_cln; ++i) {
-                double sq = std::sqrt(static_cast<double>(cln_int[static_cast<size_t>(i)]));
-                int b = detail::clamp_bin(cln_mz[static_cast<size_t>(i)] * (1.0 / BIN_W), N_BINS);
-                if (sq > bin_max_sq[b]) bin_max_sq[b] = sq;
-                bin_pks[b].push_back(i);
-            }
-            double sq_max = std::sqrt(max_i_raw);
-            double sq_floor = 0.15 * sq_max;
-            double bin_inv_denom[N_BINS];
-            for (int b = 0; b < N_BINS; ++b) bin_inv_denom[b] = 1.0 / std::max(bin_max_sq[b], sq_floor);
-
-            std::memset(pref_y, 0, sizeof(pref_y));
-            std::memset(pref_y2, 0, sizeof(pref_y2));
-            for (int i = 0; i < n_cln; ++i) {
-                double cm = cln_mz[static_cast<size_t>(i)];
-                int b = detail::clamp_bin(cm * (1.0 / BIN_W), N_BINS);
-                double yv = std::sqrt(static_cast<double>(cln_int[static_cast<size_t>(i)])) * bin_inv_denom[b];
-                cln_y[static_cast<size_t>(i)] = static_cast<float>(yv);
-                int c = detail::clamp_bin(cm, detail::DDA_IDX_SZ);
-                pref_y[c + 1] += yv;
-                pref_y2[c + 1] += yv * yv;
-            }
-            for (int c = 1; c <= detail::DDA_IDX_SZ; ++c) {
-                pref_y[c] += pref_y[c - 1];
-                pref_y2[c] += pref_y2[c - 1];
-            }
-            double mz_lo = cln_mz.front();
-            double mz_hi = cln_mz.back();
-            int c_act_lo = detail::clamp_bin(mz_lo - 2.0, detail::DDA_IDX_SZ);
-            int c_act_hi = detail::clamp_bin(mz_hi + 2.0, detail::DDA_IDX_SZ);
-            for (int c = c_act_lo; c <= c_act_hi; ++c) {
-                int w_lo = std::max(0, c - 75);
-                int w_hi = std::min(detail::DDA_IDX_SZ, c + 76);
-                double inv_span = 1.0 / static_cast<double>(std::max(1, w_hi - w_lo));
-                cell_y_avg[c] = (pref_y[w_hi] - pref_y[w_lo]) * inv_span;
-                cell_y2_avg[c] = (pref_y2[w_hi] - pref_y2[w_lo]) * inv_span;
-            }
-            detail::build_cell_index(cln_mz.data(), n_cln, cln_off);
-
-            // Step 3: Occupancy-bounded per-100-Da denoising (2*tol_b*K_b/100 <= 0.10)
-            cln_is_den.assign(static_cast<size_t>(n_cln), 0);
-            double inv_sq_max = 1.0 / sq_max;
-            for (int b = 0; b < N_BINS; ++b) {
-                auto& bp = bin_pks[b];
-                if (bp.empty()) continue;
-                double mb = (static_cast<double>(b) + 0.5) * BIN_W;
-                double tol_b = std::max(frag_tol_da, mb * frag_ppm_scale);
-                int k_cap = static_cast<int>(std::floor((0.10 * BIN_W) / std::max(1e-6, 2.0 * tol_b)));
-                if (k_cap < 4) k_cap = 4;
-                if (static_cast<int>(bp.size()) > k_cap) {
-                    std::nth_element(bp.begin(), bp.begin() + k_cap, bp.end(), [&](int a, int c_idx) {
-                        if (cln_int[static_cast<size_t>(a)] != cln_int[static_cast<size_t>(c_idx)]) {
-                            return cln_int[static_cast<size_t>(a)] > cln_int[static_cast<size_t>(c_idx)];
-                        }
-                        return a < c_idx;
-                    });
-                    bp.resize(static_cast<size_t>(k_cap));
+            for (int64_t q = a; q < b; ++q) {
+                scored.clear();
+                for (const RoughScores::Candidate* c = rough.begin(q); c != rough.end(q); ++c) {
+                    ScoredCandidate x;
+                    if (scorer.score(*c, list[q], x)) scored.push_back(x);
                 }
-                double sum_w = 0.0;
-                for (int idx : bp) {
-                    cln_is_den[static_cast<size_t>(idx)] = 1;
-                    sum_w += 0.5 + 0.5 * std::sqrt(static_cast<double>(cln_int[static_cast<size_t>(idx)])) * inv_sq_max;
+                auto& out = found[static_cast<size_t>(q - first)];
+                detail::report(run, db, scorer, list[q], rough.total(q), scored, top_k, out);
+                for (PsmHit& h : out) {
+                    h.query_idx = static_cast<int32_t>(q);
+                    h.rt_min = minute;
+                    if (survey < 0) continue;
+                    const double mono = (h.calc_mass / static_cast<double>(h.charge) + MASS_PROTON) * (1.0 + set.precursor_shift_ppm * 1e-6);
+                    detail::integrate_ms1_xic(run, ms1_indices, ms1_rts, survey, minute, mono, h.charge, h.calc_mass, std::max(10.0, set.precursor_tol_ppm),
+                                              h.ms1_iso_cos, h.ms1_ppm, h.ms1_log_int, h.ms1_apex_dt);
                 }
-                bin_cnt_den[b] = static_cast<int32_t>(bp.size());
-                bin_mean_w[b] = sum_w / static_cast<double>(bp.size());
-            }
-            den_mz.clear(); den_int.clear(); den_sq.clear();
-            double tic_den = 0.0;
-            for (int i = 0; i < n_cln; ++i) {
-                if (cln_is_den[static_cast<size_t>(i)]) {
-                    den_mz.push_back(cln_mz[static_cast<size_t>(i)]);
-                    den_int.push_back(cln_int[static_cast<size_t>(i)]);
-                    den_sq.push_back(std::sqrt(cln_int[static_cast<size_t>(i)]));
-                    tic_den += static_cast<double>(cln_int[static_cast<size_t>(i)]);
-                }
-            }
-            for (int b = 0; b < N_BINS; ++b) {
-                bin_rho[b] = (static_cast<double>(bin_cnt_den[b]) + 0.25) / BIN_W;
-                bin_log_base[b] = (!const_frag_tol) ? (-std::log(std::max(1e-30, 2.0 * frag_ppm_scale * bin_rho[b]))) : 0.0;
-                if (const_frag_tol) {
-                    double lam = 2.0 * frag_tol_da * bin_rho[b];
-                    double ph = std::clamp(-std::expm1(-std::min(lam, 50.0)), 1e-9, 0.999999);
-                    bin_info[b] = -std::log(ph);
-                    bin_miss_pen[b] = bin_info[b] * ph * bin_mean_w[b];
-                }
-            }
-            const int n_den = static_cast<int>(den_mz.size());
-            if (n_den < 4 || tic_den <= 0.0) continue;
-            const bool same_cln_den = (n_den == n_cln);
-            const int32_t* den_off_ptr = cln_off;
-            if (!same_cln_den) {
-                detail::build_cell_index(den_mz.data(), n_den, den_off);
-                den_off_ptr = den_off;
-            }
-
-            double inv_tic = 1.0 / tic_den;
-            double inv_sq_norm = 1.0 / std::sqrt(tic_den);
-            double inv_max_i = 1.0 / max_i_raw;
-            double mz_lo_chk = mz_lo - 1.0;
-            double mz_hi_chk = mz_hi + 1.0;
-
-            // Rank-0-exact L2-resident packed (y_q << 8 | w_q) upper-bound lookup table (1/128-Da bins)
-            const double max_tol_spec = std::max(frag_tol_da, mz_hi * frag_ppm_scale);
-            const bool use_tbl = (!tbl_wy.empty() && max_tol_spec <= 0.15 && mz_hi < 4090.0 && mz_lo >= 0.0);
-            double min_pk_var = 1e9;
-            double max_w_peak = 0.0;
-            double max_y_peak = 0.0;
-            double fmass_ub_term = use_frag_ll ? (0.35 * 2.5) : 0.0;
-            touched.clear();
-            if (use_tbl) {
-                uint16_t* tp = tbl_wy.data();
-                const double* cmz_p = cln_mz.data();
-                const float* ci_p = cln_int.data();
-                const float* cy_p = cln_y.data();
-                for (int i = 0; i < n_cln; ++i) {
-                    double m = cmz_p[i];
-                    double tol_i = std::max(frag_tol_da, m * frag_ppm_scale);
-                    double pad = tol_i * 1.002 + 0.001;
-                    double ml = std::max(0.0, m - pad);
-                    double mr = m + pad;
-                    if (ml * static_cast<double>(TBL_SCALE) >= static_cast<double>(TBL_BITS)) continue;
-                    int b_lo = detail::clamp_bin(std::floor(ml * static_cast<double>(TBL_SCALE)), TBL_BITS);
-                    int b_hi = detail::clamp_bin(std::floor(mr * static_cast<double>(TBL_SCALE)), TBL_BITS);
-                    uint8_t y_q = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::ceil(static_cast<double>(cy_p[i]) * Y_QUANT)), 1, 255));
-                    uint8_t w_q = 0U;
-                    if (cln_is_den[static_cast<size_t>(i)]) {
-                        int hb0 = detail::clamp_bin(ml * (1.0 / BIN_W), N_BINS);
-                        int hb1 = detail::clamp_bin(mr * (1.0 / BIN_W), N_BINS);
-                        double rho_min = std::min(bin_rho[hb0], bin_rho[hb1]);
-                        double tol_lo = std::max(frag_tol_da, ml * frag_ppm_scale);
-                        double lam_lo = 2.0 * tol_lo * rho_min;
-                        double ph_lo = std::clamp(-std::expm1(-std::min(lam_lo, 50.0)), 1e-9, 0.999999);
-                        double info_ub = -std::log(ph_lo) + 1e-3;
-                        double w_int = 0.5 + 0.5 * std::sqrt(static_cast<double>(ci_p[i])) * inv_sq_max;
-                        double vw = 0.30 * info_ub * w_int + fmass_ub_term;
-                        w_q = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::ceil(vw * W_QUANT)), 1, 255));
-                        double w_eff = static_cast<double>(w_q) * INV_W_QUANT;
-                        if (w_eff > max_w_peak) max_w_peak = w_eff;
-                    }
-                    double y_eff = static_cast<double>(y_q) * INV_Y_QUANT;
-                    if (y_eff > max_y_peak) max_y_peak = y_eff;
-                    for (int b = b_lo; b <= b_hi; ++b) {
-                        uint16_t cur = tp[b];
-                        uint8_t nw = std::max<uint8_t>(static_cast<uint8_t>(cur & 0xFFU), w_q);
-                        uint8_t ny = std::max<uint8_t>(static_cast<uint8_t>(cur >> 8), y_q);
-                        tp[b] = static_cast<uint16_t>((static_cast<uint16_t>(ny) << 8) | nw);
-                    }
-                    touched.push_back(Span{b_lo, b_hi});
-
-                    // Strict lower bound on per-ion XCorr variance for any ion landing near this peak
-                    int cl = std::clamp(static_cast<int>(ml), c_act_lo, c_act_hi);
-                    int ch = std::clamp(static_cast<int>(mr), c_act_lo, c_act_hi);
-                    for (int cc = cl; cc <= ch; ++cc) {
-                        double c_tol = std::max(frag_tol_da, std::max(static_cast<double>(cc), ml) * frag_ppm_scale);
-                        double c_tt = 2.0 * c_tol;
-                        int w_lo = std::max(0, cc - 75);
-                        int w_hi = std::min(detail::DDA_IDX_SZ, cc + 76);
-                        double span_w = static_cast<double>(std::max(1, w_hi - w_lo));
-                        double bg_c = (c_tt >= span_w) ? (pref_y[w_hi] - pref_y[w_lo]) : (c_tt * cell_y_avg[cc]);
-                        double m2_c = (c_tt >= span_w) ? (pref_y2[w_hi] - pref_y2[w_lo]) : (c_tt * cell_y2_avg[cc]);
-                        double vc = std::max(1e-6, m2_c - bg_c * bg_c);
-                        if (vc < min_pk_var) min_pk_var = vc;
-                    }
-                }
-                if (min_pk_var > 1e8) min_pk_var = 1e-6;
-                for (int b64 = 0; b64 < 64; ++b64) {
-                    int c0 = b64 * 64;
-                    int c1 = std::min(detail::DDA_IDX_SZ, c0 + 64);
-                    // Only bands strictly inside [mz_lo - 1, mz_hi + 1] are guaranteed to pass check_ion's range guard
-                    if (static_cast<double>(c0) < std::ceil(mz_lo) || static_cast<double>(c1 - 1) > std::floor(mz_hi)) {
-                        bin64_var_min[b64] = 0.0;
-                        continue;
-                    }
-                    double vm = 1e9;
-                    for (int cc = c0; cc < c1; ++cc) {
-                        double c_tol = std::max(frag_tol_da, static_cast<double>(cc) * frag_ppm_scale);
-                        double c_tt = 2.0 * c_tol;
-                        int w_lo = std::max(0, cc - 75);
-                        int w_hi = std::min(detail::DDA_IDX_SZ, cc + 76);
-                        double span_w = static_cast<double>(std::max(1, w_hi - w_lo));
-                        double bg_c = (c_tt >= span_w) ? (pref_y[w_hi] - pref_y[w_lo]) : (c_tt * cell_y_avg[cc]);
-                        double m2_c = (c_tt >= span_w) ? (pref_y2[w_hi] - pref_y2[w_lo]) : (c_tt * cell_y2_avg[cc]);
-                        double vc = std::max(1e-6, m2_c - bg_c * bg_c);
-                        if (vc < vm) vm = vc;
-                    }
-                    bin64_var_min[b64] = (vm > 1e8) ? 0.0 : vm;
-                }
-
-                // Prefix-sum of top-h denoised intensities for exact hyperscore intensity upper bound
-                den_int_sorted = den_int;
-                size_t k_sort = std::min<size_t>(64, den_int_sorted.size());
-                std::partial_sort(den_int_sorted.begin(), den_int_sorted.begin() + static_cast<std::ptrdiff_t>(k_sort),
-                                  den_int_sorted.end(), std::greater<float>());
-                log_top_int[0] = 0.0;
-                double acc_i = 0.0;
-                for (size_t h = 1; h <= 64; ++h) {
-                    if (h <= k_sort) acc_i += static_cast<double>(den_int_sorted[h - 1]);
-                    double eff_i = (h == 64 && den_int_sorted.size() > 64) ? tic_den : acc_i;
-                    log_top_int[h] = std::log(std::max(1e-12, 100.0 * eff_i * inv_max_i));
-                }
-
-                // Average per-ion null miss penalty / background for 0-hit / pruned null moments
-                double sum_mp = 0.0, sum_bg = 0.0, sum_var = 0.0;
-                int b_lo_act = detail::clamp_bin(mz_lo * (1.0 / BIN_W), N_BINS);
-                int b_hi_act = detail::clamp_bin(mz_hi * (1.0 / BIN_W), N_BINS);
-                int nb_act = 0;
-                for (int b = b_lo_act; b <= b_hi_act; ++b) {
-                    double mb = (static_cast<double>(b) + 0.5) * BIN_W;
-                    double tol_mid = std::max(frag_tol_da, mb * frag_ppm_scale);
-                    double lam_m = 2.0 * tol_mid * bin_rho[b];
-                    double ph_m = std::clamp(-std::expm1(-std::min(lam_m, 50.0)), 1e-9, 0.999999);
-                    sum_mp += (-std::log(ph_m)) * ph_m * bin_mean_w[b];
-                    int cc = std::clamp(static_cast<int>(mb), c_act_lo, c_act_hi);
-                    double bg_m = std::min(1.0, (2.0 * tol_mid) / 150.0) * (cell_y_avg[cc] * 150.0);
-                    double m2_m = std::min(1.0, (2.0 * tol_mid) / 150.0) * (cell_y2_avg[cc] * 150.0);
-                    sum_bg += bg_m;
-                    sum_var += std::max(1e-6, m2_m - bg_m * bg_m);
-                    ++nb_act;
-                }
-                double inv_nb = 1.0 / static_cast<double>(std::max(1, nb_act));
-                double mean_mp = sum_mp * inv_nb;
-                double mean_bg = sum_bg * inv_nb;
-                double mean_var = sum_var * inv_nb;
-                for (int L_i = 0; L_i < 64; ++L_i) {
-                    int n1 = std::max(0, 2 * (L_i - 2) + 1);
-                    int n2 = std::max(0, 4 * (L_i - 2) + 1);
-                    null_frag_z[0][L_i] = -0.30 * (n1 * mean_mp) - 0.35 * ((n1 * mean_bg) / std::sqrt(std::max(1.0, n1 * mean_var)));
-                    double s_bg2 = (n1 + 0.75 * (n2 - n1)) * mean_bg;
-                    double s_v2 = std::max(1.0, (n1 + 0.5625 * (n2 - n1)) * mean_var);
-                    null_frag_z[1][L_i] = -0.30 * (n2 * mean_mp) - 0.35 * (s_bg2 / std::sqrt(s_v2));
-                }
-            }
-
-            cands.clear();
-            s1_cands.clear();
-            s1_low.clear();
-            double sum_s = 0.0;
-            double sum_s2 = 0.0;
-            int64_t n_eval = 0;
-
-            double corr_pmz = pmz / (1.0 + pre_shift_ppm * 1e-6);
-            const uint16_t* tp_ro = tbl_wy.data();
-
-            // Exact candidate scorer (identical math to reference search_dda, using precomputed per-spectrum tables)
-            auto score_cand_exact = [&](int64_t pi, int z, int iso, double iso_prior) {
-                const auto& pf = db.peptidoforms[static_cast<size_t>(pi)];
-                const char* seq_p = has_pffast ? (pf_chars + ff_data[pi].seq_off) : db.seq_view(pf.seq_idx).data();
-                const size_t L = has_pffast ? static_cast<size_t>(ff_data[pi].seq_len) : db.seq_view(pf.seq_idx).size();
-                if (L < 3) return;
-
-                double calc_m = pf.neutral_mass;
-                double dz = static_cast<double>(z);
-                double calc_mz = (calc_m + static_cast<double>(iso) * MASS_C13_DIFF) / dz + MASS_PROTON;
-                double pre_da = (corr_pmz - calc_mz) * dz;
-                double pre_ppm = 1e6 * (corr_pmz - calc_mz) / calc_mz;
-                double ll_pre = 0.0;
-                if (use_pre_ll) {
-                    double pz = pre_ppm * inv_pre_sig_eff;
-                    ll_pre = -2.5 * std::log1p(0.25 * pz * pz);
-                }
-
-                b_mass.resize(L);
-                double acc = static_nterm_mass;
-                uint8_t phos_st_prefix[128];
-                uint8_t phos_st_cnt = 0;
-                for (size_t k = 0; k < L; ++k) {
-                    char ch = seq_p[k];
-                    acc += aa[static_cast<unsigned char>(ch)];
-                    for (uint8_t m = 0; m < pf.n_mods; ++m) {
-                        if (pf.mod_pos[m] == static_cast<int8_t>(k)) {
-                            acc += vm_mass[pf.mod_type[m]];
-                            if (pf.mod_type[m] == 2 && (ch == 'S' || ch == 'T')) ++phos_st_cnt;
-                        }
-                    }
-                    b_mass[k] = acc;
-                    if (k < 128) phos_st_prefix[k] = phos_st_cnt;
-                }
-                double total_res = acc + static_cterm_mass;
-
-                int n_b = 0, n_y = 0, n_b2 = 0, n_y2 = 0, n_theo = 0;
-                double matched_i = 0.0;
-                double matched_sq_i = 0.0;
-                double pll = 0.0;
-                double xc = 0.0;
-                double xc_var = 0.0;
-                double rms_sum = 0.0;
-                double fmass_ll = 0.0;
-                int rms_cnt = 0;
-                int cur_b_run = 0, sum_b_run = 0, max_run = 0;
-                int cur_y_run = 0, sum_y_run = 0;
-
-                const double* cmz_p = cln_mz.data();
-                const float* cy_p = cln_y.data();
-                const double* dmz_p = den_mz.data();
-                const float* di_p = den_int.data();
-                const float* dsq_p = den_sq.data();
-
-                auto check_ion = [&](double theo_mz, bool is_b, int fz, bool count_primary) {
-                    if (theo_mz < mz_lo_chk || theo_mz > mz_hi_chk) return;
-                    double shifted = theo_mz * sh_scale + frag_shift_da;
-                    double tol = std::max(frag_tol_da, shifted * frag_ppm_scale);
-
-                    int cc = std::clamp(detail::clamp_bin(shifted, detail::DDA_IDX_SZ), c_act_lo, c_act_hi);
-                    double two_tol = 2.0 * tol;
-                    int w_lo = std::max(0, cc - 75);
-                    int w_hi = std::min(detail::DDA_IDX_SZ, cc + 76);
-                    double bg, m2;
-                    if (two_tol >= static_cast<double>(w_hi - w_lo)) {
-                        bg = pref_y[w_hi] - pref_y[w_lo];
-                        m2 = pref_y2[w_hi] - pref_y2[w_lo];
-                    } else {
-                        bg = two_tol * cell_y_avg[cc];
-                        m2 = two_tol * cell_y2_avg[cc];
-                    }
-
-                    bool may_hit = true;
-                    if (use_tbl && shifted >= 0.0 && shifted < 4096.0) {
-                        int slot = static_cast<int>(shifted * static_cast<double>(TBL_SCALE));
-                        may_hit = (tp_ro[slot] != 0U);
-                    }
-
-                    int pk_c = -1;
-                    int pk = -1;
-                    if (may_hit) {
-                        if (same_cln_den && static_cast<int>((shifted - tol) * (1.0 / BIN_W)) == static_cast<int>((shifted + tol) * (1.0 / BIN_W))) {
-                            pk_c = detail::find_best_indexed(cmz_p, cy_p, cln_off, shifted, tol);
-                            pk = pk_c;
-                        } else {
-                            pk_c = detail::find_best_indexed(cmz_p, cy_p, cln_off, shifted, tol);
-                            pk = detail::find_best_indexed(dmz_p, di_p, den_off_ptr, shifted, tol);
-                        }
-                    }
-
-                    double y_obs = (pk_c >= 0) ? static_cast<double>(cy_p[pk_c]) : 0.0;
-                    double ion_w = (fz == 1) ? 1.0 : 0.75;
-                    xc += ion_w * (y_obs - bg);
-                    xc_var += ion_w * ion_w * std::max(1e-6, m2 - bg * bg);
-
-                    int b = detail::clamp_bin(shifted * (1.0 / BIN_W), N_BINS);
-                    double info, miss_pen;
-                    if (const_frag_tol) {
-                        info = bin_info[b];
-                        miss_pen = bin_miss_pen[b];
-                    } else {
-                        double lam = two_tol * bin_rho[b];
-                        if (lam > 1e-8 && lam < 0.02 && shifted * frag_ppm_scale >= frag_tol_da && shifted >= 10.0 && shifted < 4096.0) {
-                            int ci_s = static_cast<int>(shifted);
-                            double d = (shifted - static_cast<double>(ci_s)) * inv_cell_tbl[static_cast<size_t>(ci_s)];
-                            double log_sh = log_cell_tbl[static_cast<size_t>(ci_s)] + d * (1.0 - 0.5 * d);
-                            double ph = lam * (1.0 - lam * (0.5 - lam * 0.16666666666666666));
-                            info = bin_log_base[b] - log_sh + lam * (0.5 + lam * 0.041666666666666664);
-                            miss_pen = info * ph * bin_mean_w[b];
-                        } else {
-                            double ph = std::clamp(-std::expm1(-std::min(lam, 50.0)), 1e-9, 0.999999);
-                            info = -std::log(ph);
-                            miss_pen = info * ph * bin_mean_w[b];
-                        }
-                    }
-                    ++n_theo;
-
-                    if (pk >= 0) {
-                        double inten = static_cast<double>(di_p[pk]);
-                        double sq_i = static_cast<double>(dsq_p[pk]);
-                        double w_int = 0.5 + 0.5 * (sq_i * inv_sq_max);
-                        pll += info * w_int - miss_pen;
-                        matched_i += inten;
-                        matched_sq_i += sq_i;
-                        double dm_da = dmz_p[pk] - shifted;
-                        double norm_e = dm_da / tol;
-                        rms_sum += norm_e * norm_e;
-                        ++rms_cnt;
-                        if (use_frag_ll) {
-                            double fsig = std::max(frag_sigma_da, shifted * frag_sigma_ppm * 1e-6);
-                            fsig = std::max(fsig, 0.1 * tol);
-                            double fz_e = dm_da / fsig;
-                            double bf = std::log((SQRT_2_OVER_PI * tol) / fsig) - 2.5 * std::log1p(0.25 * fz_e * fz_e);
-                            fmass_ll += std::clamp(bf, -2.5, 2.5);
-                        }
-                        if (count_primary) {
-                            if (fz == 1) {
-                                if (is_b) {
-                                    ++n_b; ++cur_b_run;
-                                    if (cur_b_run >= 2) ++sum_b_run;
-                                    if (cur_b_run > max_run) max_run = cur_b_run;
-                                } else {
-                                    ++n_y; ++cur_y_run;
-                                    if (cur_y_run >= 2) ++sum_y_run;
-                                    if (cur_y_run > max_run) max_run = cur_y_run;
-                                }
-                            } else {
-                                if (is_b) ++n_b2; else ++n_y2;
-                            }
-                        }
-                    } else {
-                        pll -= miss_pen;
-                        if (count_primary && fz == 1) {
-                            if (is_b) cur_b_run = 0; else cur_y_run = 0;
-                        }
-                    }
-                };
-
-                int max_fz = (z >= 3) ? 2 : 1;
-                for (int fz = 1; fz <= max_fz; ++fz) {
-                    double inv_fz = 1.0 / static_cast<double>(fz);
-                    cur_b_run = 0;
-                    for (size_t k = 1; k + 1 < L; ++k) {
-                        double bm = b_mass[k];
-                        check_ion((bm + fz * MASS_PROTON) * inv_fz, true, fz, true);
-                        if (include_phospho_nl && fz == 1 && k < 128 && phos_st_prefix[k] > 0) {
-                            check_ion((bm - MASS_H3PO4 + MASS_PROTON), true, 1, false);
-                        }
-                    }
-                    cur_y_run = 0;
-                    for (size_t k = 1; k + 1 < L; ++k) {
-                        size_t cut = L - 1 - k;
-                        double ym = (total_res - b_mass[cut - 1]) + MASS_H2O;
-                        check_ion((ym + fz * MASS_PROTON) * inv_fz, false, fz, true);
-                        if (include_phospho_nl && fz == 1 && cut - 1 < 128 && (phos_st_cnt > phos_st_prefix[cut - 1])) {
-                            check_ion((ym - MASS_H3PO4 + MASS_PROTON), false, 1, false);
-                        }
-                    }
-                }
-                {
-                    double y1 = aa[static_cast<unsigned char>(seq_p[L - 1])] + static_cterm_mass + MASS_H2O + MASS_PROTON;
-                    check_ion(y1, false, 1, false);
-                }
-
-                int nb_tot = n_b + n_b2;
-                int ny_tot = n_y + n_y2;
-                int n_tot_hit = nb_tot + ny_tot;
-                double hs = 0.0;
-                if (n_tot_hit > 0) {
-                    double scaled_i = std::max(1e-12, (matched_i * inv_max_i) * 100.0);
-                    double lg_b = (nb_tot < 128) ? lgamma_tbl[static_cast<size_t>(nb_tot)] : std::lgamma(static_cast<double>(nb_tot) + 1.0);
-                    double lg_y = (ny_tot < 128) ? lgamma_tbl[static_cast<size_t>(ny_tot)] : std::lgamma(static_cast<double>(ny_tot) + 1.0);
-                    hs = lg_b + lg_y + std::log(scaled_i);
-                }
-                double xcorr_llr = 0.0;
-                if (xc > 0.0) {
-                    double v = std::max(1e-6, xc_var);
-                    double u = xc / v;
-                    double hu = (u < 1e-4) ? (0.5 * u * u) : ((1.0 + u) * std::log1p(u) - u);
-                    xcorr_llr = v * hu;
-                } else if (xc < 0.0) {
-                    double v = std::max(1.0, xc_var);
-                    xcorr_llr = xc / std::sqrt(v);
-                }
-                double comb = 0.50 * hs + 0.30 * pll + 0.35 * xcorr_llr + 0.35 * fmass_ll + ll_pre + iso_prior;
-                sum_s += comb;
-                sum_s2 += comb * comb;
-                ++n_eval;
-
-                if (n_tot_hit >= 2 || pll > 2.0 || xcorr_llr > 4.0) {
-                    CandScore cs{};
-                    cs.pf_idx = static_cast<int32_t>(pi);
-                    cs.charge = static_cast<int8_t>(z);
-                    cs.iso_err = static_cast<int8_t>(iso);
-                    cs.hyperscore = hs;
-                    cs.poisson_ll = pll;
-                    cs.xcorr = xc;
-                    cs.xcorr_z = xcorr_llr;
-                    cs.nl_xcorr = 0.0;
-                    cs.matched_int_frac = std::min(1.0, matched_i * inv_tic);
-                    cs.sqrt_cosine = std::min(1.0, matched_sq_i * inv_sq_norm / std::sqrt(static_cast<double>(std::max(1, n_theo))));
-                    cs.series_cont = static_cast<double>(sum_b_run + sum_y_run) / static_cast<double>(std::max<size_t>(1, 2 * (L - 2)));
-                    cs.max_run = static_cast<double>(max_run);
-                    cs.n_b = static_cast<double>(n_b);
-                    cs.n_y = static_cast<double>(n_y);
-                    cs.n_b2 = static_cast<double>(n_b2);
-                    cs.n_y2 = static_cast<double>(n_y2);
-                    cs.n_theo = static_cast<double>(n_theo);
-                    cs.frag_rms_err = (rms_cnt > 0) ? std::sqrt(rms_sum / static_cast<double>(rms_cnt)) : 1.0;
-                    cs.frag_mass_ll = fmass_ll;
-                    cs.pre_da = pre_da;
-                    cs.pre_ppm = pre_ppm;
-                    cs.comb = comb;
-                    cands.push_back(cs);
-                }
-            };
-
-            auto accum_moment = [&](double val) {
-                sum_s += val;
-                sum_s2 += val * val;
-                ++n_eval;
-            };
-
-            for (int z = z_lo; z <= z_hi; ++z) {
-                double dz = static_cast<double>(z);
-                double obs_neutral_0 = (corr_pmz - MASS_PROTON) * dz;
-                double inv_z_corr_ppm = 1e6 / (dz * corr_pmz);
-                const int z_cls = (z >= 3) ? 1 : 0;
-                const double ion_w2_lb = (z >= 3) ? 0.5625 : 1.0;
-                double mass_tol = std::max(0.002, (pmz * pre_tol_ppm * 1e-6) * dz);
-                for (int iso = min_iso_err; iso <= max_iso_err; ++iso) {
-                    double target_neutral = obs_neutral_0 - static_cast<double>(iso) * MASS_C13_DIFF;
-                    if (target_neutral < 400.0) continue;
-                    double iso_prior = 0.0;
-                    if (iso >= -1 && iso <= 2) iso_prior = iso_log_prior[static_cast<size_t>(iso + 1)];
-                    double m_lo = target_neutral - mass_tol;
-                    double m_hi = target_neutral + mass_tol;
-                    int64_t s_lo = 0, s_hi = n_pf;
-                    if (has_mbin) {
-                        int64_t bl = static_cast<int64_t>(std::floor(m_lo)) - DigestDB::MASS_BIN_LO;
-                        int64_t bh = static_cast<int64_t>(std::floor(m_hi)) - DigestDB::MASS_BIN_LO + 1;
-                        bl = std::clamp<int64_t>(bl, 0, n_mbins);
-                        bh = std::clamp<int64_t>(bh, 0, n_mbins);
-                        s_lo = db.mass_bin_off[static_cast<size_t>(bl)];
-                        s_hi = db.mass_bin_off[static_cast<size_t>(bh)];
-                    }
-                    int64_t p_l = std::lower_bound(sm_data + s_lo, sm_data + s_hi, m_lo) - sm_data;
-                    int64_t p_r = std::upper_bound(sm_data + p_l, sm_data + s_hi, m_hi) - sm_data;
-                    if (p_l >= p_r) continue;
-
-                    if (!use_tbl) {
-                        for (int64_t pi = p_l; pi < p_r; ++pi) {
-                            score_cand_exact(pi, z, iso, iso_prior);
-                        }
-                        continue;
-                    }
-
-                    // Stage 1: rank-0-exact packed uint16_t upper-bound scan over contiguous sorted-mass sequences
-                    const bool check_z2 = (z >= 3);
-                    for (int64_t pi = p_l; pi < p_r; ++pi) {
-                        double calc_m = sm_data[pi];
-                        const PfFast& ff = ff_data[pi];
-                        const size_t L = static_cast<size_t>(ff.seq_len);
-                        if (L < 3) continue;
-                        if (calc_m >= 3800.0 || L >= 120 || (include_phospho_nl && ff.n_phos_st > 0)) {
-                            score_cand_exact(pi, z, iso, iso_prior);
-                            continue;
-                        }
-                        const char* sp = pf_chars + ff.seq_off;
-                        uint32_t ty = static_cast<uint32_t>(calc_m * sh_fp_scale + y_fp_off);
-                        const size_t Lm1 = L - 1;
-                        const uint8_t nm = ff.n_mods;
-                        const size_t mp0 = (nm >= 1) ? static_cast<size_t>(ff.mod_pos[0]) : 999U;
-                        const uint32_t dm0 = (nm >= 1) ? mod_fp[ff.mod_type[0]] : 0U;
-                        const size_t mp1 = (nm >= 2) ? static_cast<size_t>(ff.mod_pos[1]) : 999U;
-                        const uint32_t dm1 = (nm >= 2) ? mod_fp[ff.mod_type[1]] : 0U;
-
-                        uint32_t acc = nterm_fp + aa_fp[static_cast<unsigned char>(sp[0])];
-                        if (nm > 0) {
-                            if (mp0 == 0U) acc += dm0;
-                            if (mp1 == 0U) acc += dm1;
-                        }
-                        uint32_t v0 = tp_ro[(ty - acc) >> TBL_SHIFT];
-                        uint32_t sw = v0 & 0xFFU;
-                        uint32_t sy = v0 >> 8;
-                        uint32_t hb = 0U;
-                        uint32_t hy = (sw != 0U) ? 1U : 0U;
-                        uint32_t h_cln = (v0 != 0U) ? 1U : 0U;
-
-                        if (!check_z2) {
-                            if (nm == 0) {
-                                for (size_t k = 1; k + 1 < Lm1; ++k) {
-                                    acc += aa_fp[static_cast<unsigned char>(sp[k])];
-                                    uint32_t vb = tp_ro[(acc + h_fp) >> TBL_SHIFT];
-                                    uint32_t vy = tp_ro[(ty - acc) >> TBL_SHIFT];
-                                    uint32_t wb = vb & 0xFFU, wy = vy & 0xFFU;
-                                    sw += wb + wy;
-                                    sy += (vb >> 8) + (vy >> 8);
-                                    hb += (wb != 0U);
-                                    hy += (wy != 0U);
-                                    h_cln += (vb != 0U) + (vy != 0U);
-                                }
-                            } else {
-                                for (size_t k = 1; k + 1 < Lm1; ++k) {
-                                    acc += aa_fp[static_cast<unsigned char>(sp[k])];
-                                    if (k == mp0) acc += dm0;
-                                    if (k == mp1) acc += dm1;
-                                    uint32_t vb = tp_ro[(acc + h_fp) >> TBL_SHIFT];
-                                    uint32_t vy = tp_ro[(ty - acc) >> TBL_SHIFT];
-                                    uint32_t wb = vb & 0xFFU, wy = vy & 0xFFU;
-                                    sw += wb + wy;
-                                    sy += (vb >> 8) + (vy >> 8);
-                                    hb += (wb != 0U);
-                                    hy += (wy != 0U);
-                                    h_cln += (vb != 0U) + (vy != 0U);
-                                }
-                            }
-                            acc += aa_fp[static_cast<unsigned char>(sp[L - 2])];
-                            if (nm > 0) {
-                                if (mp0 == L - 2) acc += dm0;
-                                if (mp1 == L - 2) acc += dm1;
-                            }
-                            uint32_t vbl = tp_ro[(acc + h_fp) >> TBL_SHIFT];
-                            uint32_t wbl = vbl & 0xFFU;
-                            sw += wbl;
-                            sy += (vbl >> 8);
-                            hb += (wbl != 0U);
-                            h_cln += (vbl != 0U);
-                        } else {
-                            uint32_t ty2 = static_cast<uint32_t>(calc_m * sh_fp_scale + y2_fp_off);
-                            uint32_t v02 = tp_ro[(ty2 - acc) >> (TBL_SHIFT + 1)];
-                            uint32_t w02 = v02 & 0xFFU;
-                            sw += w02;
-                            sy += (((v02 >> 8) * 3U + 3U) >> 2);
-                            hy += (w02 != 0U);
-                            h_cln += (v02 != 0U);
-                            if (nm == 0) {
-                                for (size_t k = 1; k + 1 < Lm1; ++k) {
-                                    acc += aa_fp[static_cast<unsigned char>(sp[k])];
-                                    uint32_t vb1 = tp_ro[(acc + h_fp) >> TBL_SHIFT];
-                                    uint32_t vy1 = tp_ro[(ty - acc) >> TBL_SHIFT];
-                                    uint32_t vb2 = tp_ro[(acc + h2_fp) >> (TBL_SHIFT + 1)];
-                                    uint32_t vy2 = tp_ro[(ty2 - acc) >> (TBL_SHIFT + 1)];
-                                    uint32_t wb1 = vb1 & 0xFFU, wy1 = vy1 & 0xFFU, wb2 = vb2 & 0xFFU, wy2 = vy2 & 0xFFU;
-                                    sw += wb1 + wy1 + wb2 + wy2;
-                                    sy += (vb1 >> 8) + (vy1 >> 8) + ((((vb2 >> 8) * 3U + 3U) >> 2) + (((vy2 >> 8) * 3U + 3U) >> 2));
-                                    hb += (wb1 != 0U) + (wb2 != 0U);
-                                    hy += (wy1 != 0U) + (wy2 != 0U);
-                                    h_cln += (vb1 != 0U) + (vy1 != 0U) + (vb2 != 0U) + (vy2 != 0U);
-                                }
-                            } else {
-                                for (size_t k = 1; k + 1 < Lm1; ++k) {
-                                    acc += aa_fp[static_cast<unsigned char>(sp[k])];
-                                    if (k == mp0) acc += dm0;
-                                    if (k == mp1) acc += dm1;
-                                    uint32_t vb1 = tp_ro[(acc + h_fp) >> TBL_SHIFT];
-                                    uint32_t vy1 = tp_ro[(ty - acc) >> TBL_SHIFT];
-                                    uint32_t vb2 = tp_ro[(acc + h2_fp) >> (TBL_SHIFT + 1)];
-                                    uint32_t vy2 = tp_ro[(ty2 - acc) >> (TBL_SHIFT + 1)];
-                                    uint32_t wb1 = vb1 & 0xFFU, wy1 = vy1 & 0xFFU, wb2 = vb2 & 0xFFU, wy2 = vy2 & 0xFFU;
-                                    sw += wb1 + wy1 + wb2 + wy2;
-                                    sy += (vb1 >> 8) + (vy1 >> 8) + ((((vb2 >> 8) * 3U + 3U) >> 2) + (((vy2 >> 8) * 3U + 3U) >> 2));
-                                    hb += (wb1 != 0U) + (wb2 != 0U);
-                                    hy += (wy1 != 0U) + (wy2 != 0U);
-                                    h_cln += (vb1 != 0U) + (vy1 != 0U) + (vb2 != 0U) + (vy2 != 0U);
-                                }
-                            }
-                            acc += aa_fp[static_cast<unsigned char>(sp[L - 2])];
-                            if (nm > 0) {
-                                if (mp0 == L - 2) acc += dm0;
-                                if (mp1 == L - 2) acc += dm1;
-                            }
-                            uint32_t vb1 = tp_ro[(acc + h_fp) >> TBL_SHIFT];
-                            uint32_t vb2 = tp_ro[(acc + h2_fp) >> (TBL_SHIFT + 1)];
-                            uint32_t wb1 = vb1 & 0xFFU, wb2 = vb2 & 0xFFU;
-                            sw += wb1 + wb2;
-                            sy += (vb1 >> 8) + (((vb2 >> 8) * 3U + 3U) >> 2);
-                            hb += (wb1 != 0U) + (wb2 != 0U);
-                            h_cln += (vb1 != 0U) + (vb2 != 0U);
-                        }
-                        uint32_t vy_last = tp_ro[(aa_fp[static_cast<unsigned char>(sp[L - 1])] + h2o_h_fp) >> TBL_SHIFT];
-                        if (vy_last != 0U) {
-                            sw += (vy_last & 0xFFU);
-                            sy += (vy_last >> 8);
-                            ++h_cln;
-                        }
-
-                        double ll_pre_a = 0.0;
-                        double ll_pre_ub = 0.0;
-                        if (use_pre_ll) {
-                            double ap_ppm = std::abs((target_neutral - calc_m) * inv_z_corr_ppm);
-                            double pz = ap_ppm * inv_pre_sig_eff;
-                            ll_pre_a = (pz < PRE_LUT_MAX) ? ll_pre_lut[static_cast<size_t>(pz * PRE_LUT_SCALE + 0.5)]
-                                                          : (-2.5 * std::log1p(0.25 * pz * pz));
-                            double pz_lo = std::max(0.0, (ap_ppm - 0.1) * inv_pre_sig_eff);
-                            size_t li_lo = (pz_lo < PRE_LUT_MAX) ? static_cast<size_t>(pz_lo * PRE_LUT_SCALE) : (PRE_LUT_N - 1);
-                            ll_pre_ub = (pz_lo < PRE_LUT_MAX) ? ll_pre_lut[li_lo] : (-2.5 * std::log1p(0.25 * pz_lo * pz_lo));
-                        }
-                        size_t Li = (L < 64) ? L : 63;
-                        if (h_cln == 0U) {
-                            accum_moment(null_frag_z[z_cls][Li] + ll_pre_a + iso_prior);
-                            continue;
-                        }
-                        uint32_t h_prim = hb + hy;
-                        if (h_prim <= 1U && h_cln <= 2U) {
-                            double pf_l = static_cast<double>(sw) * INV_W_QUANT;
-                            double xc_l = static_cast<double>(sy) * INV_Y_QUANT;
-                            double hs_l = (h_prim > 0U) ? (0.50 * log_top_int[1]) : 0.0;
-                            double ap_l = 0.45 * (hs_l + pf_l + xc_l) + null_frag_z[z_cls][Li] + ll_pre_a + iso_prior;
-                            accum_moment(ap_l);
-                            s1_low.push_back(LowCand{
-                                static_cast<int32_t>(pi), static_cast<float>(ap_l),
-                                static_cast<uint16_t>(sw), static_cast<uint16_t>(sy),
-                                static_cast<int8_t>(z), static_cast<int8_t>(iso),
-                                static_cast<uint8_t>(h_prim), static_cast<uint8_t>(h_cln)
-                            });
-                            continue;
-                        }
-                        size_t hbi = (hb < 128U) ? hb : 127U;
-                        size_t hyi = (hy < 128U) ? hy : 127U;
-                        size_t hti = (h_prim < 64U) ? h_prim : 64U;
-                        double hs_ub = 0.50 * (lgamma_tbl[hbi] + lgamma_tbl[hyi] + log_top_int[hti]);
-                        double pf_ub = static_cast<double>(sw) * INV_W_QUANT;
-                        double xc_sum_ub = static_cast<double>(sy) * INV_Y_QUANT;
-                        double v_lb = std::max(1e-6, ion_w2_lb * static_cast<double>(h_cln) * min_pk_var);
-                        double u_ub = xc_sum_ub / v_lb;
-                        double xc_ub = 0.35 * v_lb * ((1.0 + u_ub) * detail::fast_log_ub(1.0 + u_ub) - u_ub);
-                        double ub = hs_ub + pf_ub + xc_ub + ll_pre_ub + iso_prior + 1e-4;
-                        double approx = hs_ub + 0.70 * pf_ub + 0.85 * xc_sum_ub + null_frag_z[z_cls][Li] + ll_pre_a + iso_prior;
-                        s1_cands.push_back(Stage1Cand{static_cast<int32_t>(pi), static_cast<float>(ub), static_cast<float>(approx),
-                                                      static_cast<int8_t>(z), static_cast<int8_t>(iso)});
-                    }
-                }
-            }
-
-            // Stage 2: score top-K0 by approx score first, then exact branch-and-bound with bin64 variance tightening
-            const size_t min_need = std::max<size_t>(16, static_cast<size_t>(top_k_per_spec) + 1);
-            auto compute_cut = [&]() -> double {
-                if (cands.size() < min_need) return -std::numeric_limits<double>::infinity();
-                std::nth_element(cands.begin(), cands.begin() + static_cast<std::ptrdiff_t>(min_need - 1), cands.end(),
-                                 [](const CandScore& a, const CandScore& b) { return a.comb > b.comb; });
-                double c_cut = cands[min_need - 1].comb;
-                int32_t seen_s[32];
-                int n_seen = 0;
-                int need_d = std::min(top_k_per_spec, 32);
-                for (size_t j = 0; j < min_need && n_seen < need_d; ++j) {
-                    int32_t sj = db.peptidoforms[static_cast<size_t>(cands[j].pf_idx)].seq_idx;
-                    bool dup = false;
-                    for (int q = 0; q < n_seen; ++q) { if (seen_s[q] == sj) { dup = true; break; } }
-                    if (!dup) seen_s[n_seen++] = sj;
-                }
-                return (n_seen >= need_d) ? c_cut : -std::numeric_limits<double>::infinity();
-            };
-
-            auto compute_tight_ub = [&](int32_t pi, int z, int iso, double ip) -> double {
-                const PfFast& ff = ff_data[pi];
-                const size_t L = static_cast<size_t>(ff.seq_len);
-                const char* sp = pf_chars + ff.seq_off;
-                double calc_m = sm_data[pi];
-                double dz = static_cast<double>(z);
-                uint32_t ty = static_cast<uint32_t>(calc_m * sh_fp_scale + y_fp_off);
-                const uint8_t nm = ff.n_mods;
-                const size_t mp0 = (nm >= 1) ? static_cast<size_t>(ff.mod_pos[0]) : 999U;
-                const uint32_t dm0 = (nm >= 1) ? mod_fp[ff.mod_type[0]] : 0U;
-                const size_t mp1 = (nm >= 2) ? static_cast<size_t>(ff.mod_pos[1]) : 999U;
-                const uint32_t dm1 = (nm >= 2) ? mod_fp[ff.mod_type[1]] : 0U;
-                uint32_t acc = nterm_fp + aa_fp[static_cast<unsigned char>(sp[0])];
-                if (nm > 0) { if (mp0 == 0U) acc += dm0; if (mp1 == 0U) acc += dm1; }
-                uint32_t v0 = tp_ro[(ty - acc) >> TBL_SHIFT];
-                uint32_t sw = v0 & 0xFFU, sy = v0 >> 8, hb = 0U, hy = (sw != 0U) ? 1U : 0U, h_cln = (v0 != 0U) ? 1U : 0U;
-                double v_sum = bin64_var_min[(ty - acc) >> 25];
-                const bool cz2 = (z >= 3);
-                uint32_t ty2 = cz2 ? static_cast<uint32_t>(calc_m * sh_fp_scale + y2_fp_off) : 0U;
-                if (cz2) {
-                    uint32_t v02 = tp_ro[(ty2 - acc) >> (TBL_SHIFT + 1)];
-                    sw += v02 & 0xFFU; sy += ((v02 >> 8) * 3U + 3U) >> 2; hy += ((v02 & 0xFFU) != 0U); h_cln += (v02 != 0U);
-                    v_sum += 0.5625 * bin64_var_min[(ty2 - acc) >> 26];
-                }
-                for (size_t k = 1; k + 1 < L - 1; ++k) {
-                    acc += aa_fp[static_cast<unsigned char>(sp[k])];
-                    if (nm > 0) { if (k == mp0) acc += dm0; if (k == mp1) acc += dm1; }
-                    uint32_t ab = acc + h_fp, ay = ty - acc;
-                    uint32_t vb = tp_ro[ab >> TBL_SHIFT], vy = tp_ro[ay >> TBL_SHIFT];
-                    sw += (vb & 0xFFU) + (vy & 0xFFU);
-                    sy += (vb >> 8) + (vy >> 8);
-                    hb += ((vb & 0xFFU) != 0U); hy += ((vy & 0xFFU) != 0U);
-                    h_cln += (vb != 0U) + (vy != 0U);
-                    v_sum += bin64_var_min[ab >> 25] + bin64_var_min[ay >> 25];
-                    if (cz2) {
-                        uint32_t ab2 = acc + h2_fp, ay2 = ty2 - acc;
-                        uint32_t vb2 = tp_ro[ab2 >> (TBL_SHIFT + 1)], vy2 = tp_ro[ay2 >> (TBL_SHIFT + 1)];
-                        sw += (vb2 & 0xFFU) + (vy2 & 0xFFU);
-                        sy += (((vb2 >> 8) * 3U + 3U) >> 2) + (((vy2 >> 8) * 3U + 3U) >> 2);
-                        hb += ((vb2 & 0xFFU) != 0U); hy += ((vy2 & 0xFFU) != 0U);
-                        h_cln += (vb2 != 0U) + (vy2 != 0U);
-                        v_sum += 0.5625 * (bin64_var_min[ab2 >> 26] + bin64_var_min[ay2 >> 26]);
-                    }
-                }
-                acc += aa_fp[static_cast<unsigned char>(sp[L - 2])];
-                if (nm > 0) { if (L - 2 == mp0) acc += dm0; if (L - 2 == mp1) acc += dm1; }
-                uint32_t ab = acc + h_fp;
-                uint32_t vb = tp_ro[ab >> TBL_SHIFT];
-                sw += vb & 0xFFU; sy += vb >> 8; hb += ((vb & 0xFFU) != 0U); h_cln += (vb != 0U);
-                v_sum += bin64_var_min[ab >> 25];
-                if (cz2) {
-                    uint32_t ab2 = acc + h2_fp;
-                    uint32_t vb2 = tp_ro[ab2 >> (TBL_SHIFT + 1)];
-                    sw += vb2 & 0xFFU; sy += ((vb2 >> 8) * 3U + 3U) >> 2; hb += ((vb2 & 0xFFU) != 0U); h_cln += (vb2 != 0U);
-                    v_sum += 0.5625 * bin64_var_min[ab2 >> 26];
-                }
-                uint32_t ay1 = aa_fp[static_cast<unsigned char>(sp[L - 1])] + h2o_h_fp;
-                uint32_t vy1 = tp_ro[ay1 >> TBL_SHIFT];
-                if (vy1 != 0U) { sw += vy1 & 0xFFU; sy += vy1 >> 8; ++h_cln; }
-                v_sum += bin64_var_min[ay1 >> 25];
-                double v_lb = std::max(v_sum, (cz2 ? 0.5625 : 1.0) * static_cast<double>(h_cln) * min_pk_var);
-                v_lb = std::max(1e-6, v_lb);
-                double xc_s = static_cast<double>(sy) * INV_Y_QUANT;
-                double u = xc_s / v_lb;
-                double xc_u = 0.35 * v_lb * ((1.0 + u) * detail::fast_log_ub(1.0 + u) - u);
-                uint32_t hp = hb + hy;
-                double hs_u = (hp > 0U) ? 0.50 * (lgamma_tbl[std::min<size_t>(127, hb)] + lgamma_tbl[std::min<size_t>(127, hy)] + log_top_int[std::min<size_t>(64, hp)]) : 0.0;
-                double ll_p = 0.0;
-                if (use_pre_ll) {
-                    double calc_mz = (calc_m + static_cast<double>(iso) * MASS_C13_DIFF) / dz + MASS_PROTON;
-                    double pz = (1e6 * (corr_pmz - calc_mz) / calc_mz) * inv_pre_sig_eff;
-                    ll_p = -2.5 * std::log1p(0.25 * pz * pz);
-                }
-                return hs_u + static_cast<double>(sw) * INV_W_QUANT + xc_u + ll_p + ip + 1e-4;
-            };
-
-            if (!s1_cands.empty()) {
-                auto s1_cmp = [](const Stage1Cand& a, const Stage1Cand& b) {
-                    if (a.approx != b.approx) return a.approx > b.approx;
-                    if (a.ub != b.ub) return a.ub > b.ub;
-                    if (a.z != b.z) return a.z < b.z;
-                    if (a.iso != b.iso) return a.iso < b.iso;
-                    return a.pi < b.pi;
-                };
-                const size_t k0 = std::min<size_t>(48, s1_cands.size());
-                if (s1_cands.size() > k0) {
-                    std::partial_sort(s1_cands.begin(), s1_cands.begin() + static_cast<std::ptrdiff_t>(k0), s1_cands.end(), s1_cmp);
-                } else {
-                    std::sort(s1_cands.begin(), s1_cands.end(), s1_cmp);
-                }
-                for (size_t i = 0; i < k0; ++i) {
-                    const Stage1Cand& sc = s1_cands[i];
-                    double ip = (sc.iso >= -1 && sc.iso <= 2) ? iso_log_prior[static_cast<size_t>(sc.iso + 1)] : 0.0;
-                    score_cand_exact(sc.pi, sc.z, sc.iso, ip);
-                }
-                if (s1_cands.size() > k0) {
-                    double cut = compute_cut();
-                    int scored_extra = 0;
-                    for (size_t i = k0; i < s1_cands.size(); ++i) {
-                        const Stage1Cand& sc = s1_cands[i];
-                        if (static_cast<double>(sc.ub) >= cut) {
-                            double ip = (sc.iso >= -1 && sc.iso <= 2) ? iso_log_prior[static_cast<size_t>(sc.iso + 1)] : 0.0;
-                            if (compute_tight_ub(sc.pi, sc.z, sc.iso, ip) >= cut) {
-                                score_cand_exact(sc.pi, sc.z, sc.iso, ip);
-                                if ((++scored_extra & 15) == 0) cut = compute_cut();
-                                continue;
-                            }
-                        }
-                        accum_moment(static_cast<double>(sc.approx));
-                    }
-                }
-            }
-            if (!s1_low.empty()) {
-                double cut = compute_cut();
-                double max_ip = -1e9;
-                for (int iso = min_iso_err; iso <= max_iso_err; ++iso) {
-                    double ip = (iso >= -1 && iso <= 2) ? iso_log_prior[static_cast<size_t>(iso + 1)] : 0.0;
-                    if (ip > max_ip) max_ip = ip;
-                }
-                if (max_ip < -1e8) max_ip = 0.0;
-                double v_low = std::max(1e-6, 0.5625 * min_pk_var);
-                double u_low = (2.0 * max_y_peak) / v_low;
-                double max_low_ub = 0.50 * log_top_int[1] + 2.0 * max_w_peak + 0.35 * v_low * ((1.0 + u_low) * detail::fast_log_ub(1.0 + u_low) - u_low) + max_ip + 1e-4;
-                if (max_low_ub >= cut) {
-                    int scored_low = 0;
-                    for (const LowCand& lc : s1_low) {
-                        if (max_low_ub < cut) break;
-                        double ip = (lc.iso >= -1 && lc.iso <= 2) ? iso_log_prior[static_cast<size_t>(lc.iso + 1)] : 0.0;
-                        double pf_u = static_cast<double>(lc.sw) * INV_W_QUANT;
-                        double xc_s = static_cast<double>(lc.sy) * INV_Y_QUANT;
-                        double hs_u = (lc.h_prim > 0U) ? (0.50 * log_top_int[1]) : 0.0;
-                        double v_lb = std::max(1e-6, (lc.z >= 3 ? 0.5625 : 1.0) * static_cast<double>(lc.h_cln) * min_pk_var);
-                        double u = xc_s / v_lb;
-                        double ll_pre_u = 0.0;
-                        if (use_pre_ll) {
-                            double dz = static_cast<double>(lc.z);
-                            double tn = (corr_pmz - MASS_PROTON) * dz - static_cast<double>(lc.iso) * MASS_C13_DIFF;
-                            double pz_l = std::max(0.0, (std::abs((tn - sm_data[lc.pi]) * (1e6 / (dz * corr_pmz))) - 0.1) * inv_pre_sig_eff);
-                            ll_pre_u = (pz_l < PRE_LUT_MAX) ? ll_pre_lut[static_cast<size_t>(pz_l * PRE_LUT_SCALE)]
-                                                            : (-2.5 * std::log1p(0.25 * pz_l * pz_l));
-                        }
-                        double ub_l = hs_u + pf_u + 0.35 * v_lb * ((1.0 + u) * detail::fast_log_ub(1.0 + u) - u) + ll_pre_u + ip + 1e-4;
-                        if (ub_l >= cut && compute_tight_ub(lc.pi, lc.z, lc.iso, ip) >= cut) {
-                            double ap_d = static_cast<double>(lc.approx);
-                            sum_s -= ap_d;
-                            sum_s2 -= ap_d * ap_d;
-                            --n_eval;
-                            score_cand_exact(lc.pi, lc.z, lc.iso, ip);
-                            if ((++scored_low & 15) == 0) cut = compute_cut();
-                        }
-                    }
-                }
-            }
-
-            // Sparse-clear touched spans of tbl_wy before moving to the next spectrum
-            if (use_tbl) {
-                uint16_t* tp = tbl_wy.data();
-                for (const Span& sp : touched) {
-                    std::memset(tp + sp.lo, 0, static_cast<size_t>(sp.hi - sp.lo + 1) * sizeof(uint16_t));
-                }
-            }
-
-            if (cands.empty()) continue;
-            auto cand_less = [&](const CandScore& a, const CandScore& b) {
-                if (a.comb != b.comb) return a.comb > b.comb;
-                if (a.xcorr_z != b.xcorr_z) return a.xcorr_z > b.xcorr_z;
-                if (a.hyperscore != b.hyperscore) return a.hyperscore > b.hyperscore;
-                if (a.poisson_ll != b.poisson_ll) return a.poisson_ll > b.poisson_ll;
-                const auto& pa = db.peptidoforms[static_cast<size_t>(a.pf_idx)];
-                const auto& pb = db.peptidoforms[static_cast<size_t>(b.pf_idx)];
-                std::string_view sa = db.seq_view(pa.seq_idx);
-                std::string_view sb = db.seq_view(pb.seq_idx);
-                uint64_t ha = detail::label_free_cand_hash(pa, sa, a.charge, a.iso_err);
-                uint64_t hb = detail::label_free_cand_hash(pb, sb, b.charge, b.iso_err);
-                if (ha != hb) return ha < hb;
-                if (sa != sb) return sa < sb;
-                if (a.charge != b.charge) return a.charge < b.charge;
-                if (a.iso_err != b.iso_err) return a.iso_err < b.iso_err;
-                if (pa.n_mods != pb.n_mods) return pa.n_mods < pb.n_mods;
-                if (pa.mod_type[0] != pb.mod_type[0]) return pa.mod_type[0] < pb.mod_type[0];
-                if (pa.mod_pos[0] != pb.mod_pos[0]) return pa.mod_pos[0] < pb.mod_pos[0];
-                if (pa.mod_type[1] != pb.mod_type[1]) return pa.mod_type[1] < pb.mod_type[1];
-                if (pa.mod_pos[1] != pb.mod_pos[1]) return pa.mod_pos[1] < pb.mod_pos[1];
-                if (pa.neutral_mass != pb.neutral_mass) return pa.neutral_mass < pb.neutral_mass;
-                return pa.pair_id < pb.pair_id;
-            };
-            std::sort(cands.begin(), cands.end(), cand_less);
-
-            double mean_s = (n_eval > 0) ? (sum_s / static_cast<double>(n_eval)) : 0.0;
-            double var_s = (n_eval > 1) ? std::max(0.0, (sum_s2 - static_cast<double>(n_eval) * mean_s * mean_s) / static_cast<double>(n_eval - 1)) : 0.0;
-            double std_s = std::sqrt(var_s);
-
-            int32_t nearest_ms1_pos = -1;
-            float rt_s = run.rt_min[static_cast<size_t>(sidx)];
-            if (compute_ms1 && !ms1_rts.empty()) {
-                auto it = std::lower_bound(ms1_rts.begin(), ms1_rts.end(), rt_s);
-                if (it == ms1_rts.begin()) nearest_ms1_pos = 0;
-                else if (it == ms1_rts.end()) nearest_ms1_pos = static_cast<int32_t>(ms1_rts.size() - 1);
-                else {
-                    size_t i1 = static_cast<size_t>(it - ms1_rts.begin());
-                    size_t i0 = i1 - 1;
-                    nearest_ms1_pos = static_cast<int32_t>((rt_s - ms1_rts[i0] <= ms1_rts[i1] - rt_s) ? i0 : i1);
-                }
-            }
-
-            // Evaluate zero-mean background-subtracted CID neutral-loss (b/y - H2O, -NH3) + a2 XCorr
-            // on the top 16 candidates (O(1) cost, symmetric across targets & paired decoys)
-            constexpr double MASS_CO = 27.99491461957;
-            auto eval_nl_ion = [&](double theo_mz, double& nl_s) {
-                if (theo_mz < mz_lo_chk || theo_mz > mz_hi_chk) return;
-                double shifted = theo_mz * sh_scale + frag_shift_da;
-                double tol = std::max(frag_tol_da, shifted * frag_ppm_scale);
-                int cc = std::clamp(detail::clamp_bin(shifted, detail::DDA_IDX_SZ), c_act_lo, c_act_hi);
-                int w_lo = std::max(0, cc - 75);
-                int w_hi = std::min(detail::DDA_IDX_SZ, cc + 76);
-                double frac_w = std::min(1.0, (2.0 * tol) / static_cast<double>(std::max(1, w_hi - w_lo)));
-                double bg = frac_w * (pref_y[w_hi] - pref_y[w_lo]);
-                int pk_c = detail::find_best_indexed(cln_mz.data(), cln_y.data(), cln_off, shifted, tol);
-                double y_obs = (pk_c >= 0) ? static_cast<double>(cln_y[static_cast<size_t>(pk_c)]) : 0.0;
-                nl_s += (y_obs - bg);
-            };
-            size_t n_ref = std::min<size_t>(16, cands.size());
-            for (size_t ri = 0; ri < n_ref; ++ri) {
-                auto& cs = cands[ri];
-                const auto& pf = db.peptidoforms[static_cast<size_t>(cs.pf_idx)];
-                std::string_view seq = db.seq_view(pf.seq_idx);
-                const size_t L = seq.size();
-                if (L < 3) continue;
-                b_mass.resize(L);
-                double acc = static_nterm_mass;
-                uint8_t h2o_pre[128], nh3_pre[128];
-                uint8_t ch2o = 0, cnh3 = 0;
-                for (size_t k = 0; k < L; ++k) {
-                    char c = seq[k];
-                    acc += aa[static_cast<unsigned char>(c)];
-                    for (uint8_t m = 0; m < pf.n_mods; ++m) {
-                        if (pf.mod_pos[m] == static_cast<int8_t>(k)) acc += vm_mass[pf.mod_type[m]];
-                    }
-                    b_mass[k] = acc;
-                    if (c == 'S' || c == 'T' || c == 'E' || c == 'D') ++ch2o;
-                    if (c == 'R' || c == 'K' || c == 'Q' || c == 'N') ++cnh3;
-                    if (k < 128) { h2o_pre[k] = ch2o; nh3_pre[k] = cnh3; }
-                }
-                double tot_r = acc + static_cterm_mass;
-                double nl_s = 0.0;
-                if (L >= 3) eval_nl_ion(b_mass[1] - MASS_CO + MASS_PROTON, nl_s);
-                for (size_t k = 1; k + 1 < L && k < 128; ++k) {
-                    double bm = b_mass[k] + MASS_PROTON;
-                    if (h2o_pre[k] > 0) eval_nl_ion(bm - MASS_H2O, nl_s);
-                    if (nh3_pre[k] > 0) eval_nl_ion(bm - MASS_NH3, nl_s);
-                    size_t cut = L - 1 - k;
-                    double ym = (tot_r - b_mass[cut - 1]) + MASS_H2O + MASS_PROTON;
-                    if (cut - 1 < 128) {
-                        if (ch2o > h2o_pre[cut - 1]) eval_nl_ion(ym - MASS_H2O, nl_s);
-                        if (cnh3 > nh3_pre[cut - 1]) eval_nl_ion(ym - MASS_NH3, nl_s);
-                    }
-                }
-                cs.nl_xcorr = nl_s / std::sqrt(static_cast<double>(L));
-                cs.comb += 0.6 * cs.nl_xcorr;
-            }
-            if (n_ref > 1) {
-                std::sort(cands.begin(), cands.begin() + static_cast<std::ptrdiff_t>(n_ref), cand_less);
-            }
-
-            // Retain up to top_k distinct sequences (so positional mod isomers don't crowd out distinct runner-ups)
-            kept_idx.clear();
-            for (size_t j = 0; j < cands.size() && static_cast<int>(kept_idx.size()) < top_k_per_spec; ++j) {
-                int32_t s_j = db.peptidoforms[static_cast<size_t>(cands[j].pf_idx)].seq_idx;
-                bool dup = false;
-                for (size_t ki : kept_idx) {
-                    if (db.peptidoforms[static_cast<size_t>(cands[ki].pf_idx)].seq_idx == s_j) { dup = true; break; }
-                }
-                if (!dup) kept_idx.push_back(j);
-            }
-
-            // Compute median/MAD fragment mass residuals strictly on retained top-K hits
-            auto compute_frag_err_stats = [&](const Peptidoform& pf, int z, PsmHit& h) {
-                std::string_view seq = db.seq_view(pf.seq_idx);
-                const size_t L = seq.size();
-                if (L < 3) return;
-                b_mass.resize(L);
-                double acc = static_nterm_mass;
-                uint8_t phos_st_prefix[128];
-                uint8_t phos_st_cnt = 0;
-                for (size_t k = 0; k < L; ++k) {
-                    char ch = seq[k];
-                    acc += aa[static_cast<unsigned char>(ch)];
-                    for (uint8_t m = 0; m < pf.n_mods; ++m) {
-                        if (pf.mod_pos[m] == static_cast<int8_t>(k)) {
-                            acc += vm_mass[pf.mod_type[m]];
-                            if (pf.mod_type[m] == 2 && (ch == 'S' || ch == 'T')) ++phos_st_cnt;
-                        }
-                    }
-                    b_mass[k] = acc;
-                    if (k < 128) phos_st_prefix[k] = phos_st_cnt;
-                }
-                double tot_r = acc + static_cterm_mass;
-                err_ppm.clear();
-                err_da.clear();
-                auto rec_ion = [&](double theo_mz) {
-                    if (theo_mz < mz_lo_chk || theo_mz > mz_hi_chk) return;
-                    double shifted = theo_mz * sh_scale + frag_shift_da;
-                    double tol = std::max(frag_tol_da, shifted * frag_ppm_scale);
-                    int pk = detail::find_best_indexed(den_mz.data(), den_int.data(), den_off_ptr, shifted, tol);
-                    if (pk >= 0) {
-                        double dm_da = den_mz[static_cast<size_t>(pk)] - shifted;
-                        err_ppm.push_back(1e6 * dm_da / shifted);
-                        err_da.push_back(dm_da);
-                    }
-                };
-                int max_fz = (z >= 3) ? 2 : 1;
-                for (int fz = 1; fz <= max_fz; ++fz) {
-                    double inv_fz = 1.0 / static_cast<double>(fz);
-                    for (size_t k = 1; k + 1 < L; ++k) {
-                        double bm = b_mass[k];
-                        rec_ion((bm + fz * MASS_PROTON) * inv_fz);
-                        if (include_phospho_nl && fz == 1 && k < 128 && phos_st_prefix[k] > 0) {
-                            rec_ion(bm - MASS_H3PO4 + MASS_PROTON);
-                        }
-                    }
-                    for (size_t k = 1; k + 1 < L; ++k) {
-                        size_t cut = L - 1 - k;
-                        double ym = (tot_r - b_mass[cut - 1]) + MASS_H2O;
-                        rec_ion((ym + fz * MASS_PROTON) * inv_fz);
-                        if (include_phospho_nl && fz == 1 && cut - 1 < 128 && (phos_st_cnt > phos_st_prefix[cut - 1])) {
-                            rec_ion(ym - MASS_H3PO4 + MASS_PROTON);
-                        }
-                    }
-                }
-                rec_ion(aa[static_cast<unsigned char>(seq[L - 1])] + static_cterm_mass + MASS_H2O + MASS_PROTON);
-                if (!err_ppm.empty()) {
-                    size_t mid = err_ppm.size() / 2;
-                    std::nth_element(err_ppm.begin(), err_ppm.begin() + static_cast<std::ptrdiff_t>(mid), err_ppm.end());
-                    h.frag_med_ppm = err_ppm[mid];
-                    for (double& v : err_ppm) v = std::abs(v - h.frag_med_ppm);
-                    std::nth_element(err_ppm.begin(), err_ppm.begin() + static_cast<std::ptrdiff_t>(mid), err_ppm.end());
-                    h.frag_mad_ppm = 1.4826 * err_ppm[mid];
-                    std::nth_element(err_da.begin(), err_da.begin() + static_cast<std::ptrdiff_t>(mid), err_da.end());
-                    h.frag_med_da = err_da[mid];
-                    for (double& v : err_da) v = std::abs(v - h.frag_med_da);
-                    std::nth_element(err_da.begin(), err_da.begin() + static_cast<std::ptrdiff_t>(mid), err_da.end());
-                    h.frag_mad_da = 1.4826 * err_da[mid];
-                }
-            };
-
-            auto& out_vec = per_spec[static_cast<size_t>(mi)];
-            out_vec.reserve(kept_idx.size());
-            struct Ms1Cache { int8_t z; double mono_mz; double cos, ppm, log_int, dt; };
-            Ms1Cache ms1_cache[8];
-            int n_ms1_cache = 0;
-            for (int r = 0; r < static_cast<int>(kept_idx.size()); ++r) {
-                const size_t ci = kept_idx[static_cast<size_t>(r)];
-                const auto& cs = cands[ci];
-                const auto& pf = db.peptidoforms[static_cast<size_t>(cs.pf_idx)];
-                double next_comb = 0.0;
-                double next_pll = 0.0;
-                double next_xc = 0.0;
-                for (size_t j = 0; j < cands.size(); ++j) {
-                    if (j == ci) continue;
-                    const auto& o = db.peptidoforms[static_cast<size_t>(cands[j].pf_idx)];
-                    if (o.seq_idx != pf.seq_idx) {
-                        next_comb = cands[j].comb;
-                        next_pll = cands[j].poisson_ll;
-                        next_xc = cands[j].xcorr;
-                        break;
-                    }
-                }
-                PsmHit h{};
-                h.spec_idx = sidx;
-                h.scan_num = run.scan_num[static_cast<size_t>(sidx)];
-                h.pf_idx = cs.pf_idx;
-                h.pair_id = pf.pair_id;
-                h.decoy_rank = pf.decoy_rank;
-                h.orig_pep_id = pf.orig_pep_id;
-                h.seq_idx = pf.seq_idx;
-                h.mod_pos[0] = pf.mod_pos[0]; h.mod_pos[1] = pf.mod_pos[1];
-                h.mod_type[0] = pf.mod_type[0]; h.mod_type[1] = pf.mod_type[1];
-                h.n_mods = pf.n_mods;
-                h.missed = pf.missed;
-                h.charge = cs.charge;
-                h.isotope_err = cs.iso_err;
-                h.rank = static_cast<uint8_t>(r);
-                h.rt_min = rt_s;
-                h.exp_mz = pmz;
-                h.calc_mass = pf.neutral_mass;
-                h.pre_ppm = cs.pre_ppm;
-                h.pre_da = cs.pre_da;
-                h.hyperscore = cs.hyperscore;
-                h.poisson_ll = cs.poisson_ll;
-                h.xcorr = cs.xcorr;
-                h.xcorr_z = cs.xcorr_z;
-                h.delta_xcorr = (cs.xcorr - next_xc) / std::max(0.5, std::abs(cs.xcorr));
-                h.nl_xcorr = cs.nl_xcorr;
-                h.comb_score = cs.comb;
-                h.delta_next = cs.comb - next_comb;
-                h.delta_poisson = cs.poisson_ll - next_pll;
-                h.matched_int_frac = cs.matched_int_frac;
-                h.sqrt_cosine = cs.sqrt_cosine;
-                h.series_cont = cs.series_cont;
-                h.max_run = cs.max_run;
-                h.n_b = cs.n_b;
-                h.n_y = cs.n_y;
-                h.n_b2 = cs.n_b2;
-                h.n_y2 = cs.n_y2;
-                h.n_theo = cs.n_theo;
-                h.frag_rms_err = cs.frag_rms_err;
-                h.frag_mass_ll = cs.frag_mass_ll;
-                compute_frag_err_stats(pf, cs.charge, h);
-                h.spec_cand_count = static_cast<double>(n_eval);
-                h.spec_score_mean = mean_s;
-                h.spec_score_std = std_s;
-                h.spec_score_max2 = next_comb;
-                if (compute_ms1 && nearest_ms1_pos >= 0) {
-                    double mono_mz = ((pf.neutral_mass / static_cast<double>(cs.charge)) + MASS_PROTON) * (1.0 + pre_shift_ppm * 1e-6);
-                    bool hit_c = false;
-                    for (int k = 0; k < n_ms1_cache; ++k) {
-                        if (ms1_cache[k].z == cs.charge && std::abs(ms1_cache[k].mono_mz - mono_mz) < 1e-6) {
-                            h.ms1_iso_cos = ms1_cache[k].cos;
-                            h.ms1_ppm = ms1_cache[k].ppm;
-                            h.ms1_log_int = ms1_cache[k].log_int;
-                            h.ms1_apex_dt = ms1_cache[k].dt;
-                            hit_c = true;
-                            break;
-                        }
-                    }
-                    if (!hit_c) {
-                        detail::integrate_ms1_xic(
-                            run, ms1_indices, ms1_rts, nearest_ms1_pos, rt_s,
-                            mono_mz, cs.charge, pf.neutral_mass,
-                            std::max(10.0, pre_tol_ppm),
-                            h.ms1_iso_cos, h.ms1_ppm, h.ms1_log_int, h.ms1_apex_dt
-                        );
-                        if (n_ms1_cache < 8) {
-                            ms1_cache[n_ms1_cache++] = Ms1Cache{cs.charge, mono_mz, h.ms1_iso_cos, h.ms1_ppm, h.ms1_log_int, h.ms1_apex_dt};
-                        }
-                    }
-                }
-                out_vec.push_back(h);
             }
         }
     }
-
     size_t total = 0;
-    for (const auto& v : per_spec) total += v.size();
+    for (const auto& f : found) total += f.size();
     std::vector<PsmHit> hits;
     hits.reserve(total);
-    for (const auto& v : per_spec) hits.insert(hits.end(), v.begin(), v.end());
+    for (const auto& f : found) hits.insert(hits.end(), f.begin(), f.end());
     return hits;
+}
+
+// Searches the precursor that the instrument selected for each fragment spectrum, or for about `max_spectra` of them.
+inline std::vector<PsmHit> search_dda(const SpectraRun& run, const DigestDB& db, const SearchSettings& set, int top_k, int max_spectra, bool compute_ms1, int n_threads) {
+    std::vector<DdaQuery> own;
+    for (int64_t i = 0; i < run.n_spectra; ++i) {
+        const size_t s = static_cast<size_t>(i);
+        if (run.ms_level[s] == 2) own.push_back({static_cast<int32_t>(i), run.precursor_charge[s], run.precursor_mz[s]});
+    }
+    if (max_spectra > 0 && own.size() > static_cast<size_t>(max_spectra)) {
+        const size_t step = own.size() / static_cast<size_t>(max_spectra);
+        size_t n = 0;
+        for (size_t i = 0; i < own.size(); i += step) own[n++] = own[i];
+        own.resize(n);
+    }
+    const DdaQueries queries{own.data(), static_cast<int64_t>(own.size()), nullptr};
+    return full_search(run, db, set, queries, rough_search(run, db, queries.list, queries.n, nullptr, set, n_threads), 0, queries.n, top_k, compute_ms1, n_threads);
 }
 
 // Compute MS1 XIC isotope cosine, apex ppm, log-area, and |rt_apex - rt_ms2| for selected DDA hits only.

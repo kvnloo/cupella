@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
 from dataclasses import dataclass
-import hashlib
-import heapq
 from typing import Any, Sequence
 
 import numpy as np
+import pandas as pd
 from scipy.optimize import isotonic_regression, minimize
 from scipy.special import expit, roots_jacobi
 
@@ -154,30 +152,20 @@ def _fit_l2_logistic(X: np.ndarray, y: np.ndarray, lam: float, w_init: np.ndarra
     return res.x[:d], float(res.x[d]), bool(res.success)
 
 
-def sequence_cv_group_ids(sequences_il: Sequence[str]) -> np.ndarray:
-    """Return order-independent uint64 BLAKE2b+SplitMix64 CV group IDs from canonical I/L sequences."""
-    n = len(sequences_il)
-    if n == 0:
-        return np.empty(0, dtype=np.uint64)
-    _b2 = hashlib.blake2b
-    _ifb = int.from_bytes
-    uniq_idx: dict[str, int] = {}
-    uniq_raw: list[int] = []
-    inv = np.empty(n, dtype=np.int64)
-    for i, s in enumerate(sequences_il):
-        idx = uniq_idx.get(s)
-        if idx is None:
-            idx = len(uniq_raw)
-            uniq_idx[s] = idx
-            uniq_raw.append(_ifb(_b2(s.encode("utf-8"), digest_size=8).digest(), "little"))
-        inv[i] = idx
-    u = np.array(uniq_raw, dtype=np.uint64)
+def _splitmix64(x: np.ndarray) -> np.ndarray:
+    """SplitMix64 finaliser of uint64 values."""
     with np.errstate(over="ignore"):
-        x = u + np.uint64(0x9E3779B97F4A7C15)
+        x = x + np.uint64(0x9E3779B97F4A7C15)
         x = (x ^ (x >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
         x = (x ^ (x >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
-        x = x ^ (x >> np.uint64(31))
-    return x[inv]
+        return x ^ (x >> np.uint64(31))
+
+
+def sequence_cv_group_ids(sequences_il: Sequence[str]) -> np.ndarray:
+    """Return order-independent uint64 BLAKE2b+SplitMix64 CV group IDs from canonical I/L sequences."""
+    from . import _cupella_ext as ext
+
+    return _splitmix64(ext.blake2b_64(list(sequences_il)))
 
 
 def assign_group_folds(group_ids: np.ndarray, n_folds: int = 3) -> np.ndarray:
@@ -322,7 +310,7 @@ def group_cv_rescore(
                     continue
                 wi, bi, _ = _fit_fast_idx(fit_idx[im_t], y_fit[im_t], mu, inv_sd_full, active, lam, w_i=warm_in[infold])
                 warm_in[infold] = np.concatenate([wi, [bi]])
-                if ext_irls is not None and X_f32_all is not None and fit_idx[im_v].size >= 1000:
+                if ext_irls is not None and X_f32_all is not None and fit_idx[im_v].size >= 1:
                     th_v = np.zeros(d + 1, dtype=np.float64); th_v[:d][active] = wi; th_v[d] = bi
                     zv = np.asarray(ext_irls.score_linear_indexed(
                         X_f32_all, _empty_dyn, np.ascontiguousarray(fit_idx[im_v], dtype=np.int32),
@@ -357,7 +345,7 @@ def group_cv_rescore(
                 sub_idx = np.concatenate([sub_p, sub_n])
                 ys = np.concatenate([np.ones(sub_p.size), np.zeros(sub_n.size)])
                 wi, bi, _ = _fit_fast_idx(sub_idx, ys, mu, inv_sd_full, active, best_lam, w_i=np.concatenate([w, [b]]))
-                if ext_irls is not None and X_f32_all is not None and tr_idx[im_v].size >= 1000:
+                if ext_irls is not None and X_f32_all is not None and tr_idx[im_v].size >= 1:
                     th_v = np.zeros(d + 1, dtype=np.float64); th_v[:d][active] = wi; th_v[d] = bi
                     tr_ref_sc[im_v] = np.asarray(ext_irls.score_linear_indexed(
                         X_f32_all, _empty_dyn, np.ascontiguousarray(tr_idx[im_v], dtype=np.int32),
@@ -383,8 +371,13 @@ def group_cv_rescore(
 
         Z_val = np.clip((X[val_m][:, active] - mu[active]) / sd[active], -10.0, 10.0)
         # Log-odds score (linear in Z_val); rescale by decoy-only fold median/MAD so folds align on one scale!
-        raw_val = Z_val @ w + b
-        raw_tr_d = Z_tr_neg @ w + b
+        if ext_irls is not None:
+            wc = np.ascontiguousarray(w, dtype=np.float64)
+            raw_val = np.asarray(ext_irls.det_matvec_f64(np.ascontiguousarray(Z_val, dtype=np.float64), wc, float(b), int(max(1, n_threads))), dtype=np.float64)
+            raw_tr_d = np.asarray(ext_irls.det_matvec_f64(np.ascontiguousarray(Z_tr_neg, dtype=np.float64), wc, float(b), int(max(1, n_threads))), dtype=np.float64)
+        else:
+            raw_val = Z_val @ w + b
+            raw_tr_d = Z_tr_neg @ w + b
         d_med = float(np.median(raw_tr_d))
         d_mad = max(1e-3, 1.4826 * float(np.median(np.abs(raw_tr_d - d_med))))
         out_scores[val_m] = (raw_val - d_med) / d_mad
@@ -392,6 +385,23 @@ def group_cv_rescore(
     diag["used_rescoring"] = True
     diag["converged"] = bool(all_conv)
     return out_scores, diag
+
+
+def spectrum_level_mk_qvalues(scores: np.ndarray, is_target: np.ndarray, m: int) -> np.ndarray:
+    """Exact Multi-Knockoff+ q-values when each spectrum already outputs 1 competing rank-0 winner."""
+    n = scores.size
+    if n == 0:
+        return np.array([], dtype=np.float64)
+    # Sort descending by score; conservative tie-break puts decoys before targets
+    ord_idx = np.lexsort((is_target.astype(np.int8), -scores))
+    t_cum = np.cumsum(is_target[ord_idx], dtype=np.float64)
+    d_cum = np.cumsum(~is_target[ord_idx], dtype=np.float64)
+    fdr = (1.0 + d_cum) / (float(m) * np.maximum(1.0, t_cum))
+    fdr = np.where(t_cum >= 1.0, fdr, 1.0)
+    q_ord = np.minimum(1.0, np.minimum.accumulate(fdr[::-1])[::-1])
+    out = np.empty(n, dtype=np.float64)
+    out[ord_idx] = q_ord
+    return out
 
 
 def collapse_and_fdr(
@@ -428,14 +438,283 @@ def collapse_and_fdr(
     return q_all, best_mask
 
 
-def _splitmix64_str(s: str) -> int:
-    """Deterministic, order-independent 64-bit SplitMix64 hash of a canonical UTF-8 string."""
-    digest = hashlib.blake2b(s.encode("utf-8"), digest_size=8).digest()
-    x = int.from_bytes(digest, "little")
-    x = (x + 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
-    x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
-    x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
-    return x ^ (x >> 31)
+PROTEIN_COLUMNS = (
+    "group_id", "protein_group", "leading_protein", "is_target", "decoy_rank", "score", "protein_q", "is_picked_winner",
+    "n_peptides", "n_razor_peptides",
+)
+
+
+def _decoy_share(score: np.ndarray, is_target: np.ndarray, m: int, n_bins: int = 4000) -> tuple[np.ndarray, np.ndarray] | None:
+    """Monotone share of decoys among peptides of a given score, as the knots of a curve. None if all scores are equal."""
+    x, inv = np.unique(score, return_inverse=True)
+    n = np.bincount(inv).astype(np.float64)
+    decoys = np.bincount(inv, weights=(~is_target).astype(np.float64))
+    if x.size > n_bins:
+        total = np.cumsum(n)
+        cuts = np.searchsorted(total, np.linspace(0.0, total[-1], n_bins + 1)[1:-1], side="right")
+        edges = np.unique(np.concatenate(([0], cuts, [x.size])))
+        if edges.size < 2:
+            return None
+        n, decoys = np.add.reduceat(n, edges[:-1]), np.add.reduceat(decoys, edges[:-1])
+        x = 0.5 * (x[edges[:-1]] + x[edges[1:] - 1])
+    fit = isotonic_regression(decoys / n, weights=n, increasing=False)
+    return x, np.clip(fit.x, 0.0, m / (m + 1.0))
+
+
+def _enough_to_calibrate(is_target: np.ndarray) -> bool:
+    return int(is_target.sum()) >= 20 and int((~is_target).sum()) >= 20
+
+
+@dataclass
+class ProteinGroups:
+    """Protein groups of an experiment or a run. A cell is one group with one decoy rank (0 = the target)."""
+    table: pd.DataFrame         # one row per cell with an observed peptide
+    group_of: np.ndarray        # group of every peptide; -1 if it was not observed
+    names: np.ndarray           # name of every cell
+    q: np.ndarray               # q-value of every cell; 1 without an observed peptide
+    n_ranks: int
+
+    def cells(self, peptide: np.ndarray, decoy_rank: np.ndarray) -> np.ndarray:
+        """Cell of every (peptide, decoy rank); -1 if the peptide belongs to no group."""
+        if self.names.size == 0:
+            return np.full(len(peptide), -1, dtype=np.int64)
+        group = self.group_of[peptide].astype(np.int64)
+        return np.where(group >= 0, group * self.n_ranks + decoy_rank, -1)
+
+    def q_of(self, peptide: np.ndarray, decoy_rank: np.ndarray) -> np.ndarray:
+        """q-value of the group of every (peptide, decoy rank); 1 for a peptide without a group."""
+        cell = self.cells(peptide, decoy_rank)
+        out = np.ones(cell.size, dtype=np.float64)
+        out[cell >= 0] = self.q[cell[cell >= 0]]
+        return out
+
+    def attested_q_of(self, peptide: np.ndarray, decoy_rank: np.ndarray, cohort_groups: "ProteinGroups") -> np.ndarray:
+        """Run-level group q-value, or 1.0 when this run's parsimonious group is disjoint from the cohort group."""
+        cell_r = self.cells(peptide, decoy_rank)
+        out = np.ones(cell_r.size, dtype=np.float64)
+        if cohort_groups.names.size == 0 or self.names.size == 0:
+            valid = cell_r >= 0
+            out[valid] = self.q[cell_r[valid]]
+            return out
+        cell_c = cohort_groups.cells(peptide, decoy_rank)
+        valid = cell_r >= 0
+        if not valid.any():
+            return out
+        vi = np.flatnonzero(valid)
+        cr = cell_r[vi]
+        cc = cell_c[vi]
+        has_c = cc >= 0
+        ok = np.ones(vi.size, dtype=bool)
+        if has_c.any():
+            hi = np.flatnonzero(has_c)
+            n_r = int(self.names.size)
+            packed = cc[hi].astype(np.int64) * n_r + cr[hi].astype(np.int64)
+            u_pack, inv = np.unique(packed, return_inverse=True)
+            u_cc = u_pack // n_r
+            u_cr = u_pack % n_r
+            u_ok = cohort_groups.names[u_cc] == self.names[u_cr]
+            def _canon_members(nm: str) -> set[str]:
+                out_s: set[str] = set()
+                for tok in nm.split(";"):
+                    if tok.startswith("DECOY_"):
+                        bar = tok.find("|")
+                        if bar >= 0:
+                            tok = tok[bar + 1 :]
+                    out_s.add(tok)
+                return out_s
+
+            for j in np.flatnonzero(~u_ok).tolist():
+                u_ok[j] = bool(_canon_members(str(cohort_groups.names[int(u_cc[j])])) & _canon_members(str(self.names[int(u_cr[j])])))
+            ok[hi] = u_ok[inv]
+        out[vi[ok]] = self.q[cr[ok]]
+        return out
+
+    def name_of(self, peptide: np.ndarray, decoy_rank: np.ndarray, otherwise: Sequence[str]) -> list[str]:
+        """Name of the group of every (peptide, decoy rank); the entry of `otherwise` for a peptide without a group."""
+        cell = self.cells(peptide, decoy_rank)
+        if (cell >= 0).all():
+            return self.names[cell].tolist()
+        return [str(self.names[c]) if c >= 0 else o for c, o in zip(cell.tolist(), otherwise)]
+
+
+def infer_protein_groups(
+    pep_scores: np.ndarray,
+    pep_decoy_rank: np.ndarray,
+    pep_orig_ids: np.ndarray,
+    pep_prot_offsets: np.ndarray,
+    pep_prot_ids: np.ndarray,
+    protein_names: list[str],
+    n_decoys_per_target: int,
+    n_threads: int = 1,
+    pep_il_seqs: dict[int, str] | None = None,
+) -> ProteinGroups:
+    """Picked-protein parsimonious inference with exact Multi-Knockoff+ FDR (Savitski 2015 / The 2022).
+
+    Each protein has 1 target instance (rank 0) and `m` decoy instances (ranks 1..m) made of the paired decoys of its
+    peptides, so all of them have the same number of peptides of the same lengths. The score of an instance is the
+    exact Laplace-Bayes log-Bayes-factor over theta ~ Beta(1, 1), with single-peptide error probabilities from an
+    isotonic fit that is cross-fitted over five protein-disjoint folds, the same for the target and every decoy.
+    Without enough peptides for that fit (20 targets and 20 decoys in every training part) the best peptide counts.
+    """
+    from . import _cupella_ext as ext
+
+    m, k = float(n_decoys_per_target), n_decoys_per_target + 1
+    nothing = ProteinGroups(pd.DataFrame(columns=list(PROTEIN_COLUMNS)), np.zeros(0, dtype=np.int32), np.empty(0, dtype=object), np.zeros(0), k)
+    if pep_scores.size == 0:
+        return nothing
+    if not np.isfinite(pep_scores).all():
+        raise ValueError("Protein groups need finite peptide scores")
+    pep_prot_offsets = np.asarray(pep_prot_offsets, dtype=np.int64)
+    pep_prot_ids = np.asarray(pep_prot_ids, dtype=np.int32)
+
+    # Best score of every (peptide, decoy rank), sorted; peptides without a protein take no part.
+    op, dr = np.asarray(pep_orig_ids, dtype=np.int64), np.asarray(pep_decoy_rank, dtype=np.int64)
+    sc = np.asarray(pep_scores, dtype=np.float64)
+    key = op * (max(n_decoys_per_target, int(dr.max())) + 2) + dr
+    order = np.lexsort((-sc, key))
+    first = np.concatenate(([True], key[order][1:] != key[order][:-1]))
+    keep = order[first]
+    keep = keep[pep_prot_offsets[op[keep]] < pep_prot_offsets[op[keep] + 1]]
+    if keep.size == 0:
+        return nothing
+    op, dr, sc = op[keep], dr[keep].astype(np.int32), sc[keep]
+    is_t = dr == 0
+    seen = op[np.concatenate(([True], op[1:] != op[:-1]))]
+
+    # Order and hash of the protein names; five folds by the hash of a peptide's first protein name.
+    name_rank = np.empty(len(protein_names), dtype=np.int32)
+    name_rank[sorted(range(len(protein_names)), key=protein_names.__getitem__)] = np.arange(len(protein_names), dtype=np.int32)
+    name_hash = _splitmix64(ext.blake2b_64(protein_names))
+    fold_of_protein = (name_hash % np.uint64(5)).astype(np.int32)
+    fold_of_rank = np.empty_like(fold_of_protein)
+    fold_of_rank[name_rank] = fold_of_protein
+    n_prot = np.diff(pep_prot_offsets)[seen]
+    start = np.cumsum(n_prot) - n_prot
+    at = np.repeat(pep_prot_offsets[seen] - start, n_prot) + np.arange(int(n_prot.sum()))
+    n_pep = int(pep_prot_offsets.size) - 1
+    fold_of_peptide = np.zeros(n_pep, dtype=np.int32)
+    fold_of_peptide[seen] = fold_of_rank[np.minimum.reduceat(name_rank[pep_prot_ids[at]], start)]
+
+    # Probability that a peptide is in the sample, from the folds it is not in; the best of its target and decoys,
+    # so that which proteins are needed does not depend on who won.
+    weight = np.zeros(n_pep, dtype=np.float64)
+    if n_decoys_per_target > 0:
+        p_true = np.zeros(op.size, dtype=np.float64)
+        for f in range(5):
+            here = fold_of_peptide[op] == f
+            if not here.any() or not _enough_to_calibrate(is_t[~here]):
+                continue
+            curve = _decoy_share(sc[~here], is_t[~here], n_decoys_per_target)
+            if curve is None:
+                continue
+            share = np.interp(sc[~here][is_t[~here]], *curve)
+            if float(np.sum(1.0 - np.clip((share / np.maximum(1e-12, 1.0 - share)) / m, 0.0, 1.0))) < 1.0:
+                continue
+            share = np.interp(sc[here], *curve)
+            p_true[here] = 1.0 - np.clip((share / np.maximum(1e-12, 1.0 - share)) / m, 0.0, 1.0)
+        np.maximum.at(weight, op, p_true)
+
+    # Directed label-free 1-AA-neighbour sharing (zero new constants, strictly target-decoy exchangeable):
+    # if observed peptide x is 1 amino-acid substitution away (in I/L-normalized space) from a higher-scoring
+    # confident peptide y (label-free weight[y] >= 0.5 and best_sc[y] > best_sc[x]), x is equally well explained
+    # by an unsearched modification of y, so union y's proteins into x's protein set before parsimony grouping.
+    use_off, use_ids = pep_prot_offsets, pep_prot_ids
+    if pep_il_seqs:
+        best_sc = np.full(n_pep, -np.inf, dtype=np.float64)
+        np.maximum.at(best_sc, op, sc)
+        wild: dict[str, list[int]] = {}
+        for x in seen.tolist():
+            if weight[x] < 0.5:
+                continue
+            sq = pep_il_seqs.get(x)
+            if not sq:
+                continue
+            for i in range(len(sq)):
+                wild.setdefault(sq[:i] + "*" + sq[i + 1 :], []).append(x)
+        if wild:
+            expanded: dict[int, np.ndarray] = {}
+            for x in seen.tolist():
+                sq = pep_il_seqs.get(x)
+                if not sq:
+                    continue
+                extra: list[np.ndarray] = []
+                for i in range(len(sq)):
+                    for y in wild.get(sq[:i] + "*" + sq[i + 1 :], ()):
+                        if y != x and best_sc[y] > best_sc[x]:
+                            extra.append(pep_prot_ids[int(pep_prot_offsets[y]) : int(pep_prot_offsets[y + 1])])
+                if extra:
+                    base_slice = pep_prot_ids[int(pep_prot_offsets[x]) : int(pep_prot_offsets[x + 1])]
+                    u_arr = np.unique(np.concatenate([base_slice, *extra])).astype(np.int32, copy=False)
+                    if u_arr.size > base_slice.size:
+                        expanded[x] = u_arr
+            if expanded:
+                lens = np.diff(pep_prot_offsets).copy()
+                chunks: list[np.ndarray] = []
+                for x in range(n_pep):
+                    arr = expanded.get(x)
+                    if arr is not None:
+                        lens[x] = arr.size
+                        chunks.append(arr)
+                    else:
+                        s0, s1 = int(pep_prot_offsets[x]), int(pep_prot_offsets[x + 1])
+                        if s1 > s0:
+                            chunks.append(pep_prot_ids[s0:s1])
+                use_off = np.zeros(n_pep + 1, dtype=np.int64)
+                np.cumsum(lens, out=use_off[1:])
+                use_ids = np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.int32)
+    group_of, member, offset = ext.infer_protein_groups(use_off, use_ids, weight, name_hash, name_rank, seen.astype(np.int32))
+    n_groups = offset.size - 1
+
+    # Bayes factor of every peptide, from the folds of proteins its group is not in.
+    fold = fold_of_protein[member[offset[:-1]]][group_of[op]]
+    factor: np.ndarray | None = np.ones(op.size, dtype=np.float64) if n_decoys_per_target > 0 and n_groups >= 5 else None
+    for f in range(5):
+        here = fold == f
+        if factor is None or not here.any():
+            continue
+        curve = _decoy_share(sc[~here], is_t[~here], n_decoys_per_target) if _enough_to_calibrate(is_t[~here]) else None
+        if curve is None:
+            factor = None
+            continue
+        lowest = 0.5 / float((~is_t[~here]).sum())
+        share = np.maximum(np.interp(sc[~here][is_t[~here]], *curve), lowest)
+        n_true = float(np.sum(1.0 - np.clip((share / (1.0 - share)) / m, 1e-6, 1.0)))
+        if n_true < 1.0:
+            factor = None
+            continue
+        pi1 = float(np.clip(n_true / float(is_t[~here].sum()), 1e-4, 0.99))
+        share = np.maximum(np.interp(sc[here], *curve), lowest)
+        error = np.clip((share / (1.0 - share)) / m, 1e-6, 1.0)
+        factor[here] = ((1.0 - error) / error) * ((1.0 - pi1) / pi1)
+
+    # Eight-point Gauss-Legendre quadrature of the marginal likelihood on (0, 1).
+    x, w = roots_jacobi(8, 0.0, 0.0)
+    group, rank, n_observed, n_razor, score = ext.protein_group_evidence(
+        group_of, member, offset, weight, op.astype(np.int32), dr, sc, factor, n_decoys_per_target, 0.5 * (1.0 + x), w / np.sum(w), n_threads,
+    )
+    q, winner = multi_knockoff_qvalues(score, rank == 0, group.astype(np.int64), n_decoys_per_target)
+    lead = [protein_names[p] for p in member[offset[:-1]].tolist()]
+    named = [protein_names[p] for p in member.tolist()]
+    name = [";".join(named[a:b]) for a, b in zip(offset[:-1].tolist(), offset[1:].tolist())]
+    names = np.empty(n_groups * k, dtype=object)
+    names[:] = [n if r == 0 else f"DECOY_{r}|{n}" for n in name for r in range(k)]
+    cell = group.astype(np.int64) * k + rank
+    q_of_cell = np.ones(n_groups * k, dtype=np.float64)
+    q_of_cell[cell] = q
+    order = np.lexsort((rank, group, -score, q))
+    table = pd.DataFrame({
+        "group_id": group.astype(np.int64),
+        "protein_group": names[cell],
+        "leading_protein": [lead[g] for g in group.tolist()],
+        "is_target": rank == 0,
+        "decoy_rank": rank.astype(np.int64),
+        "score": score,
+        "protein_q": q,
+        "is_picked_winner": winner,
+        "n_peptides": n_observed.astype(np.int64),
+        "n_razor_peptides": n_razor.astype(np.int64),
+    }).iloc[order].reset_index(drop=True)
+    return ProteinGroups(table, group_of, names, q_of_cell, k)
 
 
 def picked_protein_group_fdr(
@@ -448,386 +727,107 @@ def picked_protein_group_fdr(
     protein_names: list[str],
     n_decoys_per_target: int,
 ) -> tuple[list[dict[str, Any]], dict[tuple[int, int], str]]:
-    """Picked-protein parsimonious inference with exact Multi-Knockoff+ FDR (Savitski 2015 / The 2022).
+    """`infer_protein_groups` with plain Python results: rows, and the group name of every (peptide, decoy rank)."""
+    del pep_is_target    # rank 0 is the target
+    g = infer_protein_groups(pep_scores, pep_decoy_rank, pep_orig_ids, pep_prot_offsets, pep_prot_ids, protein_names, n_decoys_per_target)
+    known = np.flatnonzero(g.group_of >= 0).tolist()
+    return g.table.to_dict("records"), {(p, r): str(g.names[int(g.group_of[p]) * g.n_ranks + r]) for p in known for r in range(g.n_ranks)}
 
-    Each protein `p` has 1 target instance (rank 0) and `m` paired decoy instances (ranks 1..m) built
-    from the exact paired decoy peptides of `p`'s target peptides (guaranteeing exact length/peptide-count parity!).
-    Score of (p, rank) = exact Laplace-Bayes log-Bayes-factor integrated over theta ~ Beta(1, 1)
-    via 8-point Gauss-Legendre quadrature using 5-fold protein-group-disjoint cross-fitted monotone isotonic (PAVA) single-peptide PEPs,
-    strictly identical for target and every decoy rank (falls back to best-peptide score when
-    estimated true peptide count is < 1 or fewer than 20 targets/decoys are observed).
-    Returns (protein_groups_list, mapping (orig_pep_id, decoy_rank) -> leading_protein_group).
-    """
-    n_in = int(pep_scores.size)
-    if n_in == 0:
-        return [], {}
 
-    # Step 1 (vectorized, bit-exact): Collapse to best score per (orig_pep_id, decoy_rank)
-    ops_a = np.asarray(pep_orig_ids, dtype=np.int64)
-    drs_a = np.asarray(pep_decoy_rank, dtype=np.int64)
-    scs_a = np.asarray(pep_scores, dtype=np.float64)
-    dr_span = max(int(n_decoys_per_target) + 2, int(drs_a.max()) + 2 if drs_a.size else 2)
-    keys_u = ops_a * dr_span + drs_a
-    # Sort ascending by key, descending by score so first entry of each key is exact max score
-    ord_k = np.lexsort((-scs_a, keys_u))
-    ku_s = keys_u[ord_k]
-    first_m = np.empty(n_in, dtype=bool)
-    first_m[0] = True
-    first_m[1:] = ku_s[1:] != ku_s[:-1]
-    keep_k = ord_k[first_m]
-    u_op = ops_a[keep_k]
-    u_dr = drs_a[keep_k].astype(np.int32)
-    u_sc = scs_a[keep_k]
+def stratified_mk_qvalues(
+    scores: np.ndarray,
+    is_target: np.ndarray,
+    group_ids: np.ndarray,
+    n_decoys_per_target: int,
+    strata: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Pair-symmetric stratified Multi-Knockoff+ q-values controlling both every subgroup and global FDR."""
+    if strata is None or scores.size == 0:
+        return multi_knockoff_qvalues(scores, is_target, group_ids, n_decoys_per_target)
+    u_st = np.unique(strata)
+    if u_st.size <= 1:
+        return multi_knockoff_qvalues(scores, is_target, group_ids, n_decoys_per_target)
+    q_out = np.ones(scores.size, dtype=np.float64)
+    w_out = np.zeros(scores.size, dtype=bool)
+    for st in u_st.tolist():
+        ms = strata == st
+        qs, ws = multi_knockoff_qvalues(scores[ms], is_target[ms], group_ids[ms], n_decoys_per_target)
+        q_out[ms] = qs
+        w_out[ms] = ws
+    return q_out, w_out
 
-    # Filter to peptides with >= 1 mapped protein (preserving exact sorted (op, dr) order!)
-    has_prot_mask = pep_prot_offsets[u_op] < pep_prot_offsets[u_op + 1]
-    if not has_prot_mask.any():
-        return [], {}
-    ak_op = u_op[has_prot_mask]
-    ak_dr = u_dr[has_prot_mask]
-    ak_sc = u_sc[has_prot_mask]
 
-    # Unique observed orig_pep_ids (already sorted ascending!)
-    op_change = np.empty(ak_op.size, dtype=bool)
-    op_change[0] = True
-    op_change[1:] = ak_op[1:] != ak_op[:-1]
-    seen_ops_arr = ak_op[op_change]
-    seen_ops = seen_ops_arr.tolist()
-    n_ops_tot = int(pep_prot_offsets.size) - 1
+def stratified_collapse_and_fdr(
+    scores: np.ndarray,
+    is_target: np.ndarray,
+    pair_ids: np.ndarray,
+    entity_keys: np.ndarray,
+    n_decoys_per_target: int,
+    strata: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Entity-collapsed stratified Multi-Knockoff+ q-values across disjoint pair-symmetric strata."""
+    if strata is None or scores.size == 0:
+        return collapse_and_fdr(scores, is_target, pair_ids, entity_keys, n_decoys_per_target)
+    u_st = np.unique(strata)
+    if u_st.size <= 1:
+        return collapse_and_fdr(scores, is_target, pair_ids, entity_keys, n_decoys_per_target)
+    q_out = np.ones(scores.size, dtype=np.float64)
+    bm_out = np.zeros(scores.size, dtype=bool)
+    for st in u_st.tolist():
+        ms = strata == st
+        qs, bs = collapse_and_fdr(scores[ms], is_target[ms], pair_ids[ms], entity_keys[ms], n_decoys_per_target)
+        q_out[ms] = qs
+        bm_out[ms] = bs
+    return q_out, bm_out
 
-    # Precompute SplitMix64 hash & lexicographic rank ONCE per unique protein (O(n_proteins), not O(n_peptides)!)
-    n_prots = len(protein_names)
-    prot_hashes = [_splitmix64_str(nm) for nm in protein_names]
-    prot_lex_ord = sorted(range(n_prots), key=lambda p: protein_names[p])
-    prot_lex_rank = np.empty(n_prots, dtype=np.int32)
-    for r_i, p_i in enumerate(prot_lex_ord):
-        prot_lex_rank[p_i] = r_i
-    prot_folds = np.fromiter((h % 5 for h in prot_hashes), dtype=np.int32, count=n_prots)
 
-    # Vectorized min-lex-protein per seen_op -> exact op_fold without Python hashing 250k times!
-    op_lo = pep_prot_offsets[seen_ops_arr]
-    op_hi = pep_prot_offsets[seen_ops_arr + 1]
-    op_len = op_hi - op_lo
-    # Fast vectorized lookup for single-protein peptides (~85% of all peptides) + CSR slice for multi-protein
-    min_prot_for_seen = np.empty(seen_ops_arr.size, dtype=np.int32)
-    single_m = op_len == 1
-    if single_m.any():
-        min_prot_for_seen[single_m] = pep_prot_ids[op_lo[single_m]]
-    multi_idx = np.flatnonzero(~single_m)
-    if multi_idx.size > 0:
-        for si in multi_idx.tolist():
-            ps_sl = pep_prot_ids[int(op_lo[si]) : int(op_hi[si])]
-            min_prot_for_seen[si] = int(ps_sl[int(np.argmin(prot_lex_rank[ps_sl]))])
 
-    op_prots: dict[int, Any] = {
-        int(op): pep_prot_ids[int(lo) : int(hi)]
-        for op, lo, hi in zip(seen_ops, op_lo.tolist(), op_hi.tolist())
-    }
+def marginal_subgroup_mk_qvalues(
+    scores: np.ndarray,
+    is_target: np.ndarray,
+    pair_ids: np.ndarray,
+    n_decoys_per_target: int,
+    strata: np.ndarray | None,
+) -> np.ndarray:
+    """Zero-constant marginal per-bit subgroup Multi-Knockoff+ q-values across cleavage & modification axes."""
+    q_out, _ = multi_knockoff_qvalues(scores, is_target, pair_ids, n_decoys_per_target)
+    if strata is None or scores.size == 0:
+        return q_out
+    st = np.asarray(strata, dtype=np.int32)
+    bits = int(np.bitwise_or.reduce(st)) & (~int(np.bitwise_and.reduce(st)))
+    while bits != 0:
+        lowbit = bits & -bits
+        bits ^= lowbit
+        has_bit = (st & lowbit) != 0
+        for val in (False, True):
+            ms = has_bit == val
+            if bool(ms.any()):
+                qs, _ = multi_knockoff_qvalues(scores[ms], is_target[ms], pair_ids[ms], n_decoys_per_target)
+                q_out[ms] = np.maximum(q_out[ms], qs)
+    return q_out
 
-    n_folds = 5
-    n_bins = 4000
-    op_w_arr = np.zeros(n_ops_tot, dtype=np.float64)
-    if n_decoys_per_target > 0:
-        op_fold_arr = np.empty(n_ops_tot, dtype=np.int32)
-        op_fold_arr[seen_ops_arr] = prot_folds[min_prot_for_seen]
-        ak_ist = ak_dr == 0
-        ak_fold = op_fold_arr[ak_op]
-        m_f0 = float(n_decoys_per_target)
-        pd_cap0 = m_f0 / (m_f0 + 1.0)
-        ak_ptrue = np.zeros(ak_op.size, dtype=np.float64)
-        for fld in range(n_folds):
-            vm = ak_fold == fld
-            if not vm.any():
-                continue
-            tm = ~vm
-            n_dec_tr = int((tm & ~ak_ist).sum())
-            n_tgt_tr = int((tm & ak_ist).sum())
-            if n_dec_tr < 20 or n_tgt_tr < 20:
-                continue
-            tr_sc = ak_sc[tm]
-            tr_dec = (~ak_ist[tm]).astype(np.float64)
-            ux, inv = np.unique(tr_sc, return_inverse=True)
-            cnt = np.bincount(inv).astype(np.float64)
-            dsum = np.bincount(inv, weights=tr_dec)
-            if ux.size > n_bins:
-                ccnt = np.cumsum(cnt)
-                q_targets = np.linspace(0.0, ccnt[-1], n_bins + 1)[1:-1]
-                cuts = np.searchsorted(ccnt, q_targets, side="right")
-                edges = np.unique(np.concatenate(([0], cuts, [ux.size])))
-                if edges.size < 2:
-                    continue
-                bw = np.add.reduceat(cnt, edges[:-1])
-                bd = np.add.reduceat(dsum, edges[:-1])
-                bx = 0.5 * (ux[edges[:-1]] + ux[edges[1:] - 1])
-                iso = isotonic_regression(bd / bw, weights=bw, increasing=False)
-                px, py_hat = bx, np.clip(iso.x, 0.0, pd_cap0)
-            else:
-                iso = isotonic_regression(dsum / cnt, weights=cnt, increasing=False)
-                px, py_hat = ux, np.clip(iso.x, 0.0, pd_cap0)
-            pd_tr_t = np.interp(tr_sc[ak_ist[tm]], px, py_hat)
-            pep_tr_t = np.clip((pd_tr_t / np.maximum(1e-12, 1.0 - pd_tr_t)) / m_f0, 0.0, 1.0)
-            if float(np.sum(1.0 - pep_tr_t)) < 1.0:
-                continue
-            pd_val = np.interp(ak_sc[vm], px, py_hat)
-            pep_val = np.clip((pd_val / np.maximum(1e-12, 1.0 - pd_val)) / m_f0, 0.0, 1.0)
-            ak_ptrue[vm] = 1.0 - pep_val
-        np.maximum.at(op_w_arr, ak_op, ak_ptrue)
 
-    # Exact Bayes 0-1 MAP posterior boundary: P(true | s) >= P(null | s) <=> w(op) >= 0.5
-    sup_ops_arr = seen_ops_arr[op_w_arr[seen_ops_arr] >= 0.5]
-    sup_ops = sup_ops_arr.tolist()
-    sup_set: set[int] = set(sup_ops)
-
-    groups: list[tuple[list[int], set[int]]] = []
-    pep_to_group: dict[int, int] = {}
-    prot_to_gid: dict[int, int] = {}
-
-    def _run_weighted_cover(
-        target_ops: list[int],
-        exclude_prots: set[int] | None,
-        require_pos_weight: bool,
-    ) -> None:
-        if not target_ops:
-            return
-        prot_sub: dict[int, list[int]] = defaultdict(list)
-        for op in target_ops:
-            for p_i in op_prots[op].tolist():
-                if exclude_prots is None or p_i not in exclude_prots:
-                    prot_sub[p_i].append(op)
-        sig_to_prots: dict[tuple[int, ...], list[int]] = defaultdict(list)
-        for p, ops in prot_sub.items():
-            sig_to_prots[tuple(sorted(ops))].append(p)
-        raw_groups = []
-        for sig, ps in sig_to_prots.items():
-            ps_s = sorted(ps, key=lambda p: prot_lex_rank[p])
-            lead_p = ps_s[0]
-            mn = protein_names[lead_p]
-            h_tie = prot_hashes[lead_p]
-            ws = float(sum(op_w_arr[op] for op in sig))
-            raw_groups.append((set(sig), ps_s, h_tie, mn, ws))
-        wgains = [rg[4] for rg in raw_groups]
-        cgains = [len(rg[0]) for rg in raw_groups]
-        used = [False] * len(raw_groups)
-        pep_to_raw: dict[int, list[int]] = defaultdict(list)
-        for ri, (pset, _, _, _, _) in enumerate(raw_groups):
-            for op in pset:
-                pep_to_raw[op].append(ri)
-        heap = [
-            (-round(wgains[ri], 6), -cgains[ri], raw_groups[ri][2], raw_groups[ri][3], ri)
-            for ri in range(len(raw_groups))
-        ]
-        heapq.heapify(heap)
-        uncovered: set[int] = set(target_ops)
-        while heap and uncovered:
-            neg_w, neg_c, _, _, ri = heapq.heappop(heap)
-            if used[ri]:
-                continue
-            cw = round(wgains[ri], 6)
-            cc = cgains[ri]
-            if cc <= 0 or (require_pos_weight and cw <= 0.0):
-                continue
-            if -neg_w != cw or -neg_c != cc:
-                heapq.heappush(heap, (-cw, -cc, raw_groups[ri][2], raw_groups[ri][3], ri))
-                continue
-            used[ri] = True
-            pset, ps_s, _, _, _ = raw_groups[ri]
-            gid = len(groups)
-            newly = [op for op in pset if op in uncovered]
-            groups.append((ps_s, set(newly)))
-            if exclude_prots is None:
-                for p in ps_s:
-                    prot_to_gid[p] = gid
-            for op in newly:
-                uncovered.remove(op)
-                pep_to_group[op] = gid
-                wo = float(op_w_arr[op])
-                for other in pep_to_raw[op]:
-                    if not used[other]:
-                        wgains[other] -= wo
-                        cgains[other] -= 1
-
-    # Primary parsimonious cover over MAP-supported peptides (groups indistinguishable proteins together)
-    _run_weighted_cover(sup_ops, exclude_prots=None, require_pos_weight=True)
-
-    # Assign unsupported peptides belonging to an already-picked primary protein to its highest-evidence group;
-    # run secondary parsimonious cover for remaining purely-unsupported proteins so every observed peptide maps cleanly.
-    rem_ops: list[int] = []
-    for op in seen_ops:
-        if op in pep_to_group:
-            continue
-        best_gid: int | None = None
-        for p_i in op_prots[op].tolist():
-            g = prot_to_gid.get(p_i)
-            if g is not None and (best_gid is None or g < best_gid):
-                best_gid = g
-        if best_gid is not None:
-            pep_to_group[op] = best_gid
-            groups[best_gid][1].add(op)
-        else:
-            rem_ops.append(op)
-    _run_weighted_cover(rem_ops, exclude_prots=set(prot_to_gid.keys()), require_pos_weight=False)
-
-    # Step 3: Cross-fit monotone single-peptide local FDR PEP(s) = P(null | s) strictly out-of-fold
-    # across K = 5 protein-group-disjoint folds assigned by SplitMix64 hash of the canonical leading
-    # protein name (independent of input/FASTA order).
-    gid_fold = np.fromiter(
-        (prot_folds[ps[0]] for ps, _ in groups),
-        dtype=np.int32,
-        count=len(groups),
-    )
-    pep_to_gid_arr = np.full(n_ops_tot, -1, dtype=np.int32)
-    for op_k, g_k in pep_to_group.items():
-        pep_to_gid_arr[op_k] = g_k
-    in_grp_m = pep_to_gid_arr[ak_op] >= 0
-    k_op = ak_op[in_grp_m]
-    k_dr = ak_dr[in_grp_m]
-    k_sc = ak_sc[in_grp_m]
-    k_ist = k_dr == 0
-    k_fold = gid_fold[pep_to_gid_arr[k_op]]
-
-    use_bayes_llr = (n_decoys_per_target > 0 and len(groups) >= n_folds)
-    k_bf = np.ones(k_op.size, dtype=np.float64)
-    if use_bayes_llr:
-        m_f = float(n_decoys_per_target)
-        pd_cap = m_f / (m_f + 1.0)
-        for fld in range(n_folds):
-            vm = k_fold == fld
-            if not vm.any():
-                continue
-            tm = ~vm
-            n_dec_tr = int((tm & ~k_ist).sum())
-            n_tgt_tr = int((tm & k_ist).sum())
-            if n_dec_tr < 20 or n_tgt_tr < 20:
-                use_bayes_llr = False
-                break
-            tr_sc = k_sc[tm]
-            tr_dec = (~k_ist[tm]).astype(np.float64)
-            ux, inv = np.unique(tr_sc, return_inverse=True)
-            cnt = np.bincount(inv).astype(np.float64)
-            dsum = np.bincount(inv, weights=tr_dec)
-            if ux.size > n_bins:
-                ccnt = np.cumsum(cnt)
-                q_targets = np.linspace(0.0, ccnt[-1], n_bins + 1)[1:-1]
-                cuts = np.searchsorted(ccnt, q_targets, side="right")
-                edges = np.unique(np.concatenate(([0], cuts, [ux.size])))
-                if edges.size < 2:
-                    use_bayes_llr = False
-                    break
-                bw = np.add.reduceat(cnt, edges[:-1])
-                bd = np.add.reduceat(dsum, edges[:-1])
-                bx = 0.5 * (ux[edges[:-1]] + ux[edges[1:] - 1])
-                iso = isotonic_regression(bd / bw, weights=bw, increasing=False)
-                px = bx
-                py_hat = np.clip(iso.x, 0.0, pd_cap)
-            else:
-                iso = isotonic_regression(dsum / cnt, weights=cnt, increasing=False)
-                px = ux
-                py_hat = np.clip(iso.x, 0.0, pd_cap)
-            pd_floor = 0.5 / float(n_dec_tr)
-            pd_tr_t = np.maximum(np.interp(tr_sc[k_ist[tm]], px, py_hat), pd_floor)
-            pep_tr_t = np.clip((pd_tr_t / (1.0 - pd_tr_t)) / m_f, 1e-6, 1.0)
-            n_true_est = float(np.sum(1.0 - pep_tr_t))
-            if n_true_est < 1.0:
-                use_bayes_llr = False
-                break
-            pi1 = float(np.clip(n_true_est / float(n_tgt_tr), 1e-4, 0.99))
-            prior_odds_inv = (1.0 - pi1) / pi1
-            pd_val = np.maximum(np.interp(k_sc[vm], px, py_hat), pd_floor)
-            pep_val = np.clip((pd_val / (1.0 - pd_val)) / m_f, 1e-6, 1.0)
-            k_bf[vm] = ((1.0 - pep_val) / pep_val) * prior_odds_inv
-
-    # Build fast lookup maps for Step 4 only on active keys
-    best_pep = dict(zip(zip(u_op.tolist(), u_dr.tolist()), u_sc.tolist()))
-    bf_map: dict[tuple[int, int], float] = dict(zip(zip(k_op.tolist(), k_dr.tolist()), k_bf.tolist())) if use_bayes_llr else {}
-
-    # 8-point Gauss-Legendre quadrature on (0, 1) for exact Laplace-Bayes Beta(1, 1) marginal likelihood:
-    # BF_group = integral_0^1 prod_{i=1}^K [(1 - theta) + theta * BF_i] d_theta
-    gl_x, gl_w = roots_jacobi(8, 0.0, 0.0)
-    gl_nodes = 0.5 * (1.0 + gl_x)
-    gl_log_w = np.log(gl_w / np.sum(gl_w))
-    gl_log_1mt = np.log(1.0 - gl_nodes)
-
-    # Score every (gid, decoy_rank) identically using best-peptide + excess-evidence sum (Savitski picked)
-    rows_score = []
-    rows_ist = []
-    rows_pid = []
-    rows_meta = []
-    for gid, (ps, pset) in enumerate(groups):
-        # Use razor peptides assigned to this group (prevents one shared peptide from firing 50 proteins!).
-        # When a group has MAP-supported peptides (w(op) >= 0.5, identical across target & all m decoy ranks),
-        # integrate Laplace-Bayes over those supported peptides so unthresholded full-proteome noise peaks
-        # do not penalize long proteins relative to short proteins.
-        razor_ops = [op for op in pset if pep_to_group.get(op) == gid]
-        if not razor_ops:
-            continue
-        eval_ops = [op for op in razor_ops if op in sup_set]
-        if not eval_ops:
-            eval_ops = razor_ops
-        k_eval = len(eval_ops)
-        k_razor = len(razor_ops)
-        for dr in range(n_decoys_per_target + 1):
-            n_obs = 0
-            s_max = -np.inf
-            bfs = []
-            for op in eval_ops:
-                v = best_pep.get((op, dr))
-                if v is not None:
-                    n_obs += 1
-                    if v > s_max:
-                        s_max = v
-                    if use_bayes_llr:
-                        bfs.append(bf_map[(op, dr)])
-            if n_obs == 0:
-                continue
-            if use_bayes_llr:
-                bfs_a = np.asarray(bfs, dtype=np.float64)
-                n_unobs = k_eval - n_obs
-                ll = gl_log_w + float(n_unobs) * gl_log_1mt + np.sum(
-                    np.log((1.0 - gl_nodes[:, None]) + gl_nodes[:, None] * bfs_a[None, :]),
-                    axis=1,
-                )
-                m_ll = float(np.max(ll))
-                # Log-Bayes-factor (exact e-value log-evidence); tiny monotone s_max tie-breaker
-                pscore = m_ll + float(np.log(np.sum(np.exp(ll - m_ll)))) + 1e-7 * s_max
-            else:
-                pscore = s_max
-            rows_score.append(pscore)
-            rows_ist.append(dr == 0)
-            rows_pid.append(gid)
-            rows_meta.append((gid, dr, n_obs, k_razor))
-
-    if not rows_score:
-        return [], {}
-
-    q_arr, win_arr = multi_knockoff_qvalues(
-        np.asarray(rows_score, dtype=np.float64),
-        np.asarray(rows_ist, dtype=bool),
-        np.asarray(rows_pid, dtype=np.int64),
-        n_decoys_per_target,
-    )
-    g_names = [";".join(protein_names[p] for p in ps) for ps, _ in groups]
-    g_dr_names = [[gn if dr == 0 else f"DECOY_{dr}|{gn}" for dr in range(n_decoys_per_target + 1)] for gn in g_names]
-    out = []
-    for i, (gid, dr, n_obs, n_razor) in enumerate(rows_meta):
-        ps, _ = groups[gid]
-        out.append({
-            "group_id": gid,
-            "protein_group": g_dr_names[gid][dr],
-            "leading_protein": protein_names[ps[0]],
-            "is_target": bool(dr == 0),
-            "decoy_rank": int(dr),
-            "score": float(rows_score[i]),
-            "protein_q": float(q_arr[i]),
-            "is_picked_winner": bool(win_arr[i]),
-            "n_peptides": int(n_obs),
-            "n_razor_peptides": int(n_razor),
-        })
-    out.sort(key=lambda r: (r["protein_q"], -r["score"], r["group_id"], r["decoy_rank"]))
-
-    pep_map: dict[tuple[int, int], str] = {}
-    drs_all = range(n_decoys_per_target + 1)
-    for op, gid in pep_to_group.items():
-        dnames = g_dr_names[gid]
-        for dr in drs_all:
-            pep_map[(op, dr)] = dnames[dr]
-    return out, pep_map
+def subgroup_calibrated_collapse_and_fdr(
+    scores: np.ndarray,
+    is_target: np.ndarray,
+    pair_ids: np.ndarray,
+    entity_keys: np.ndarray,
+    n_decoys_per_target: int,
+    strata: np.ndarray | None,
+    cv_group_ids: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Zero-constant marginal per-axis subgroup Multi-Knockoff+ FDR (no score mutation)."""
+    del cv_group_ids
+    sc = np.asarray(scores, dtype=np.float64)
+    q_out, bm = collapse_and_fdr(sc, is_target, pair_ids, entity_keys, n_decoys_per_target)
+    if strata is None or sc.size == 0:
+        return q_out, bm, sc
+    st = np.asarray(strata, dtype=np.int32)
+    bits = int(np.bitwise_or.reduce(st)) & (~int(np.bitwise_and.reduce(st)))
+    while bits != 0:
+        lowbit = bits & -bits
+        bits ^= lowbit
+        axis = ((st & lowbit) != 0).astype(np.int8)
+        q_ax, _ = stratified_collapse_and_fdr(sc, is_target, pair_ids, entity_keys, n_decoys_per_target, axis)
+        q_out = np.maximum(q_out, q_ax)
+    return q_out, bm, sc

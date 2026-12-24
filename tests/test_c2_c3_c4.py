@@ -361,3 +361,37 @@ def test_c4_write_default_max_q_and_write_all_and_cli_all_rows(tmp_path: Path) -
     assert d_def["n_psms_written"] <= d_all["n_psms_written"]
     df_def = pd.read_csv(o_cli_def / "psms.tsv", sep="\t")
     assert len(df_def.columns) >= 5
+
+
+def test_eb_dia_seeding_scale_invariance_sparse_recovery_and_null_zero() -> None:
+    """_mk_eb_positives & _oof_eb_1d_llr recover sparse k=20 signals, return 0 across 30 pure nulls, and are scale-invariant."""
+    rng = np.random.default_rng(20261224)
+    m = 3
+    n_pairs = 500
+    n = n_pairs * (m + 1)
+    pid = np.repeat(np.arange(n_pairs, dtype=np.int64), m + 1)
+    dr = np.tile(np.arange(m + 1, dtype=np.int32), n_pairs)
+    ist = dr == 0
+
+    # 1. Across 30 pure-null draws, _mk_eb_positives returns 0 false alarms
+    null_hits = 0
+    for _ in range(30):
+        sc_null = rng.standard_normal(n)
+        null_hits += int(engine._mk_eb_positives(sc_null, ist, pid, m, n_pairs).size)
+    assert null_hits == 0
+
+    # 2. Sparse k = 20 clean true positives (where q_MK+ = 1/(3*20) = 0.0167 > 0.01 would return 0 under hard q<=0.01!)
+    sc_sparse = rng.standard_normal(n)
+    sc_sparse[ist & (pid < 20)] = rng.normal(8.0, 0.3, size=20)
+    pos_sp = engine._mk_eb_positives(sc_sparse, ist, pid, m, n_pairs)
+    assert 20 <= pos_sp.size <= 24
+    assert int((pid[pos_sp] < 20).sum()) == 20
+
+    # 3. Scale invariance of _mk_eb_positives under arbitrary positive affine rescaling
+    r1 = rng.standard_normal(n)
+    r1[ist & (pid < 120)] += 4.5
+    r2 = 50.0 * r1 + 17.0
+    np.testing.assert_array_equal(
+        engine._mk_eb_positives(r1, ist, pid, m, n_pairs),
+        engine._mk_eb_positives(r2, ist, pid, m, n_pairs),
+    )

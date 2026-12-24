@@ -104,6 +104,26 @@ class SpectralLibrary:
     frag_offsets: np.ndarray     # (n_prec+1,) int64
     frag_mz: np.ndarray          # (n_frag,) float64
     frag_int: np.ndarray         # (n_frag,) float32
+    direct: Any = None           # per run, what its search without a library found for the entries (own_library.DirectEvidence)
+    stratum: np.ndarray | None = None  # pair-symmetric (semi << 24) | var_mod_mask per entry for subgroup FDR
+
+
+
+def _pair_mod_strata_from_mod_seq(mod_seq: list[str], pair_id: np.ndarray, decoy_rank: np.ndarray) -> np.ndarray | None:
+    n = len(mod_seq)
+    if n == 0:
+        return None
+    n_p = int(pair_id.max()) + 1
+    p_st = np.zeros(n_p, dtype=np.int32)
+    for i in np.flatnonzero(decoy_rank == 0).tolist():
+        ms = mod_seq[i]
+        bits = 0
+        if "UniMod:35" in ms or "15.9949" in ms or "Oxidation" in ms:
+            bits |= 1
+        if "UniMod:21" in ms or "79.966" in ms or "Phospho" in ms or "pAla" in ms:
+            bits |= 2
+        p_st[int(pair_id[i])] = bits
+    return p_st[pair_id]
 
 
 def _read_tsv_columns(path: Path, usecols: list[str]) -> tuple[dict[str, np.ndarray], int]:
@@ -180,6 +200,7 @@ def load_tsv_library(
             frag_offsets=fast["frag_offsets"],
             frag_mz=fast["frag_mz"],
             frag_int=fast["frag_int"],
+            stratum=_pair_mod_strata_from_mod_seq(fast["mod_seq"], fast["pair_id"], fast["decoy_rank"]),
         )
     header_cols = pd.read_csv(p, sep="\t", nrows=0).columns.tolist()
     col_map = {c.lower(): c for c in header_cols}
@@ -412,6 +433,7 @@ def load_tsv_library(
         frag_offsets=out["frag_offsets"],
         frag_mz=out["frag_mz"],
         frag_int=out["frag_int"],
+        stratum=_pair_mod_strata_from_mod_seq(mseq_l, out["pair_id"], out["decoy_rank"]),
     )
 
 
@@ -424,10 +446,17 @@ def build_insilico_library(
     max_missed: int = 0,
     charges: tuple[int, ...] = (2, 3),
     max_precursors: int | None = None,
+    enzyme_code: int = 0,
+    min_len: int = 7,
+    max_len: int = 25,
+    n_shards: int = 1,
 ) -> SpectralLibrary:
     """Build an analytical, zero-pretrained-weights in-silico spectral library from a FASTA."""
     names, seqs = read_fasta(fasta_path)
-    db = ext.build_digest_db(names, seqs, 7, 25, max_missed, n_decoys_per_target, False, False, False, 0, True, True)
+    db = ext.build_digest_db(
+        names, seqs, min_len, min(max_len, 25), max_missed, n_decoys_per_target,
+        False, False, False, 0, True, enzyme_code == 0, 0, [], [], enzyme_code, 0, max(1, n_shards),
+    )
     all_seqs = db.all_sequences()
     sidx_a, pid_a, dr_a, op_a, nm_a, _ = db.peptidoform_summary()
     off_p, ids_p = db.pep_prot_csr()

@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -88,9 +89,11 @@ inline uint64_t fnv1a_64(std::string_view s) {
 
 // Senko et al. (1995) averagine C4.9384 H7.7583 N1.3577 O1.4773 S0.0417 (avg mass 111.1254 Da)
 // Poisson/binomial approximation for normalized [M0, M+1, M+2] relative intensities
+constexpr double AVERAGINE_MASS = 111.1254;
+constexpr double AVERAGINE_HEAVY = 4.9384 * 0.010815 + 1.3577 * 0.00368 + 7.7583 * 0.000115 + 0.0417 * 0.0076;
 inline std::array<double, 3> averagine_envelope3(double neutral_mass) {
-    double units = std::max(0.0, neutral_mass) / 111.1254;
-    double lam = units * (4.9384 * 0.010815 + 1.3577 * 0.00368 + 7.7583 * 0.000115 + 0.0417 * 0.0076);
+    double units = std::max(0.0, neutral_mass) / AVERAGINE_MASS;
+    double lam = units * AVERAGINE_HEAVY;
     double p0 = std::exp(-lam);
     double p1 = p0 * lam;
     double p2 = p0 * (0.5 * lam * lam + units * (1.4773 * 0.00205 + 0.0417 * 0.0429));
@@ -110,6 +113,7 @@ struct Peptidoform {
     uint8_t mod_type[2] = {0, 0}; // 0=none, 1=Ox(M), 2=Phospho(STY), 3=pAla(A)
     uint8_t n_mods = 0;
     uint8_t missed = 0;
+    uint8_t semi = 0;           // 1 = semi-enzymatic terminus (enzyme_code==1), 0 = canonical cleavage
     double  neutral_mass = 0.0;
 };
 static_assert(sizeof(Peptidoform) == 32, "Peptidoform must stay 32 bytes");
@@ -206,6 +210,17 @@ struct DigestDB {
 
     inline size_t n_sequences() const {
         return seq_off.empty() ? 0 : (seq_off.size() - 1);
+    }
+
+    inline std::pair<int64_t, int64_t> mass_range(double lo, double hi) const {
+        const int64_t n_bins = MASS_BIN_HI - MASS_BIN_LO, n = static_cast<int64_t>(sorted_masses.size());
+        int64_t first = 0, last = n;
+        if (static_cast<int64_t>(mass_bin_off.size()) == n_bins + 1) {
+            first = mass_bin_off[static_cast<size_t>(std::clamp<int64_t>(static_cast<int64_t>(std::floor(lo)) - MASS_BIN_LO, 0, n_bins))];
+            last = mass_bin_off[static_cast<size_t>(std::clamp<int64_t>(static_cast<int64_t>(std::floor(hi)) - MASS_BIN_LO + 1, 0, n_bins))];
+        }
+        const auto a = std::lower_bound(sorted_masses.begin() + first, sorted_masses.begin() + last, lo);
+        return {a - sorted_masses.begin(), std::upper_bound(a, sorted_masses.begin() + last, hi) - sorted_masses.begin()};
     }
 
     inline std::string_view seq_view(int32_t idx) const {
@@ -518,6 +533,7 @@ inline DigestDB build_digest_db(
         uint32_t off;
         uint16_t len;
         uint8_t missed;
+        uint8_t semi;
     };
     std::vector<std::vector<std::vector<RawOcc>>> tl_shards(static_cast<size_t>(nt), std::vector<std::vector<RawOcc>>(N_SHARDS));
     const int32_t n_prots = static_cast<int32_t>(order.size());
@@ -557,7 +573,7 @@ inline DigestDB build_digest_db(
             const std::string& seq = prot_seqs[order[static_cast<size_t>(pid)]];
             const size_t n = seq.size();
             if (n < static_cast<size_t>(min_len)) continue;
-            auto add_occ = [&](size_t s0, size_t s1, uint8_t mc) {
+            auto add_occ = [&](size_t s0, size_t s1, uint8_t mc, uint8_t semi = 0) {
                 size_t len = s1 - s0;
                 if (len < static_cast<size_t>(min_len) || len > static_cast<size_t>(max_len) || len > 65535) return;
                 if (pass == 0) {
@@ -577,7 +593,7 @@ inline DigestDB build_digest_db(
                     return;
                 }
                 size_t sh = static_cast<size_t>((h >> 24) & (N_SHARDS - 1));
-                my_shards[sh].push_back(RawOcc{h, pid, static_cast<uint32_t>(s0), static_cast<uint16_t>(len), mc});
+                my_shards[sh].push_back(RawOcc{h, pid, static_cast<uint32_t>(s0), static_cast<uint16_t>(len), mc, semi});
             };
             if (enzyme_code == 5) {
                 // Non-specific / HLA-I immunopeptidomics: all contiguous windows [min_len, max_len]
@@ -612,14 +628,20 @@ inline DigestDB build_digest_db(
                             add_occ(1, s1, static_cast<uint8_t>(mc));
                         }
                         if (enzyme_code == 1) {
-                            // Semi-tryptic: ragged C-terminus from tryptic N-term s0, and ragged N-terminus to tryptic C-term s1
+                            // Semi-tryptic: ragged C-terminus from tryptic N-term s0 (and N-term M-clipped 1), and ragged N-terminus to tryptic C-term s1
                             const size_t len_full = s1 - s0;
                             if (len_full > static_cast<size_t>(min_len)) {
                                 for (size_t e = s0 + static_cast<size_t>(min_len); e < s1; ++e) {
-                                    add_occ(s0, e, static_cast<uint8_t>(mc));
+                                    add_occ(s0, e, static_cast<uint8_t>(mc), 1);
+                                }
+                                if (i == 0 && seq[0] == 'M' && s1 > 1 + static_cast<size_t>(min_len)) {
+                                    for (size_t e = 1 + static_cast<size_t>(min_len); e < s1; ++e) {
+                                        add_occ(1, e, static_cast<uint8_t>(mc), 1);
+                                    }
                                 }
                                 for (size_t b = s0 + 1; b + static_cast<size_t>(min_len) <= s1; ++b) {
-                                    add_occ(b, s1, static_cast<uint8_t>(mc));
+                                    if (i == 0 && seq[0] == 'M' && b == 1) continue;
+                                    add_occ(b, s1, static_cast<uint8_t>(mc), 1);
                                 }
                             }
                         }
@@ -641,6 +663,7 @@ inline DigestDB build_digest_db(
         std::string raw_seq;
         std::string il_seq;
         uint8_t missed = 255;
+        uint8_t semi = 1;
         std::vector<int32_t> prots;
     };
     std::vector<std::vector<PepAcc>> shard_accs(N_SHARDS);
@@ -667,6 +690,7 @@ inline DigestDB build_digest_db(
             int c = detail::cmp_il(sa.data() + a.off, a.len, sb.data() + b.off, b.len);
             if (c != 0) return c < 0;
             if (a.pid != b.pid) return a.pid < b.pid;
+            if (a.semi != b.semi) return a.semi < b.semi;
             return a.missed < b.missed;
         });
         auto& out = shard_accs[static_cast<size_t>(sh)];
@@ -681,12 +705,14 @@ inline DigestDB build_digest_db(
             pa.raw_seq.assign(svf);
             pa.il_seq = normalize_il(svf);
             pa.missed = first.missed;
+            pa.semi = first.semi;
             pa.prots.push_back(first.pid);
             size_t j = i + 1;
             while (j < occs.size() && occs[j].hash == first.hash && occs[j].len == first.len) {
                 const std::string& sj = prot_seqs[order[static_cast<size_t>(occs[j].pid)]];
                 if (!detail::equal_il(sf.data() + first.off, sj.data() + occs[j].off, first.len)) break;
                 std::string_view svj(sj.data() + occs[j].off, occs[j].len);
+                if (occs[j].semi < pa.semi) pa.semi = occs[j].semi;
                 if (occs[j].missed < pa.missed) pa.missed = occs[j].missed;
                 if (svj < pa.raw_seq) pa.raw_seq.assign(svj);
                 if (pa.prots.back() != occs[j].pid) pa.prots.push_back(occs[j].pid);
@@ -877,7 +903,7 @@ inline DigestDB build_digest_db(
     db.peptidoforms.resize(cur_pf);
 
     auto emit_into = [&](int32_t seq_idx, std::string_view s, double base_m, int32_t pair_id, int32_t decoy_rank,
-                         int32_t orig_pep_id, uint8_t missed, size_t& wp) {
+                         int32_t orig_pep_id, uint8_t missed, uint8_t semi, size_t& wp) {
         if (base_m < 400.0 || base_m > 6000.0) return;
         Peptidoform pf{};
         pf.seq_idx = seq_idx;
@@ -886,6 +912,7 @@ inline DigestDB build_digest_db(
         pf.orig_pep_id = orig_pep_id;
         pf.n_mods = 0;
         pf.missed = missed;
+        pf.semi = semi;
         pf.neutral_mass = base_m;
         db.peptidoforms[wp++] = pf;
         if (!has_var) return;
@@ -931,14 +958,14 @@ inline DigestDB build_digest_db(
 
         db.seq_off[sbase] = cbase;
         std::memcpy(db.seq_chars.data() + cbase, pa.raw_seq.data(), slen);
-        emit_into(static_cast<int32_t>(sbase), std::string_view(db.seq_chars.data() + cbase, slen), bm, pid, 0, new_id, pa.missed, wp);
+        emit_into(static_cast<int32_t>(sbase), std::string_view(db.seq_chars.data() + cbase, slen), bm, pid, 0, new_id, pa.missed, pa.semi, wp);
         const char* dsrc = decoy_chars.data() + dec_char_offs[static_cast<size_t>(new_id)];
         for (int k = 0; k < n_decoys_per_target; ++k) {
             size_t ds = sbase + 1 + static_cast<size_t>(k);
             uint64_t dc = cbase + static_cast<uint64_t>(k + 1) * slen;
             db.seq_off[ds] = dc;
             std::memcpy(db.seq_chars.data() + dc, dsrc + static_cast<size_t>(k) * slen, slen);
-            emit_into(static_cast<int32_t>(ds), std::string_view(db.seq_chars.data() + dc, slen), bm, pid, k + 1, new_id, pa.missed, wp);
+            emit_into(static_cast<int32_t>(ds), std::string_view(db.seq_chars.data() + dc, slen), bm, pid, k + 1, new_id, pa.missed, pa.semi, wp);
         }
     }
     decoy_chars.clear();
@@ -1095,6 +1122,32 @@ inline DigestDB build_digest_db(
     return db;
 }
 
+
+// Retention coefficients of the residues in the order ACDEFGHIKLMNPQRSTVWY.
+inline constexpr std::array<double, 20> kRetentionCoefficient = {
+    0.8, -0.8, -0.5, 0.0, 10.5, -0.9, -1.3, 8.4, -1.9, 9.6,
+    5.8, -1.2, 0.2, -0.9, -1.3, -0.8, 0.4, 5.0, 11.0, 4.0
+};
+
+// Retention coefficients of the first and of the last `kEnds` residues (from the outside in); NaN beyond the peptide.
+inline constexpr int kEnds = 8;
+inline void terminal_hydrophobicity(const std::vector<std::string>& seqs, float* out) {
+    static const std::array<float, 128> of = [] {
+        std::array<float, 128> t{};
+        const char* order = "ACDEFGHIKLMNPQRSTVWY";
+        for (size_t i = 0; i < 20; ++i) t[static_cast<size_t>(order[i])] = static_cast<float>(kRetentionCoefficient[i]);
+        return t;
+    }();
+    std::fill(out, out + seqs.size() * 2 * static_cast<size_t>(kEnds), std::numeric_limits<float>::quiet_NaN());
+    for (size_t i = 0; i < seqs.size(); ++i) {
+        float* row = out + i * 2 * static_cast<size_t>(kEnds);
+        const std::string& s = seqs[i];
+        for (size_t k = 0; k < std::min(s.size(), static_cast<size_t>(kEnds)); ++k) {
+            row[k] = of[static_cast<size_t>(s[k]) & 127U];
+            row[static_cast<size_t>(kEnds) + k] = of[static_cast<size_t>(s[s.size() - 1 - k]) & 127U];
+        }
+    }
+}
 
 // Compute 257 sequence-only retention-time features per peptide (row-major float64):
 //   [0..20)    AA counts
