@@ -1035,6 +1035,7 @@ inline SpectraRun build_xic_filtered_dia_ptm_run(
     out.iso_lower.resize(n_req, 0.0);
     out.iso_upper.resize(n_req, 0.0);
     out.precursor_charge.resize(n_req, 0);
+    out.parent_spec_idx.assign(n_req, -1);
     size_t tot_p = 0;
     for (size_t i = 0; i < n_req; ++i) tot_p += out_mz[i].size();
     out.mz.reserve(tot_p);

@@ -308,6 +308,7 @@ def predicted_library(
         proteins=[label[p] if k == 0 else f"DECOY_{k}|{label[p]}" for p, k in zip(np.repeat(peptide[target], size).tolist(), ranks.tolist())],
         frag_offsets=np.concatenate(([0], np.cumsum(seen.sum(axis=1)))).astype(np.int64), frag_mz=ion_mz[seen].astype(np.float64), frag_int=shares[seen].astype(np.float32),
         stratum=np.repeat(t_strat, size),
+        frag_code=codes[seen].astype(np.int32),
     )
     if won is not None or global_pairs is not None:
         _, pair, rank, _, _, _ = db.peptidoform_summary()
@@ -353,6 +354,7 @@ def join_libraries(parts: list[SpectralLibrary], n_decoys: int, won: dict[Any, t
         frag_mz=np.concatenate([p.frag_mz for p in parts]),
         frag_int=np.concatenate([p.frag_int for p in parts]),
         stratum=np.concatenate([p.stratum for p in parts]) if all(p.stratum is not None for p in parts) else None,
+        frag_code=np.concatenate([p.frag_code for p in parts]) if all(p.frag_code is not None for p in parts) else None,
     )
     if won is not None:
         sd = [getattr(p, "_shard_direct") for p in parts]

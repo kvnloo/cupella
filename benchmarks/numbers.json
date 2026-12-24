@@ -1,7 +1,7 @@
 {
   "package": "cupella",
-  "version": "0.8.0",
-  "src_sha256": "e831037a12304dd05a70f78d4c0c26bc805de687e3f20046205217ec5c14ea9c",
+  "version": "0.8.1",
+  "src_sha256": "4a6dc4692120011f33875326e27218d8ba2e0789cb4fb2c7a638ca301b94d030",
   "src_sha256_recipe": "SHA-256 of sorted rel + '\\x00' + file_bytes + '\\x00' over all .py/.hpp/.cpp files under src/cupella/",
   "timestamp_utc": "2026-12-22T18:03:46Z",
   "hardware": {
@@ -7730,8 +7730,8 @@
       }
     }
   },
-  "head_sha": "d8d65e7deb67eb9f482a7e4a65917c846212dda2",
-  "src_tree_sha": "1eac512e73694e8c03e81984e59ef7a14b2c75de",
+  "head_sha": "b3c77227aa80a2505f3ed639feb82c5e700c535b",
+  "src_tree_sha": "c6e58e66d67b5d4e8b2cb2c03b7acb648a536ea2",
   "v080_paired_summary": {
     "dda_6": {
       "orb_ecoli01": {
@@ -9016,6 +9016,1160 @@
       },
       "src_sha256": "e831037a12304dd05a70f78d4c0c26bc805de687e3f20046205217ec5c14ea9c",
       "src_tree_sha": "1eac512e73694e8c03e81984e59ef7a14b2c75de",
+      "task_id": "null_mbr_paired"
+    }
+  },
+  "v081_paired_summary": {
+    "dda_6": {
+      "orb_ecoli01": {
+        "v080": {
+          "__file__": "/opt/r3/src_v080/cupella/__init__.py",
+          "__version__": "0.8.0",
+          "pep1": 10536,
+          "pg1_E": 32,
+          "pg1_T": 1450,
+          "pg_eFDP_pct": 4.318,
+          "psm1_E": 398,
+          "psm1_T": 42381,
+          "psm_eFDP_pct": 1.878,
+          "vmhwm_mb": 2449.99,
+          "wall_s": 29.54
+        },
+        "v081": {
+          "__file__": "/opt/r3/src_v081/cupella/__init__.py",
+          "__version__": "0.8.1",
+          "pep1": 10536,
+          "pg1_E": 32,
+          "pg1_T": 1450,
+          "pg_eFDP_pct": 4.318,
+          "psm1_E": 398,
+          "psm1_T": 42381,
+          "psm_eFDP_pct": 1.878,
+          "vmhwm_mb": 2489.6,
+          "wall_s": 28.2
+        }
+      },
+      "orb_human01": {
+        "v080": {
+          "__file__": "/opt/r3/src_v080/cupella/__init__.py",
+          "__version__": "0.8.0",
+          "pep1": 48926,
+          "pg1_E": 37,
+          "pg1_T": 5098,
+          "pg_eFDP_pct": 1.56,
+          "psm1_E": 891,
+          "psm1_T": 168140,
+          "psm_eFDP_pct": 1.147,
+          "vmhwm_mb": 5704.79,
+          "wall_s": 85.97
+        },
+        "v081": {
+          "__file__": "/opt/r3/src_v081/cupella/__init__.py",
+          "__version__": "0.8.1",
+          "pep1": 48926,
+          "pg1_E": 37,
+          "pg1_T": 5098,
+          "pg_eFDP_pct": 1.56,
+          "psm1_E": 891,
+          "psm1_T": 168140,
+          "psm_eFDP_pct": 1.147,
+          "vmhwm_mb": 5740.73,
+          "wall_s": 85.43
+        }
+      },
+      "ttof_guot002": {
+        "v080": {
+          "__file__": "/opt/r3/src_v080/cupella/__init__.py",
+          "__version__": "0.8.0",
+          "pep1": 24012,
+          "pg1_E": 23,
+          "pg1_T": 3073,
+          "pg_eFDP_pct": 1.608,
+          "psm1_E": 217,
+          "psm1_T": 36935,
+          "psm_eFDP_pct": 1.272,
+          "vmhwm_mb": 4953.98,
+          "wall_s": 68.24
+        },
+        "v081": {
+          "__file__": "/opt/r3/src_v081/cupella/__init__.py",
+          "__version__": "0.8.1",
+          "pep1": 24012,
+          "pg1_E": 23,
+          "pg1_T": 3073,
+          "pg_eFDP_pct": 1.608,
+          "psm1_E": 217,
+          "psm1_T": 36935,
+          "psm_eFDP_pct": 1.272,
+          "vmhwm_mb": 4917.39,
+          "wall_s": 68.4
+        }
+      },
+      "ttof_petrik005": {
+        "v080": {
+          "__file__": "/opt/r3/src_v080/cupella/__init__.py",
+          "__version__": "0.8.0",
+          "pep1": 7023,
+          "pg1_E": 23,
+          "pg1_T": 3485,
+          "pg_eFDP_pct": 1.42,
+          "psm1_E": 122,
+          "psm1_T": 16742,
+          "psm_eFDP_pct": 1.578,
+          "vmhwm_mb": 4901.9,
+          "wall_s": 59.15
+        },
+        "v081": {
+          "__file__": "/opt/r3/src_v081/cupella/__init__.py",
+          "__version__": "0.8.1",
+          "pep1": 7023,
+          "pg1_E": 23,
+          "pg1_T": 3485,
+          "pg_eFDP_pct": 1.42,
+          "psm1_E": 122,
+          "psm1_T": 16742,
+          "psm_eFDP_pct": 1.578,
+          "vmhwm_mb": 4906.29,
+          "wall_s": 59.76
+        }
+      },
+      "yeast_2fmol": {
+        "v080": {
+          "__file__": "/opt/r3/src_v080/cupella/__init__.py",
+          "__version__": "0.8.0",
+          "pep1": 8809,
+          "pg1_E": 13,
+          "pg1_T": 1825,
+          "pg_eFDP_pct": 1.415,
+          "psm1_E": 77,
+          "psm1_T": 12590,
+          "psm_eFDP_pct": 1.223,
+          "vmhwm_mb": 1799.58,
+          "wall_s": 18.33
+        },
+        "v081": {
+          "__file__": "/opt/r3/src_v081/cupella/__init__.py",
+          "__version__": "0.8.1",
+          "pep1": 8809,
+          "pg1_E": 13,
+          "pg1_T": 1825,
+          "pg_eFDP_pct": 1.415,
+          "psm1_E": 77,
+          "psm1_T": 12590,
+          "psm_eFDP_pct": 1.223,
+          "vmhwm_mb": 1804.91,
+          "wall_s": 17.4
+        }
+      },
+      "yeast_50fmol": {
+        "v080": {
+          "__file__": "/opt/r3/src_v080/cupella/__init__.py",
+          "__version__": "0.8.0",
+          "pep1": 5651,
+          "pg1_E": 7,
+          "pg1_T": 1057,
+          "pg_eFDP_pct": 1.316,
+          "psm1_E": 43,
+          "psm1_T": 8742,
+          "psm_eFDP_pct": 0.984,
+          "vmhwm_mb": 1967,
+          "wall_s": 15.98
+        },
+        "v081": {
+          "__file__": "/opt/r3/src_v081/cupella/__init__.py",
+          "__version__": "0.8.1",
+          "pep1": 5651,
+          "pg1_E": 7,
+          "pg1_T": 1057,
+          "pg_eFDP_pct": 1.316,
+          "psm1_E": 43,
+          "psm1_T": 8742,
+          "psm_eFDP_pct": 0.984,
+          "vmhwm_mb": 1962.96,
+          "wall_s": 15.24
+        }
+      }
+    },
+    "ptm_6": {
+      "v080": {
+        "__file__": "/opt/r3/src_v080/cupella/__init__.py",
+        "__version__": "0.8.0",
+        "pools": {
+          "bb_p1_ethcd_ot": {
+            "beta": 0.6058,
+            "gt_flr1": {
+              "emp_flr_pct": 6.45,
+              "matched_gt": 31,
+              "wrong": 2
+            },
+            "gt_flr5": {
+              "emp_flr_pct": 4.88,
+              "matched_gt": 41,
+              "wrong": 2
+            },
+            "psm_1pct": 79,
+            "sites_flr1": 32,
+            "sites_flr5": 43
+          },
+          "bb_p1_hcdit": {
+            "beta": 0.321,
+            "gt_flr1": {
+              "emp_flr_pct": 2.44,
+              "matched_gt": 41,
+              "wrong": 1
+            },
+            "gt_flr5": {
+              "emp_flr_pct": 2.5,
+              "matched_gt": 120,
+              "wrong": 3
+            },
+            "psm_1pct": 426,
+            "sites_flr1": 41,
+            "sites_flr5": 121
+          },
+          "bb_p3_hcdit": {
+            "beta": 0.3719,
+            "gt_flr1": {
+              "emp_flr_pct": 5.45,
+              "matched_gt": 55,
+              "wrong": 3
+            },
+            "gt_flr5": {
+              "emp_flr_pct": 8.78,
+              "matched_gt": 148,
+              "wrong": 13
+            },
+            "psm_1pct": 395,
+            "sites_flr1": 56,
+            "sites_flr5": 149
+          },
+          "ps_p1_hcdot": {
+            "beta": 0.992,
+            "gt_flr1": {
+              "emp_flr_pct": 4.02,
+              "matched_gt": 199,
+              "wrong": 8
+            },
+            "gt_flr5": {
+              "emp_flr_pct": 7.39,
+              "matched_gt": 230,
+              "wrong": 17
+            },
+            "psm_1pct": 316,
+            "sites_flr1": 203,
+            "sites_flr5": 234
+          },
+          "ps_p2_hcdot": {
+            "beta": 0.2264,
+            "gt_flr1": {
+              "emp_flr_pct": 5.08,
+              "matched_gt": 118,
+              "wrong": 6
+            },
+            "gt_flr5": {
+              "emp_flr_pct": 7.69,
+              "matched_gt": 182,
+              "wrong": 14
+            },
+            "psm_1pct": 341,
+            "sites_flr1": 123,
+            "sites_flr5": 188
+          },
+          "ps_p3_hcdot": {
+            "beta": 0.3535,
+            "gt_flr1": {
+              "emp_flr_pct": 7.19,
+              "matched_gt": 139,
+              "wrong": 10
+            },
+            "gt_flr5": {
+              "emp_flr_pct": 11.98,
+              "matched_gt": 192,
+              "wrong": 23
+            },
+            "psm_1pct": 308,
+            "sites_flr1": 141,
+            "sites_flr5": 195
+          }
+        },
+        "unmod_yeast_flr1": 0,
+        "unmod_yeast_flr5": 0,
+        "vmhwm_mb": 6459.86
+      },
+      "v081": {
+        "__file__": "/opt/r3/src_v081/cupella/__init__.py",
+        "__version__": "0.8.1",
+        "pools": {
+          "bb_p1_ethcd_ot": {
+            "beta": 0.6058,
+            "gt_flr1": {
+              "emp_flr_pct": 6.45,
+              "matched_gt": 31,
+              "wrong": 2
+            },
+            "gt_flr5": {
+              "emp_flr_pct": 4.88,
+              "matched_gt": 41,
+              "wrong": 2
+            },
+            "psm_1pct": 79,
+            "sites_flr1": 32,
+            "sites_flr5": 43
+          },
+          "bb_p1_hcdit": {
+            "beta": 0.321,
+            "gt_flr1": {
+              "emp_flr_pct": 2.44,
+              "matched_gt": 41,
+              "wrong": 1
+            },
+            "gt_flr5": {
+              "emp_flr_pct": 2.5,
+              "matched_gt": 120,
+              "wrong": 3
+            },
+            "psm_1pct": 426,
+            "sites_flr1": 41,
+            "sites_flr5": 121
+          },
+          "bb_p3_hcdit": {
+            "beta": 0.3719,
+            "gt_flr1": {
+              "emp_flr_pct": 5.45,
+              "matched_gt": 55,
+              "wrong": 3
+            },
+            "gt_flr5": {
+              "emp_flr_pct": 8.78,
+              "matched_gt": 148,
+              "wrong": 13
+            },
+            "psm_1pct": 395,
+            "sites_flr1": 56,
+            "sites_flr5": 149
+          },
+          "ps_p1_hcdot": {
+            "beta": 0.992,
+            "gt_flr1": {
+              "emp_flr_pct": 4.02,
+              "matched_gt": 199,
+              "wrong": 8
+            },
+            "gt_flr5": {
+              "emp_flr_pct": 7.39,
+              "matched_gt": 230,
+              "wrong": 17
+            },
+            "psm_1pct": 316,
+            "sites_flr1": 203,
+            "sites_flr5": 234
+          },
+          "ps_p2_hcdot": {
+            "beta": 0.2264,
+            "gt_flr1": {
+              "emp_flr_pct": 5.08,
+              "matched_gt": 118,
+              "wrong": 6
+            },
+            "gt_flr5": {
+              "emp_flr_pct": 7.69,
+              "matched_gt": 182,
+              "wrong": 14
+            },
+            "psm_1pct": 341,
+            "sites_flr1": 123,
+            "sites_flr5": 188
+          },
+          "ps_p3_hcdot": {
+            "beta": 0.3535,
+            "gt_flr1": {
+              "emp_flr_pct": 7.19,
+              "matched_gt": 139,
+              "wrong": 10
+            },
+            "gt_flr5": {
+              "emp_flr_pct": 11.98,
+              "matched_gt": 192,
+              "wrong": 23
+            },
+            "psm_1pct": 308,
+            "sites_flr1": 141,
+            "sites_flr5": 195
+          }
+        },
+        "unmod_yeast_flr1": 0,
+        "unmod_yeast_flr5": 0,
+        "vmhwm_mb": 6462.55
+      }
+    },
+    "diaphos": {
+      "diaphos_phospho_v080": {
+        "__file__": "/opt/r3/src_v080/cupella/__init__.py",
+        "__version__": "0.8.0",
+        "p1_E": 7,
+        "p1_T": 4019,
+        "p1_eFDP": 1.333,
+        "pf_E": 6,
+        "pf_T": 3923,
+        "pf_eFDP": 1.171,
+        "pg_E": 4,
+        "pg_T": 1119,
+        "pg_eFDP": 2.731,
+        "sites_flr1": 797,
+        "sites_flr1_E": 2,
+        "sites_flr1_eFDP": 1.924,
+        "sites_flr5": 1341,
+        "sites_flr5_E": 8,
+        "sites_flr5_eFDP": 4.574,
+        "u_seq": 1637,
+        "vmhwm_mb": 8022.77,
+        "wall_s": 213.59
+      },
+      "diaphos_phospho_v081": {
+        "__file__": "/opt/r3/src_v081/cupella/__init__.py",
+        "__version__": "0.8.1",
+        "p1_E": 7,
+        "p1_T": 4019,
+        "p1_eFDP": 1.333,
+        "pf_E": 6,
+        "pf_T": 3923,
+        "pf_eFDP": 1.171,
+        "pg_E": 4,
+        "pg_T": 1119,
+        "pg_eFDP": 2.731,
+        "sites_flr1": 797,
+        "sites_flr1_E": 2,
+        "sites_flr1_eFDP": 1.924,
+        "sites_flr5": 1341,
+        "sites_flr5_E": 8,
+        "sites_flr5_eFDP": 4.574,
+        "u_seq": 1637,
+        "vmhwm_mb": 8151.21,
+        "wall_s": 220.31
+      },
+      "diaphos_unmod_v080": {
+        "__file__": "/opt/r3/src_v080/cupella/__init__.py",
+        "__version__": "0.8.0",
+        "cal_anchors": [
+          9,
+          0,
+          11
+        ],
+        "p1_T": 419,
+        "pf_T": 409,
+        "pg_T": 214,
+        "rt_valid": false,
+        "vmhwm_mb": 10876.57,
+        "wall_s": 204.1
+      },
+      "diaphos_unmod_v081": {
+        "__file__": "/opt/r3/src_v081/cupella/__init__.py",
+        "__version__": "0.8.1",
+        "cal_anchors": [
+          9,
+          0,
+          11
+        ],
+        "p1_T": 419,
+        "pf_T": 409,
+        "pg_T": 214,
+        "rt_valid": false,
+        "vmhwm_mb": 10679.4,
+        "wall_s": 187.48
+      },
+      "env": {
+        "cpu_isa_flags": [
+          "avx2",
+          "fma"
+        ],
+        "cpu_model": "unknown",
+        "env_fingerprint_sha256": "afa2ef37b3f964014b5acd87706b59f37516346f5188dcf6db492e1ef947a045",
+        "machine": "x86_64",
+        "os": "Linux",
+        "pkgs": {
+          "numpy": "2.5.5",
+          "pandas": "3.1.2",
+          "pybind11": "3.1.0",
+          "scipy": "1.18.1"
+        },
+        "python": "3.12.10"
+      },
+      "head_sha": "b3c77227aa80a2505f3ed639feb82c5e700c535b",
+      "src_sha256": "4a6dc4692120011f33875326e27218d8ba2e0789cb4fb2c7a638ca301b94d030",
+      "src_tree_sha": "c6e58e66d67b5d4e8b2cb2c03b7acb648a536ea2",
+      "task_id": "diaphos_paired"
+    },
+    "ecoli_lib_seed5": {
+      "v080": {
+        "__file__": "/opt/r3/src_v080/cupella/__init__.py",
+        "__version__": "0.8.0",
+        "flip_any_pct": 1.22,
+        "mean_p1_T": 10182.8,
+        "p1_E": 116,
+        "p1_T": 10189,
+        "p1_eFDP": 1.748,
+        "pf_E": 48,
+        "pf_T": 10123,
+        "pf_eFDP": 0.733,
+        "pg_E": 36,
+        "pg_T": 1563,
+        "pg_eFDP": 4.255,
+        "r_g_exact": 1.123519,
+        "r_p_exact": 1.807952,
+        "raw_p1_T": [
+          10189,
+          10191,
+          10180,
+          10175,
+          10179
+        ],
+        "raw_seeds": [
+          {
+            "p1_E": 116,
+            "p1_T": 10189,
+            "p1_eFDP": 1.748,
+            "pf_E": 48,
+            "pf_T": 10123,
+            "pf_eFDP": 0.733,
+            "pg_E": 36,
+            "pg_T": 1563,
+            "pg_eFDP": 4.255,
+            "seed": 0,
+            "wall_s": 55.97
+          },
+          {
+            "p1_E": 115,
+            "p1_T": 10191,
+            "p1_eFDP": 1.733,
+            "pf_E": 50,
+            "pf_T": 10119,
+            "pf_eFDP": 0.764,
+            "pg_E": 38,
+            "pg_T": 1561,
+            "pg_eFDP": 4.492,
+            "seed": 1,
+            "wall_s": 52.03
+          },
+          {
+            "p1_E": 117,
+            "p1_T": 10180,
+            "p1_eFDP": 1.765,
+            "pf_E": 53,
+            "pf_T": 10116,
+            "pf_eFDP": 0.809,
+            "pg_E": 44,
+            "pg_T": 1564,
+            "pg_eFDP": 5.172,
+            "seed": 2,
+            "wall_s": 52.97
+          },
+          {
+            "p1_E": 113,
+            "p1_T": 10175,
+            "p1_eFDP": 1.706,
+            "pf_E": 49,
+            "pf_T": 10110,
+            "pf_eFDP": 0.749,
+            "pg_E": 36,
+            "pg_T": 1563,
+            "pg_eFDP": 4.255,
+            "seed": 3,
+            "wall_s": 53.32
+          },
+          {
+            "p1_E": 110,
+            "p1_T": 10179,
+            "p1_eFDP": 1.66,
+            "pf_E": 48,
+            "pf_T": 10110,
+            "pf_eFDP": 0.734,
+            "pg_E": 37,
+            "pg_T": 1564,
+            "pg_eFDP": 4.368,
+            "seed": 4,
+            "wall_s": 52.71
+          }
+        ],
+        "sd": 6.87,
+        "seed": 0,
+        "vmhwm_mb": 5542.77,
+        "wall_s": 55.97
+      },
+      "v081": {
+        "__file__": "/opt/r3/src_v081/cupella/__init__.py",
+        "__version__": "0.8.1",
+        "flip_any_pct": 1.22,
+        "mean_p1_T": 10182.8,
+        "p1_E": 116,
+        "p1_T": 10189,
+        "p1_eFDP": 1.748,
+        "pf_E": 48,
+        "pf_T": 10123,
+        "pf_eFDP": 0.733,
+        "pg_E": 36,
+        "pg_T": 1563,
+        "pg_eFDP": 4.255,
+        "r_g_exact": 1.123519,
+        "r_p_exact": 1.807952,
+        "raw_p1_T": [
+          10189,
+          10191,
+          10180,
+          10175,
+          10179
+        ],
+        "raw_seeds": [
+          {
+            "p1_E": 116,
+            "p1_T": 10189,
+            "p1_eFDP": 1.748,
+            "pf_E": 48,
+            "pf_T": 10123,
+            "pf_eFDP": 0.733,
+            "pg_E": 36,
+            "pg_T": 1563,
+            "pg_eFDP": 4.255,
+            "seed": 0,
+            "wall_s": 55.85
+          },
+          {
+            "p1_E": 115,
+            "p1_T": 10191,
+            "p1_eFDP": 1.733,
+            "pf_E": 50,
+            "pf_T": 10119,
+            "pf_eFDP": 0.764,
+            "pg_E": 38,
+            "pg_T": 1561,
+            "pg_eFDP": 4.492,
+            "seed": 1,
+            "wall_s": 52
+          },
+          {
+            "p1_E": 117,
+            "p1_T": 10180,
+            "p1_eFDP": 1.765,
+            "pf_E": 53,
+            "pf_T": 10116,
+            "pf_eFDP": 0.809,
+            "pg_E": 44,
+            "pg_T": 1564,
+            "pg_eFDP": 5.172,
+            "seed": 2,
+            "wall_s": 52.78
+          },
+          {
+            "p1_E": 113,
+            "p1_T": 10175,
+            "p1_eFDP": 1.706,
+            "pf_E": 49,
+            "pf_T": 10110,
+            "pf_eFDP": 0.749,
+            "pg_E": 36,
+            "pg_T": 1563,
+            "pg_eFDP": 4.255,
+            "seed": 3,
+            "wall_s": 52.99
+          },
+          {
+            "p1_E": 110,
+            "p1_T": 10179,
+            "p1_eFDP": 1.66,
+            "pf_E": 48,
+            "pf_T": 10110,
+            "pf_eFDP": 0.734,
+            "pg_E": 37,
+            "pg_T": 1564,
+            "pg_eFDP": 4.368,
+            "seed": 4,
+            "wall_s": 52.72
+          }
+        ],
+        "sd": 6.87,
+        "seed": 0,
+        "vmhwm_mb": 5580.38,
+        "wall_s": 55.85
+      }
+    },
+    "ecoli_own": {
+      "v080": {
+        "__file__": "/opt/r3/src_v080/cupella/__init__.py",
+        "__version__": "0.8.0",
+        "call_sha": "a6908aa51d44862c",
+        "ox_diag": {
+          "coelute_sep_pct": 83.44,
+          "coelute_sep_win": 126,
+          "coelute_shared_pct": 100,
+          "coelute_shared_win": 1,
+          "coelute_shared_zero_ms1": 0,
+          "n_ox_1pct": 2565,
+          "n_un_1pct": 10531,
+          "ox_zero_ms1": 167,
+          "ox_zero_ms1_pct": 6.51,
+          "paired_sep_win": 151,
+          "paired_shared_win": 1,
+          "rt_win_min": 0.25,
+          "un_zero_ms1_pct": 5.8
+        },
+        "p1_E": 129,
+        "p1_T": 12967,
+        "p1_eFDP": 1.97,
+        "pf_E": 56,
+        "pf_T": 12877,
+        "pf_eFDP": 0.866,
+        "pg_E": 36,
+        "pg_T": 1549,
+        "pg_eFDP": 4.543,
+        "vmhwm_mb": 4658.58,
+        "wall_s": 140.95
+      },
+      "v081": {
+        "__file__": "/opt/r3/src_v081/cupella/__init__.py",
+        "__version__": "0.8.1",
+        "call_sha": "a6908aa51d44862c",
+        "export_roundtrip": {
+          "n_targets_orig": 311531,
+          "n_targets_reload": 311531,
+          "reload_pf_T": 12308,
+          "reload_pg_T": 1567,
+          "reload_wall_s": 84.58,
+          "tsv_bytes": 444230805
+        },
+        "ox_diag": {
+          "coelute_sep_pct": 83.44,
+          "coelute_sep_win": 126,
+          "coelute_shared_pct": 100,
+          "coelute_shared_win": 1,
+          "coelute_shared_zero_ms1": 0,
+          "n_ox_1pct": 2565,
+          "n_un_1pct": 10531,
+          "ox_zero_ms1": 167,
+          "ox_zero_ms1_pct": 6.51,
+          "paired_sep_win": 151,
+          "paired_shared_win": 1,
+          "rt_win_min": 0.25,
+          "un_zero_ms1_pct": 5.8
+        },
+        "p1_E": 129,
+        "p1_T": 12967,
+        "p1_eFDP": 1.97,
+        "pf_E": 56,
+        "pf_T": 12877,
+        "pf_eFDP": 0.866,
+        "pg_E": 36,
+        "pg_T": 1549,
+        "pg_eFDP": 4.543,
+        "vmhwm_mb": 6241.6,
+        "wall_s": 138.85
+      }
+    },
+    "swath": {
+      "env": {
+        "cpu_isa_flags": [
+          "avx2",
+          "fma"
+        ],
+        "cpu_model": "unknown",
+        "env_fingerprint_sha256": "afa2ef37b3f964014b5acd87706b59f37516346f5188dcf6db492e1ef947a045",
+        "machine": "x86_64",
+        "os": "Linux",
+        "pkgs": {
+          "numpy": "2.5.5",
+          "pandas": "3.1.2",
+          "pybind11": "3.1.0",
+          "scipy": "1.18.1"
+        },
+        "python": "3.12.10"
+      },
+      "head_sha": "b3c77227aa80a2505f3ed639feb82c5e700c535b",
+      "src_sha256": "4a6dc4692120011f33875326e27218d8ba2e0789cb4fb2c7a638ca301b94d030",
+      "src_tree_sha": "c6e58e66d67b5d4e8b2cb2c03b7acb648a536ea2",
+      "swath_lib_v080": {
+        "__file__": "/opt/r3/src_v080/cupella/__init__.py",
+        "__version__": "0.8.0",
+        "p1_E": 86,
+        "p1_T": 15368,
+        "p1_eFDP": 1.113,
+        "pf_E": 15,
+        "pf_T": 15073,
+        "pf_eFDP": 0.199,
+        "pg_E": 8,
+        "pg_T": 2405,
+        "pg_eFDP": 0.718,
+        "vmhwm_mb": 21035.61,
+        "wall_s": 488.05
+      },
+      "swath_lib_v081": {
+        "__file__": "/opt/r3/src_v081/cupella/__init__.py",
+        "__version__": "0.8.1",
+        "p1_E": 86,
+        "p1_T": 15368,
+        "p1_eFDP": 1.113,
+        "pf_E": 15,
+        "pf_T": 15077,
+        "pf_eFDP": 0.199,
+        "pg_E": 8,
+        "pg_T": 2411,
+        "pg_eFDP": 0.716,
+        "vmhwm_mb": 21042.39,
+        "wall_s": 460.46
+      },
+      "task_id": "swath_lib_paired"
+    },
+    "hela": {
+      "env": {
+        "cpu_isa_flags": [
+          "avx2",
+          "fma"
+        ],
+        "cpu_model": "unknown",
+        "env_fingerprint_sha256": "afa2ef37b3f964014b5acd87706b59f37516346f5188dcf6db492e1ef947a045",
+        "machine": "x86_64",
+        "os": "Linux",
+        "pkgs": {
+          "numpy": "2.5.5",
+          "pandas": "3.1.2",
+          "pybind11": "3.1.0",
+          "scipy": "1.18.1"
+        },
+        "python": "3.12.10"
+      },
+      "head_sha": "b3c77227aa80a2505f3ed639feb82c5e700c535b",
+      "hela_lib_v080": {
+        "__file__": "/opt/r3/src_v080/cupella/__init__.py",
+        "__version__": "0.8.0",
+        "p1_E": 385,
+        "p1_T": 66665,
+        "p1_eFDP": 1.148,
+        "pf_E": 100,
+        "pf_T": 66094,
+        "pf_eFDP": 0.302,
+        "pg_E": 87,
+        "pg_T": 6568,
+        "pg_eFDP": 2.83,
+        "vmhwm_mb": 19216.47,
+        "wall_s": 375.86
+      },
+      "hela_lib_v081": {
+        "__file__": "/opt/r3/src_v081/cupella/__init__.py",
+        "__version__": "0.8.1",
+        "p1_E": 385,
+        "p1_T": 66665,
+        "p1_eFDP": 1.148,
+        "pf_E": 100,
+        "pf_T": 66097,
+        "pf_eFDP": 0.302,
+        "pg_E": 87,
+        "pg_T": 6571,
+        "pg_eFDP": 2.829,
+        "vmhwm_mb": 19152.86,
+        "wall_s": 360.97
+      },
+      "src_sha256": "4a6dc4692120011f33875326e27218d8ba2e0789cb4fb2c7a638ca301b94d030",
+      "src_tree_sha": "c6e58e66d67b5d4e8b2cb2c03b7acb648a536ea2",
+      "task_id": "hela_lib_paired"
+    },
+    "mouse": {
+      "env": {
+        "cpu_isa_flags": [
+          "avx2",
+          "fma"
+        ],
+        "cpu_model": "unknown",
+        "env_fingerprint_sha256": "afa2ef37b3f964014b5acd87706b59f37516346f5188dcf6db492e1ef947a045",
+        "machine": "x86_64",
+        "os": "Linux",
+        "pkgs": {
+          "numpy": "2.5.5",
+          "pandas": "3.1.2",
+          "pybind11": "3.1.0",
+          "scipy": "1.18.1"
+        },
+        "python": "3.12.10"
+      },
+      "head_sha": "b3c77227aa80a2505f3ed639feb82c5e700c535b",
+      "mouse_lib_v080": {
+        "__file__": "/opt/r3/src_v080/cupella/__init__.py",
+        "__version__": "0.8.0",
+        "p1_E": 420,
+        "p1_T": 70292,
+        "p1_eFDP": 1.188,
+        "pf_E": 111,
+        "pf_T": 69755,
+        "pf_eFDP": 0.318,
+        "pg_E": 85,
+        "pg_T": 7012,
+        "pg_eFDP": 2.433,
+        "vmhwm_mb": 19278.66,
+        "wall_s": 416.34
+      },
+      "mouse_lib_v081": {
+        "__file__": "/opt/r3/src_v081/cupella/__init__.py",
+        "__version__": "0.8.1",
+        "p1_E": 420,
+        "p1_T": 70294,
+        "p1_eFDP": 1.188,
+        "pf_E": 111,
+        "pf_T": 69758,
+        "pf_eFDP": 0.318,
+        "pg_E": 85,
+        "pg_T": 7012,
+        "pg_eFDP": 2.433,
+        "vmhwm_mb": 19189.05,
+        "wall_s": 398.75
+      },
+      "src_sha256": "4a6dc4692120011f33875326e27218d8ba2e0789cb4fb2c7a638ca301b94d030",
+      "src_tree_sha": "c6e58e66d67b5d4e8b2cb2c03b7acb648a536ea2",
+      "task_id": "mouse_lib_paired"
+    },
+    "exploris4": {
+      "env": {
+        "cpu_isa_flags": [
+          "avx2",
+          "fma"
+        ],
+        "cpu_model": "unknown",
+        "env_fingerprint_sha256": "afa2ef37b3f964014b5acd87706b59f37516346f5188dcf6db492e1ef947a045",
+        "machine": "x86_64",
+        "os": "Linux",
+        "pkgs": {
+          "numpy": "2.5.5",
+          "pandas": "3.1.2",
+          "pybind11": "3.1.0",
+          "scipy": "1.18.1"
+        },
+        "python": "3.12.10"
+      },
+      "exploris4_lib_v080": {
+        "__file__": "/opt/r3/src_v080/cupella/__init__.py",
+        "__version__": "0.8.0",
+        "p1_E": 319,
+        "p1_T": 57861,
+        "p1_eFDP": 1.097,
+        "pf_E": 93,
+        "pf_T": 57196,
+        "pf_eFDP": 0.325,
+        "pg_E": 75,
+        "pg_T": 8065,
+        "pg_eFDP": 2.094,
+        "quant": {
+          "ECOLI": {
+            "abs_bias": 0.1245,
+            "iqr": 0.3974,
+            "med": 3.0454,
+            "n": 275
+          },
+          "HUMAN": {
+            "abs_bias": 0.0092,
+            "iqr": 0.2111,
+            "med": 0.0092,
+            "n": 4997
+          },
+          "YEAST": {
+            "abs_bias": 0.0161,
+            "iqr": 0.4543,
+            "med": -3.1861,
+            "n": 411
+          }
+        },
+        "vmhwm_mb": 25388.87,
+        "wall_s": 1353.59
+      },
+      "exploris4_lib_v081": {
+        "__file__": "/opt/r3/src_v081/cupella/__init__.py",
+        "__version__": "0.8.1",
+        "p1_E": 320,
+        "p1_T": 57770,
+        "p1_eFDP": 1.102,
+        "pf_E": 86,
+        "pf_T": 57059,
+        "pf_eFDP": 0.301,
+        "pg_E": 64,
+        "pg_T": 8013,
+        "pg_eFDP": 1.8,
+        "quant": {
+          "ECOLI": {
+            "abs_bias": 0.1249,
+            "iqr": 0.3974,
+            "med": 3.045,
+            "n": 275
+          },
+          "HUMAN": {
+            "abs_bias": 0.0091,
+            "iqr": 0.2109,
+            "med": 0.0091,
+            "n": 4990
+          },
+          "YEAST": {
+            "abs_bias": 0.0109,
+            "iqr": 0.4512,
+            "med": -3.1808,
+            "n": 411
+          }
+        },
+        "vmhwm_mb": 25392.31,
+        "wall_s": 1289.78
+      },
+      "head_sha": "b3c77227aa80a2505f3ed639feb82c5e700c535b",
+      "src_sha256": "4a6dc4692120011f33875326e27218d8ba2e0789cb4fb2c7a638ca301b94d030",
+      "src_tree_sha": "c6e58e66d67b5d4e8b2cb2c03b7acb648a536ea2",
+      "task_id": "exploris4_paired"
+    },
+    "null_mbr": {
+      "env": {
+        "cpu_isa_flags": [
+          "avx2",
+          "fma"
+        ],
+        "cpu_model": "unknown",
+        "env_fingerprint_sha256": "afa2ef37b3f964014b5acd87706b59f37516346f5188dcf6db492e1ef947a045",
+        "machine": "x86_64",
+        "os": "Linux",
+        "pkgs": {
+          "numpy": "2.5.5",
+          "pandas": "3.1.2",
+          "pybind11": "3.1.0",
+          "scipy": "1.18.1"
+        },
+        "python": "3.12.10"
+      },
+      "head_sha": "b3c77227aa80a2505f3ed639feb82c5e700c535b",
+      "null_mbr_lib_v080": {
+        "__file__": "/opt/r3/src_v080/cupella/__init__.py",
+        "__version__": "0.8.0",
+        "mbr_null": {
+          "ECOLI": {
+            "don_cond_pct": 0.471,
+            "don_k": 4,
+            "don_tot": 849,
+            "false_k": 8,
+            "rate_pct": 0.938,
+            "total": 853
+          },
+          "ENTRAP": {
+            "don_cond_pct": 22.857,
+            "don_k": 8,
+            "don_tot": 35,
+            "false_k": 43,
+            "rate_pct": 61.429,
+            "total": 70
+          },
+          "YEAST": {
+            "don_cond_pct": 0.806,
+            "don_k": 11,
+            "don_tot": 1365,
+            "false_k": 20,
+            "rate_pct": 1.456,
+            "total": 1374
+          }
+        },
+        "mbr_null_rpg_001": {
+          "ECOLI": {
+            "don_cond_pct": 0.471,
+            "don_k": 4,
+            "don_tot": 849,
+            "false_k": 8,
+            "rate_pct": 0.938,
+            "total": 853
+          },
+          "ENTRAP": {
+            "don_cond_pct": 22.857,
+            "don_k": 8,
+            "don_tot": 35,
+            "false_k": 43,
+            "rate_pct": 61.429,
+            "total": 70
+          },
+          "YEAST": {
+            "don_cond_pct": 0.806,
+            "don_k": 11,
+            "don_tot": 1365,
+            "false_k": 20,
+            "rate_pct": 1.456,
+            "total": 1374
+          }
+        },
+        "p1_E": 497,
+        "p1_T": 83407,
+        "p1_eFDP": 1.185,
+        "pf_E": 140,
+        "pf_T": 82441,
+        "pf_eFDP": 0.339,
+        "pg_E": 110,
+        "pg_T": 8982,
+        "pg_eFDP": 2.749,
+        "vmhwm_mb": 27820.41,
+        "wall_s": 1152.83
+      },
+      "null_mbr_lib_v081": {
+        "__file__": "/opt/r3/src_v081/cupella/__init__.py",
+        "__version__": "0.8.1",
+        "mbr_null": {
+          "ECOLI": {
+            "don_cond_pct": 0.468,
+            "don_k": 4,
+            "don_tot": 855,
+            "false_k": 8,
+            "rate_pct": 0.931,
+            "total": 859
+          },
+          "ENTRAP": {
+            "don_cond_pct": 21.053,
+            "don_k": 8,
+            "don_tot": 38,
+            "false_k": 43,
+            "rate_pct": 58.904,
+            "total": 73
+          },
+          "YEAST": {
+            "don_cond_pct": 0.805,
+            "don_k": 11,
+            "don_tot": 1367,
+            "false_k": 18,
+            "rate_pct": 1.31,
+            "total": 1374
+          }
+        },
+        "mbr_null_rpg_001": {
+          "ECOLI": {
+            "don_cond_pct": 0.468,
+            "don_k": 4,
+            "don_tot": 855,
+            "false_k": 8,
+            "rate_pct": 0.931,
+            "total": 859
+          },
+          "ENTRAP": {
+            "don_cond_pct": 21.053,
+            "don_k": 8,
+            "don_tot": 38,
+            "false_k": 43,
+            "rate_pct": 58.904,
+            "total": 73
+          },
+          "YEAST": {
+            "don_cond_pct": 0.805,
+            "don_k": 11,
+            "don_tot": 1367,
+            "false_k": 18,
+            "rate_pct": 1.31,
+            "total": 1374
+          }
+        },
+        "p1_E": 498,
+        "p1_T": 83407,
+        "p1_eFDP": 1.187,
+        "pf_E": 146,
+        "pf_T": 82448,
+        "pf_eFDP": 0.354,
+        "pg_E": 115,
+        "pg_T": 8980,
+        "pg_eFDP": 2.873,
+        "vmhwm_mb": 27880.01,
+        "wall_s": 1435.63
+      },
+      "src_sha256": "4a6dc4692120011f33875326e27218d8ba2e0789cb4fb2c7a638ca301b94d030",
+      "src_tree_sha": "c6e58e66d67b5d4e8b2cb2c03b7acb648a536ea2",
       "task_id": "null_mbr_paired"
     }
   }

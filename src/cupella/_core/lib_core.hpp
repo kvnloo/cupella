@@ -421,6 +421,95 @@ inline int first_idx_ge(const double aa_m20[20], double thresh) {
 // decoys. Each decoy's precursor m/z matches its mutated sequence and its iRT is shifted in
 // empirical quantile-normal (probit) space by a terminal-aware 124-parameter Ridge model.
 // ion_type_code: 0='b', 1='y', 2=other/shift.
+
+// Project a target's modified sequence string onto its mutated decoy sequence (same length L;
+// only positions 1 and L-2 mutate in expand_library_with_decoys_cpp). Preserves N-terminal and
+// per-residue modification tags so decoy theoretical b/y ions match shifted library fragment m/z
+// 100% symmetrically. Drops Carbamidomethyl/UniMod:4 when a mutated C becomes non-C (since
+// AA20_BY_MASS already includes static carbamidomethyl-C mass in db/dy).
+inline std::string project_mod_seq_to_decoy(
+    std::string_view tgt_mseq,
+    std::string_view dseq,
+    int32_t decoy_rank
+) {
+    auto is_carbam_tag = [](std::string_view tag) noexcept -> bool {
+        if (tag == "UniMod:4" || tag == "UNIMOD:4" || tag == "Carbamidomethyl") return true;
+        if (!tag.empty() && (tag[0] == '+' || (tag[0] >= '0' && tag[0] <= '9'))) {
+            char buf[48];
+            size_t len = std::min(tag.size(), sizeof(buf) - 1);
+            std::memcpy(buf, tag.data(), len);
+            buf[len] = '\0';
+            char* endp = nullptr;
+            double v = std::strtod(buf, &endp);
+            if (endp != buf && std::isfinite(v) && std::abs(v - 57.021463735) < 0.01) return true;
+        }
+        return false;
+    };
+    std::string out;
+    out.reserve(tgt_mseq.size() + 16);
+    out.append("DECOY_");
+    out.append(std::to_string(decoy_rank));
+    out.push_back('_');
+    if (tgt_mseq.empty() || dseq.empty()) {
+        out.append(dseq);
+        return out;
+    }
+    const bool tgt_explicit_carbam = (tgt_mseq.find("UniMod:4") != std::string_view::npos ||
+                                      tgt_mseq.find("UNIMOD:4") != std::string_view::npos ||
+                                      tgt_mseq.find("Carbamidomethyl") != std::string_view::npos);
+    size_t pos = 0;
+    size_t res_idx = 0;
+    const size_t n = tgt_mseq.size();
+    while (pos < n) {
+        char c = tgt_mseq[pos];
+        if (c == '_' || c == '-') {
+            out.push_back(c);
+            ++pos;
+            continue;
+        }
+        if (c == '(' || c == '[') {
+            char close = (c == '(') ? ')' : ']';
+            size_t end = tgt_mseq.find(close, pos + 1);
+            if (end == std::string_view::npos) { out.append(tgt_mseq.substr(pos)); break; }
+            out.append(tgt_mseq.substr(pos, end - pos + 1));
+            pos = end + 1;
+            continue;
+        }
+        if (detail_lib::aa_to_idx20(c) >= 0 && res_idx < dseq.size()) {
+            char dc = dseq[res_idx];
+            out.push_back(dc);
+            ++pos;
+            bool had_carbam = false;
+            while (pos < n && (tgt_mseq[pos] == '(' || tgt_mseq[pos] == '[')) {
+                char close = (tgt_mseq[pos] == '(') ? ')' : ']';
+                size_t end = tgt_mseq.find(close, pos + 1);
+                if (end == std::string_view::npos) { out.append(tgt_mseq.substr(pos)); pos = n; break; }
+                std::string_view inner = tgt_mseq.substr(pos + 1, end - pos - 1);
+                bool cb = is_carbam_tag(inner);
+                if (cb) had_carbam = true;
+                if (!(c == 'C' && dc != 'C' && cb)) {
+                    out.append(tgt_mseq.substr(pos, end - pos + 1));
+                }
+                pos = end + 1;
+            }
+            if (c != 'C' && dc == 'C' && tgt_explicit_carbam && !had_carbam) {
+                out.append("(UniMod:4)");
+            }
+            ++res_idx;
+        } else {
+            out.push_back(c);
+            ++pos;
+        }
+    }
+    if (res_idx != dseq.size()) {
+        out.assign("DECOY_");
+        out.append(std::to_string(decoy_rank));
+        out.push_back('_');
+        out.append(dseq);
+    }
+    return out;
+}
+
 inline BuiltDecoyLib expand_library_with_decoys(
     const std::vector<std::string>& tgt_seq,
     const double* tgt_pmz,

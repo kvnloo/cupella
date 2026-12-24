@@ -153,6 +153,7 @@ static py::dict run_to_dict(const SpectraRun& r) {
     d["iso_lower"] = vec_to_np(r.iso_lower);
     d["iso_upper"] = vec_to_np(r.iso_upper);
     d["precursor_charge"] = vec_to_np(r.precursor_charge);
+    d["parent_spec_idx"] = vec_to_np(r.parent_spec_idx);
     return d;
 }
 
@@ -166,7 +167,8 @@ static SpectraRun build_run_from_arrays(
     py::array_t<double, py::array::c_style | py::array::forcecast> precursor_mz,
     py::array_t<double, py::array::c_style | py::array::forcecast> iso_lower,
     py::array_t<double, py::array::c_style | py::array::forcecast> iso_upper,
-    py::array_t<int32_t, py::array::c_style | py::array::forcecast> precursor_charge
+    py::array_t<int32_t, py::array::c_style | py::array::forcecast> precursor_charge,
+    std::optional<py::array_t<int32_t, py::array::c_style | py::array::forcecast>> parent_spec_idx = std::nullopt
 ) {
     SpectraRun r;
     r.n_spectra = static_cast<int64_t>(ms_level.size());
@@ -205,6 +207,12 @@ static SpectraRun build_run_from_arrays(
     r.iso_lower.assign(iso_lower.data(), iso_lower.data() + iso_lower.size());
     r.iso_upper.assign(iso_upper.data(), iso_upper.data() + iso_upper.size());
     r.precursor_charge.assign(precursor_charge.data(), precursor_charge.data() + precursor_charge.size());
+    if (parent_spec_idx.has_value()) {
+        if (parent_spec_idx->size() != r.n_spectra) throw std::runtime_error("parent_spec_idx length must equal n_spectra");
+        r.parent_spec_idx.assign(parent_spec_idx->data(), parent_spec_idx->data() + parent_spec_idx->size());
+    } else {
+        r.parent_spec_idx.assign(static_cast<size_t>(r.n_spectra), -1);
+    }
     canonicalize_run_order(r);
     return r;
 }
@@ -1040,10 +1048,7 @@ static py::object load_tsv_library_mmap_cpp(
             char hdr_buf[24];
             auto r = std::to_chars(hdr_buf, hdr_buf + 24, dr);
             size_t hl = static_cast<size_t>(r.ptr - hdr_buf);
-            tmp_s.assign("DECOY_", 6);
-            tmp_s.append(hdr_buf, hl);
-            tmp_s.push_back('_');
-            tmp_s.append(ps);
+            tmp_s = project_mod_seq_to_decoy(tgt_mseq[oi], ps, dr);
             PyObject* om = PyUnicode_FromStringAndSize(tmp_s.data(), static_cast<Py_ssize_t>(tmp_s.size()));
             if (!om) cleanup_and_throw();
             PyList_SET_ITEM(l_mseq, static_cast<Py_ssize_t>(i), om);
@@ -1179,6 +1184,7 @@ PYBIND11_MODULE(_cupella_ext, m) {
             d["iso_lower"] = vec_to_np(r.iso_lower);
             d["iso_upper"] = vec_to_np(r.iso_upper);
             d["precursor_charge"] = vec_to_np(r.precursor_charge);
+            d["parent_spec_idx"] = vec_to_np(r.parent_spec_idx);
             return d;
         })
         .def("spectrum_peaks", [](const SpectraRun& r, int64_t idx) {
@@ -1199,7 +1205,11 @@ PYBIND11_MODULE(_cupella_ext, m) {
           py::call_guard<py::gil_scoped_release>());
     m.def("read_mgf", &read_mgf, py::arg("path"),
           py::call_guard<py::gil_scoped_release>());
-    m.def("from_arrays", &build_run_from_arrays);
+    m.def("from_arrays", &build_run_from_arrays,
+          py::arg("offsets"), py::arg("mz"), py::arg("intensity"), py::arg("scan_num"),
+          py::arg("ms_level"), py::arg("rt_min"), py::arg("precursor_mz"),
+          py::arg("iso_lower"), py::arg("iso_upper"), py::arg("precursor_charge"),
+          py::arg("parent_spec_idx") = py::none());
 
     py::class_<DigestDB>(m, "DigestDB")
         .def_readonly("n_pairs", &DigestDB::n_pairs)
@@ -1326,21 +1336,24 @@ PYBIND11_MODULE(_cupella_ext, m) {
               const int64_t n_spec = run.n_spectra;
               {
                   py::gil_scoped_release rel;
-#ifdef _OPENMP
-                  int nt = n_threads > 0 ? n_threads : omp_get_max_threads();
-                  #pragma omp parallel for num_threads(nt) schedule(static) if(nt > 1 && n_h > 256)
-#else
-                  (void)n_threads;
-#endif
-                  for (py::ssize_t i = 0; i < n_h; ++i) {
-                      double* row = op + i * n_ch;
-                      const int32_t si = sp[i];
-                      if (si < 0 || si >= n_spec) {
-                          for (py::ssize_t c = 0; c < n_ch; ++c) row[c] = 0.0;
-                          continue;
+                  // Build MS2 -> linked MS3 child index strictly when linked MS3 (SPS-MS3) scans exist.
+                  std::vector<std::vector<int32_t>> ms3_children;
+                  bool has_ms3 = false;
+                  if (run.parent_spec_idx.size() == static_cast<size_t>(n_spec)) {
+                      for (int64_t j = 0; j < n_spec; ++j) {
+                          int32_t p = run.parent_spec_idx[static_cast<size_t>(j)];
+                          if (run.ms_level[static_cast<size_t>(j)] == 3 && p >= 0 && p < n_spec) {
+                              if (!has_ms3) {
+                                  ms3_children.resize(static_cast<size_t>(n_spec));
+                                  has_ms3 = true;
+                              }
+                              ms3_children[static_cast<size_t>(p)].push_back(static_cast<int32_t>(j));
+                          }
                       }
-                      const int64_t lo = off[si];
-                      const int64_t hi = off[si + 1];
+                  }
+                  auto accum_spec = [&](int32_t s_idx, double* row) {
+                      const int64_t lo = off[s_idx];
+                      const int64_t hi = off[s_idx + 1];
                       for (py::ssize_t c = 0; c < n_ch; ++c) {
                           const double target = rmz[c];
                           const double tol = std::min(tol_da_cap, target * tol_ppm * 1e-6);
@@ -1349,7 +1362,26 @@ PYBIND11_MODULE(_cupella_ext, m) {
                           for (; it < mz + hi && *it <= target + tol; ++it) {
                               sum_i += static_cast<double>(inten[it - mz]);
                           }
-                          row[c] = sum_i;
+                          row[c] += sum_i;
+                      }
+                  };
+#ifdef _OPENMP
+                  int nt = n_threads > 0 ? n_threads : omp_get_max_threads();
+                  #pragma omp parallel for num_threads(nt) schedule(static) if(nt > 1 && n_h > 256)
+#else
+                  (void)n_threads;
+#endif
+                  for (py::ssize_t i = 0; i < n_h; ++i) {
+                      double* row = op + i * n_ch;
+                      for (py::ssize_t c = 0; c < n_ch; ++c) row[c] = 0.0;
+                      const int32_t si = sp[i];
+                      if (si < 0 || si >= n_spec) continue;
+                      if (has_ms3 && !ms3_children[static_cast<size_t>(si)].empty()) {
+                          for (int32_t c_idx : ms3_children[static_cast<size_t>(si)]) {
+                              accum_spec(c_idx, row);
+                          }
+                      } else {
+                          accum_spec(si, row);
                       }
                   }
               }
@@ -2337,6 +2369,9 @@ PYBIND11_MODULE(_cupella_ext, m) {
        py::arg("n_threads"), py::arg("null_med") = 0.0, py::arg("fint_lib") = py::none(),
       py::arg("mod_seqs") = py::none(), py::arg("lib_charge") = py::none(), py::arg("default_carbam_c") = false);
 
+    m.def("project_mod_seq_to_decoy", [](const std::string& tgt_mseq, const std::string& dseq, int32_t dr) {
+        return project_mod_seq_to_decoy(tgt_mseq, dseq, dr);
+    });
     m.def("load_tsv_library_mmap", &load_tsv_library_mmap_cpp,
           py::arg("path"), py::arg("n_decoys_per_target") = 3,
           py::arg("max_frags_per_prec") = 12, py::arg("n_threads") = 0, py::arg("decoy_seed") = uint64_t{0});

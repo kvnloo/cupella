@@ -49,6 +49,7 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--threads", type=int, default=None, help="CPU thread count")
     sp.add_argument("--out", required=True, help="Output directory")
     sp.add_argument("--h5ad", action="store_true", help="Also write protein_matrix.h5ad AnnData")
+    sp.add_argument("--save-library", default=None, help="Export the self-trained (or loaded) DIA spectral library to a reusable TSV file")
     sp.add_argument("--all-rows", action="store_true", help="Write all unfiltered rows to psms.tsv and peptides.tsv (default filters to q <= max(fdr, 0.05))")
 
     args = ap.parse_args(argv)
@@ -65,6 +66,9 @@ def main(argv: list[str] | None = None) -> int:
                 flr=args.flr,
                 threads=args.threads,
             )
+            if args.save_library:
+                exported = res.export_own_library(args.save_library)
+                res.diagnostics["saved_library_path"] = str(exported)
             out_dir = Path(args.out)
             res.write(out_dir, write_h5ad=args.h5ad, write_all=args.all_rows)
             _atomic_write_json(out_dir / "diagnostics.json", res.diagnostics)

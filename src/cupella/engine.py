@@ -53,7 +53,7 @@ from .mixture import (
     match_table,
     model_folds,
 )
-from .library import SpectralLibrary, build_insilico_library, load_tsv_library, read_fasta
+from .library import SpectralLibrary, build_insilico_library, load_tsv_library, read_fasta, write_tsv_library
 from .own_library import calibrate_direct, complete_groups, elution_width, form_keys, form_signatures, join_libraries, mixture_calibration, no_matches, peptidoform_strata, predicted_library
 from .ptm import (
     finalize_phospho_localization,
@@ -88,6 +88,13 @@ class CupellaResult:
     precursor_counts: pd.DataFrame
     run_metadata: pd.DataFrame
     diagnostics: dict[str, Any] = field(default_factory=dict)
+    own_library: SpectralLibrary | None = field(default=None, repr=False)
+
+    def export_own_library(self, tsv_path: str | Path) -> Path:
+        """Export the self-trained library-free DIA SpectralLibrary to a reusable TSV file."""
+        if self.own_library is None:
+            raise ValueError("No self-trained DIA library is attached to this CupellaResult")
+        return write_tsv_library(self.own_library, tsv_path)
 
     def to_anndata(self) -> Any:
         if self.proteins.empty or "is_target" not in self.proteins.columns:
@@ -547,7 +554,12 @@ _TMT_KITS = {
         ],
     ),
 }
+_TMT_KITS["tmt18"] = (
+    304.207146,
+    list(_TMT_KITS["tmtpro"][1]) + [("134C", 134.154565), ("135N", 135.151600)],
+)
 _TMT_KITS["tmt16"] = _TMT_KITS["tmtpro"]
+_TMT_KITS["tmtpro18"] = _TMT_KITS["tmt18"]
 
 _BUILTIN_VAR_MODS: dict[str, tuple[int, str, float]] = {
     "acetyl@n-term": (1, "", 42.010565),
@@ -600,7 +612,7 @@ def _parse_modifications_ext(
         elif tok in _TMT_KITS:
             if tmt_kit is not None:
                 raise ValueError(f"Duplicate or conflicting TMT kit specified: {tmt_kit} vs {m}")
-            tmt_kit = "tmtpro" if tok == "tmt16" else tok
+            tmt_kit = "tmtpro" if tok == "tmt16" else ("tmt18" if tok == "tmtpro18" else tok)
             mass_tag = _TMT_KITS[tmt_kit][0]
             cstat.append(("K", mass_tag))
             cstat.append(("N-term", mass_tag))
@@ -4535,9 +4547,11 @@ def search(
             first_run=first_run, pala_req=pala, carbam_req=carbam,
         )
         if library is None:
+            result.own_library = lib_obj
             result.diagnostics["own_library"] = own
             result.diagnostics["library_source"] = own.get("library_source", "own_learned")
         else:
+            result.own_library = lib_obj
             result.diagnostics["library_source"] = "external"
         return result
 
@@ -4546,3 +4560,12 @@ def search(
         paths, fasta_path, ox_m, phos, pala, carbam, fdr, flr, n_threads, design_df,
         first_run=first_run, custom_var_mods=cvar_mods, custom_static_mods=cstat_mods, tmt_kit=tmt_kit, enzyme=enzyme,
     )
+
+
+def export_own_library(source: CupellaResult | SpectralLibrary, tsv_path: str | Path) -> Path:
+    """Export a self-trained DIA SpectralLibrary (or CupellaResult.own_library) to reusable TSV."""
+    if isinstance(source, CupellaResult):
+        return source.export_own_library(tsv_path)
+    if isinstance(source, SpectralLibrary):
+        return write_tsv_library(source, tsv_path)
+    raise TypeError(f"Expected CupellaResult or SpectralLibrary, got {type(source).__name__}")

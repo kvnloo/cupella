@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-__version__ = "0.8.0"
+__version__ = "0.8.1"
 
-from .engine import CupellaResult, search
+from .engine import CupellaResult, export_own_library, search
 
-__all__ = ["__version__", "CupellaResult", "search"]
+__all__ = ["__version__", "CupellaResult", "export_own_library", "search"]

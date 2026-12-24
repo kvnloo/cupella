@@ -143,7 +143,7 @@ inline ElutionSpectra elution_spectra(const SpectraRun& run, const MatchBatch& b
         r.offsets.push_back(static_cast<int64_t>(r.mz.size()));
         r.scan_num.push_back(static_cast<int32_t>(i)); r.ms_level.push_back(2);
         r.rt_min.push_back(run.rt_min[static_cast<size_t>(b.spec[i])]);
-        r.precursor_mz.push_back(0.0); r.iso_target.push_back(0.0); r.iso_lower.push_back(0.0); r.iso_upper.push_back(0.0); r.precursor_charge.push_back(b.charge[i]);
+        r.precursor_mz.push_back(0.0); r.iso_target.push_back(0.0); r.iso_lower.push_back(0.0); r.iso_upper.push_back(0.0); r.precursor_charge.push_back(b.charge[i]); r.parent_spec_idx.push_back(-1);
     }
     r.n_spectra = b.n;
     return out;
@@ -159,6 +159,12 @@ inline SpectraRun join_runs(const std::vector<const SpectraRun*>& runs) {
         for (size_t s = 1; s < r->offsets.size(); ++s) out.offsets.push_back(base + r->offsets[s]);
         add(out.mz, r->mz); add(out.intensity, r->intensity); add(out.scan_num, r->scan_num); add(out.ms_level, r->ms_level); add(out.rt_min, r->rt_min);
         add(out.precursor_mz, r->precursor_mz); add(out.iso_target, r->iso_target); add(out.iso_lower, r->iso_lower); add(out.iso_upper, r->iso_upper); add(out.precursor_charge, r->precursor_charge);
+        const int64_t spec_base = out.n_spectra;
+        if (r->parent_spec_idx.size() == static_cast<size_t>(r->n_spectra)) {
+            for (int32_t p : r->parent_spec_idx) out.parent_spec_idx.push_back(p >= 0 ? static_cast<int32_t>(spec_base + p) : -1);
+        } else {
+            out.parent_spec_idx.insert(out.parent_spec_idx.end(), static_cast<size_t>(r->n_spectra), -1);
+        }
         out.n_spectra += r->n_spectra;
     }
     return out;

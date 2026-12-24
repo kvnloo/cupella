@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import os
+import tempfile
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -106,6 +108,7 @@ class SpectralLibrary:
     frag_int: np.ndarray         # (n_frag,) float32
     direct: Any = None           # per run, what its search without a library found for the entries (own_library.DirectEvidence)
     stratum: np.ndarray | None = None  # pair-symmetric (semi << 24) | var_mod_mask per entry for subgroup FDR
+    frag_code: np.ndarray | None = None  # optional (n_frag,) int32 ion codes (type*10000 + z*1000 + num)
 
 
 
@@ -416,7 +419,7 @@ def load_tsv_library(
     oidx = out["orig_tgt_idx"].tolist()
     dr_l = out["decoy_rank"].tolist()
     pseq_l = out["pep_seq"]
-    mseq_l = [tgt_mseq[oi] if dr == 0 else f"DECOY_{dr}_{s}" for oi, dr, s in zip(oidx, dr_l, pseq_l)]
+    mseq_l = [tgt_mseq[oi] if dr == 0 else ext.project_mod_seq_to_decoy(tgt_mseq[oi], s, int(dr)) for oi, dr, s in zip(oidx, dr_l, pseq_l)]
     prot_l = [tgt_prot[oi] if dr == 0 else f"DECOY_{dr}|{tgt_prot[oi]}" for oi, dr in zip(oidx, dr_l)]
 
     return SpectralLibrary(
@@ -540,3 +543,124 @@ def build_insilico_library(
         frag_mz=np.asarray(fmz_l, dtype=np.float64),
         frag_int=np.asarray(fint_l, dtype=np.float32),
     )
+
+
+def _infer_by_annotation(seq: str, mod_seq: str, frag_mz: float) -> tuple[str, int, int]:
+    """Infer closest (b/y, series_number, charge) annotation for a fragment m/z when frag_code is absent."""
+    mod_off: dict[int, float] = {}
+    pos_i = 0
+    res_i = -1
+    n_m = len(mod_seq)
+    while pos_i < n_m:
+        ch = mod_seq[pos_i]
+        if ch in "_-":
+            pos_i += 1
+            continue
+        if ch in "([":
+            cl = ")" if ch == "(" else "]"
+            end = mod_seq.find(cl, pos_i + 1)
+            if end < 0:
+                break
+            tag = mod_seq[pos_i + 1 : end]
+            dm = 0.0
+            if tag in ("UniMod:35", "UNIMOD:35", "Oxidation"):
+                dm = MASS_OX
+            elif tag in ("UniMod:21", "UNIMOD:21", "Phospho", "pAla"):
+                dm = MASS_PHOS
+            elif tag in ("UniMod:1", "UNIMOD:1", "Acetyl"):
+                dm = 42.010564684
+            elif tag in ("UniMod:7", "UNIMOD:7", "Deamidated"):
+                dm = 0.984015583
+            elif tag and tag[0] in "+-0123456789":
+                try:
+                    v = float(tag)
+                    if abs(v - 57.021463735) >= 0.01:
+                        dm = v
+                except ValueError:
+                    dm = 0.0
+            if dm != 0.0:
+                k_idx = 0 if res_i < 0 else res_i
+                mod_off[k_idx] = mod_off.get(k_idx, 0.0) + dm
+            pos_i = end + 1
+            continue
+        if ch in AA_MASS:
+            res_i += 1
+        pos_i += 1
+    best = ("y", 1, 1)
+    best_err = float("inf")
+    L = len(seq)
+    for itype in ("b", "y"):
+        for inum in range(1, L):
+            for iz in (1, 2):
+                tmz = theoretical_by_mz(seq, iz, itype, inum, iz, mod_off or None)
+                if tmz > 0.0:
+                    err = abs(tmz - frag_mz)
+                    if err < best_err:
+                        best_err = err
+                        best = (itype, inum, iz)
+    return best
+
+
+def write_tsv_library(lib: SpectralLibrary, path: str | Path) -> Path:
+    """Export target entries of a SpectralLibrary to standard DIA-NN/OpenSWATH TSV atomically."""
+    out = Path(path)
+    if out.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlink: {out}")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    header = (
+        "PrecursorMz\tPrecursorCharge\tNormalizedRetentionTime\t"
+        "ModifiedPeptideSequence\tStrippedPeptide\tProteinId\t"
+        "ProductMz\tLibraryIntensity\tFragmentType\tFragmentSeriesNumber\tFragmentCharge\n"
+    )
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{out.name}.", suffix=".tmp", dir=str(out.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+            f.write(header)
+            t_idxs = np.flatnonzero(np.asarray(lib.decoy_rank, dtype=np.int32) == 0).tolist()
+            fcodes = lib.frag_code
+            foff = lib.frag_offsets
+            fmz = lib.frag_mz
+            fint = lib.frag_int
+            pmz = lib.precursor_mz
+            chg = lib.charge
+            irt = lib.irt
+            pseq = lib.pep_seq
+            mseq = lib.mod_seq
+            prots = lib.proteins
+            buf: list[str] = []
+            for ti in t_idxs:
+                lo = int(foff[ti])
+                hi = int(foff[ti + 1])
+                if hi <= lo:
+                    continue
+                s_pmz = f"{float(pmz[ti]):.9f}"
+                s_z = str(int(chg[ti]))
+                s_irt = f"{float(irt[ti]):.9g}"
+                s_mseq = str(mseq[ti]).replace("\t", " ").replace("\n", " ")
+                s_pseq = str(pseq[ti]).replace("\t", " ").replace("\n", " ")
+                s_prot = str(prots[ti]).replace("\t", " ").replace("\n", " ")
+                for k in range(lo, hi):
+                    if fcodes is not None and int(fcodes[k]) > 0:
+                        cv = int(fcodes[k])
+                        ft = "b" if (cv // 10000) == 0 else "y"
+                        fn = cv % 1000
+                        fz = max(1, (cv // 1000) % 10)
+                    else:
+                        ft, fn, fz = _infer_by_annotation(s_pseq, s_mseq, float(fmz[k]))
+                    buf.append(
+                        f"{s_pmz}\t{s_z}\t{s_irt}\t{s_mseq}\t{s_pseq}\t{s_prot}\t"
+                        f"{float(fmz[k]):.9f}\t{float(fint[k]):.7g}\t{ft}\t{fn}\t{fz}\n"
+                    )
+                if len(buf) >= 16384:
+                    f.write("".join(buf))
+                    buf.clear()
+            if buf:
+                f.write("".join(buf))
+        os.replace(tmp_name, out)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return out

@@ -1,14 +1,14 @@
-# CUPELLA 0.8.0 — Constant-Cliff Audit (`C3`)
+# CUPELLA 0.8.1 — Constant-Cliff Audit (`C3`)
 
-CUPELLA exposes zero user-facing tuning knobs, though it is not literally constant-free. Audited on `src_sha256 = e831037a12304dd05a70f78d4c0c26bc805de687e3f20046205217ec5c14ea9c` (`HEAD:src = 1eac512e73694e8c03e81984e59ef7a14b2c75de`, 30 files under `src/`).
+CUPELLA exposes zero user-facing tuning knobs, though it is not literally constant-free. Audited on `src_sha256 = 4a6dc4692120011f33875326e27218d8ba2e0789cb4fb2c7a638ca301b94d030` (`HEAD:src = c6e58e66d67b5d4e8b2cb2c03b7acb648a536ea2`, 30 files under `src/`).
 
 ## 1. Literal Inventory & 0.8.0 Canonicalization Summary
 - **Python uppercase named constants:** 29
-- **Python non-trivial inline numeric literals (`!= 0, 1`):** 1,286
+- **Python non-trivial inline numeric literals (`!= 0, 1`):** 1,299
 - **C++20 `constexpr` declarations:** 169
-- **C++20 non-trivial inline numeric literals (`!= 0, 1`):** 2,519
+- **C++20 non-trivial inline numeric literals (`!= 0, 1`):** 2,524
 - **Retired in 0.8.0 (8 of 9 formerly open constants):**
-  1. `pre_tol` multiplier (`6.0`, formerly `CLIFF/HEURISTIC`) — replaced by Grenander-PAVA tail boundary `det_linalg::grenander_precursor_tol` (`src/cupella/_core/rt_net.hpp:1054`, bound at `src/cupella/_core/bindings.cpp:1683`, called at `src/cupella/calibration.py:148`, clamped to 4–40 ppm with `<20`-match parametric fallback, `0.5x/2x` flat `<= 0.82%`).
+  1. `pre_tol` multiplier (`6.0`, formerly `CLIFF/HEURISTIC`) — replaced by Grenander-PAVA tail boundary `det_linalg::grenander_precursor_tol` (`src/cupella/_core/rt_net.hpp:1054`, bound at `src/cupella/_core/bindings.cpp:1715`, called at `src/cupella/calibration.py:148`, clamped to 4–40 ppm with `<20`-match parametric fallback, `0.5x/2x` flat `<= 0.82%`).
   2. `a4_min_unclaimed = 2` (formerly `CLIFF/HEURISTIC`) — replaced by zero-constant continuous `u*(2-u)` unclaimed-cosine weighting (`src/cupella/_core/dia_core.hpp:3187`).
   3. All 6 formerly open DIA seed-path constants (`rt_w_rank = 1.5`, `rt_clip = 12.0`, `n_anch_thr = 40`, `n_pos_thr = 30`, `n_min_pos = 15`, `n_min_neg = 50`) — retired via Sanov-KL / variance-matched Multi-Knockoff+ seeding (`src/cupella/engine.py:2019`) and empirical-Bayes DIA calibration.
 - **Open constant cliffs remaining: 1 / 9.**
@@ -17,16 +17,16 @@ CUPELLA exposes zero user-facing tuning knobs, though it is not literally consta
 
 | # | Name | Location | Value | Class | Sensitivity / Notes |
 |---:|---|---|---:|---|---|
-| 1 | `ms2_tol` Student-t `df` | `src/cupella/engine.py:3451` | 4 | `CLIFF/HEURISTIC` | SWATH `-8.1%` at `df=2`, `-7.4%` at `df=8`; kept over Grenander fragment tolerance to preserve >20k SWATH library-free precursors without a `-3.75%` 2x cliff. |
+| 1 | `ms2_tol` Student-t `df` | `src/cupella/engine.py:3463` | 4 | `CLIFF/HEURISTIC` | SWATH `-8.1%` at `df=2`, `-7.4%` at `df=8`; kept over Grenander fragment tolerance to preserve >20k SWATH library-free precursors without a `-3.75%` 2x cliff. |
 
-### Newly Audited 0.8.0 Algorithmic Constants (All `HARMLESS_FLAT` or `DERIVED`)
+### Newly Audited 0.8.x Algorithmic Constants (`HARMLESS_FLAT`, `DERIVED`, `INFRA/GUARD`, & `UNSWEPT`)
 
 | Name | Location | Value | Class | `0.5x / 2x` Sweep / Justification |
 |---|---|---:|---|---|
 | `rt_slope` (fallback RT scale) | `src/cupella/engine.py` | 1.0277 | `HARMLESS_FLAT` | `-0.3%` on *E. coli* LIB across `0.5x / 2x`. |
-| Decoy-only competition cut (`med + 1.5 * MAD`) | `src/cupella/engine.py:292` | 1.5 (guard `n>=50`) | `HARMLESS_FLAT` | `0.0%` diff on *E. coli* LIB at `0.75` and `3.0`; decoy-only prevents enriched-window disablement. |
-| Lowered tree-model gates (`outer`, `inner`, `new`) | `src/cupella/engine.py:2550`, `:2581` | 40/100, 20/50, 40 | `HARMLESS_FLAT` | `0.0%` diff on *E. coli* LIB vs. legacy 200/500, 100/250, 200; enables sparse-run rescoring. |
-| Exact-mass positional-isomer m/z bin | `src/cupella/engine.py:292` | 0.01 Th (`round(pmz*100)`) | `DERIVED` | Absorbs float32 library rounding while staying 25x–400x below Deamidation / `Ox@M` / `Phospho` mass shifts; exact sequence preserves `I`/`L` ortholog competition. |
+| Decoy-only competition cut (`med + 1.5 * MAD`) | `src/cupella/engine.py:299` | 1.5 (guard `n>=50`) | `HARMLESS_FLAT` | `0.0%` diff on *E. coli* LIB at `0.75` and `3.0`; decoy-only prevents enriched-window disablement. |
+| Lowered tree-model gates (`outer`, `inner`, `new`) | `src/cupella/engine.py:2562`, `:2593` | 40/100, 20/50, 40 | `HARMLESS_FLAT` | `0.0%` diff on *E. coli* LIB vs. legacy 200/500, 100/250, 200; enables sparse-run rescoring. |
+| Exact-mass positional-isomer m/z bin | `src/cupella/engine.py:299` | 0.01 Th (`round(pmz*100)`) | `DERIVED` | Absorbs float32 library rounding while staying 25x–400x below Deamidation / `Ox@M` / `Phospho` mass shifts; exact sequence preserves `I`/`L` ortholog competition. |
 | Per-mod subgroup MK+ floor (`m=3`, `q<=0.01`) | `src/cupella/fdr.py` | `T >= 34` | `DERIVED` | Exact arithmetic of Barber-Candès `(1+D)/(3*T) <= 0.01`. |
 | DDA unmix & spectrum-model constants (4) | `src/cupella/_core/unmix.hpp`, `spectrum_model.hpp` | `0.7`, etc. | `HARMLESS_FLAT` | All 4 swept `0.5x / 2x` -> `<= 1.03%`. |
 | `det_grenander_precursor_tol` clamp & fallback | `src/cupella/calibration.py:148-149` | `4–40 ppm`, `n < 20` | `INFRA/GUARD` | Safety clamp and low-count parametric fallback around Grenander-PAVA tail boundary. |

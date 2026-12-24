@@ -256,6 +256,7 @@ inline SpectraRun unclaimed_spectra(const SpectraRun& run, const std::vector<int
         r.iso_lower.push_back(run.iso_lower[s]);
         r.iso_upper.push_back(run.iso_upper[s]);
         r.precursor_charge.push_back(run.precursor_charge[s]);
+        r.parent_spec_idx.push_back(s < run.parent_spec_idx.size() ? run.parent_spec_idx[s] : -1);
         ++r.n_spectra;
     }
     return r;

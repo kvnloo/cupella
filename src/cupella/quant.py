@@ -528,10 +528,58 @@ def build_anndata(
         X_raw = np.where(np.isfinite(X_log2), np.power(2.0, X_log2), 0.0).astype(np.float32)
     X_cnt = prot_counts.reindex(index=prots, columns=runs).fillna(0).T.to_numpy(dtype=np.int32)
     X_det = np.isfinite(X_log2).astype(np.uint8)
-    obs = run_obs.reindex(runs).copy()
-    obs.index = obs.index.astype(str)
+    # Map TMT channel columns (e.g. 'run__126' or single-run '126') back to their parent run metadata
+    # so reindex never replaces boolean/numeric metadata columns with all-NaN object columns.
+    if len(runs) > 0 and len(run_obs) > 0 and not all(r in run_obs.index for r in runs):
+        src_runs: list[str] = []
+        tmt_chs: list[str] = []
+        mapped_any = False
+        idx_set = set(run_obs.index.astype(str))
+        single_rid = str(run_obs.index[0]) if len(run_obs) == 1 else None
+        for r in runs:
+            rs = str(r)
+            if rs in idx_set:
+                src_runs.append(rs)
+                tmt_chs.append("")
+            elif "__" in rs and rs.rsplit("__", 1)[0] in idx_set:
+                base_r, ch_r = rs.rsplit("__", 1)
+                src_runs.append(base_r)
+                tmt_chs.append(ch_r)
+                mapped_any = True
+            elif single_rid is not None:
+                src_runs.append(single_rid)
+                tmt_chs.append(rs)
+                mapped_any = True
+            else:
+                src_runs.append(rs)
+                tmt_chs.append("")
+        if mapped_any:
+            obs = run_obs.reindex(src_runs).copy()
+            obs.index = pd.Index([str(r) for r in runs], name=run_obs.index.name or "run_id")
+            obs["source_run_id"] = src_runs
+            obs["tmt_channel"] = tmt_chs
+        else:
+            obs = run_obs.reindex(runs).copy()
+            obs.index = obs.index.astype(str)
+    else:
+        obs = run_obs.reindex(runs).copy()
+        obs.index = obs.index.astype(str)
     var = prot_var.reindex(prots).copy()
     var.index = var.index.astype(str)
+
+    # Sanitize object columns containing NaN + bool (or NaN + str) so AnnData.write_h5ad never fails.
+    for _df in (obs, var):
+        for _col in list(_df.columns):
+            _s = _df[_col]
+            if _s.dtype == object:
+                _non_null = [v for v in _s.tolist() if v is not None and not (isinstance(v, float) and np.isnan(v))]
+                if _non_null and all(isinstance(v, (bool, np.bool_)) for v in _non_null):
+                    _df[_col] = pd.array(
+                        [pd.NA if (v is None or (isinstance(v, float) and np.isnan(v))) else bool(v) for v in _s.tolist()],
+                        dtype="boolean",
+                    )
+                elif any(v is None or (isinstance(v, float) and np.isnan(v)) for v in _s.tolist()):
+                    _df[_col] = _s.fillna("").astype(str)
     adata = ad.AnnData(
         X=X_log2,
         obs=obs,

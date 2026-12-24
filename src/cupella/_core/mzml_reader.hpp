@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 #include <zlib.h>
@@ -32,6 +33,7 @@ struct SpectraRun {
     std::vector<double> iso_lower;
     std::vector<double> iso_upper;
     std::vector<int32_t> precursor_charge;
+    std::vector<int32_t> parent_spec_idx; // -1 if none; parent MS2 index for MS3 scans
 };
 
 
@@ -112,6 +114,10 @@ inline void canonicalize_run_order(SpectraRun& run) {
     out.iso_lower.resize(static_cast<size_t>(n));
     out.iso_upper.resize(static_cast<size_t>(n));
     out.precursor_charge.resize(static_cast<size_t>(n));
+    out.parent_spec_idx.assign(static_cast<size_t>(n), -1);
+    std::vector<int32_t> inv_perm(static_cast<size_t>(n), -1);
+    for (int64_t oi = 0; oi < n; ++oi) inv_perm[static_cast<size_t>(perm[static_cast<size_t>(oi)])] = static_cast<int32_t>(oi);
+    const bool has_par = (run.parent_spec_idx.size() == static_cast<size_t>(n));
     int64_t pos = 0;
     for (int64_t oi = 0; oi < n; ++oi) {
         const size_t uo = static_cast<size_t>(oi);
@@ -132,6 +138,10 @@ inline void canonicalize_run_order(SpectraRun& run) {
         out.iso_lower[uo] = run.iso_lower[ui];
         out.iso_upper[uo] = run.iso_upper[ui];
         out.precursor_charge[uo] = run.precursor_charge[ui];
+        if (has_par) {
+            int32_t op = run.parent_spec_idx[ui];
+            out.parent_spec_idx[uo] = (op >= 0 && op < n) ? inv_perm[static_cast<size_t>(op)] : -1;
+        }
     }
     out.offsets[static_cast<size_t>(n)] = pos;
     run = std::move(out);
@@ -252,6 +262,8 @@ struct RawSpectrum {
     double iso_lower_off = 0.0;
     double iso_upper_off = 0.0;
     int32_t precursor_charge = 0;
+    std::string id_str;
+    std::vector<std::string> precursor_refs;
     std::vector<double> mz;
     std::vector<float> intensity;
 };
@@ -271,6 +283,8 @@ inline void parse_one_spectrum(
     out.iso_lower_off = 0.0;
     out.iso_upper_off = 0.0;
     out.precursor_charge = 0;
+    out.id_str.clear();
+    out.precursor_refs.clear();
     out.mz.clear();
     out.intensity.clear();
 
@@ -279,6 +293,7 @@ inline void parse_one_spectrum(
     if (gt == std::string_view::npos) throw std::runtime_error("Malformed <spectrum> tag");
     std::string_view head = block.substr(0, gt);
     auto id_sv = find_attr(head, "id");
+    if (!id_sv.empty()) out.id_str.assign(id_sv.data(), id_sv.size());
     size_t sp = id_sv.find("scan=");
     if (sp != std::string_view::npos) {
         out.scan_num = parse_int(id_sv.substr(sp + 5), out.scan_num);
@@ -339,6 +354,9 @@ inline void parse_one_spectrum(
             is_zlib = false;
         } else if (tag == "/binaryDataArray") {
             in_binary_array = false;
+        } else if (tag.rfind("precursor", 0) == 0 && tag.size() > 9 && (tag[9] == ' ' || tag[9] == '\t')) {
+            auto sref = find_attr(tag, "spectrumRef");
+            if (!sref.empty()) out.precursor_refs.emplace_back(sref.data(), sref.size());
         } else if (tag.rfind("selectedIon", 0) == 0 && (tag.size() == 11 || tag[11] == ' ')) {
             in_precursor = true;
         } else if (tag == "/selectedIon") {
@@ -530,6 +548,7 @@ inline SpectraRun read_mzml(const std::string& path, int n_threads = 0) {
     run.iso_lower.resize(static_cast<size_t>(n));
     run.iso_upper.resize(static_cast<size_t>(n));
     run.precursor_charge.resize(static_cast<size_t>(n));
+    run.parent_spec_idx.assign(static_cast<size_t>(n), -1);
 
     int64_t total_peaks = 0;
     for (int64_t i = 0; i < n; ++i) {
@@ -555,6 +574,46 @@ inline SpectraRun read_mzml(const std::string& path, int n_threads = 0) {
         run.iso_lower[ui] = (r.iso_target > 0.0 && r.iso_lower_off > 0.0) ? (r.iso_target - r.iso_lower_off) : 0.0;
         run.iso_upper[ui] = (r.iso_target > 0.0 && r.iso_upper_off > 0.0) ? (r.iso_target + r.iso_upper_off) : 0.0;
         run.precursor_charge[ui] = r.precursor_charge;
+    }
+    // Resolve parent MS2 spectrum index for MS3 (SPS-MS3) scans before canonical reordering.
+    bool any_ms3 = false;
+    for (int64_t i = 0; i < n; ++i) {
+        if (run.ms_level[static_cast<size_t>(i)] == 3 && !raw[static_cast<size_t>(i)].precursor_refs.empty()) {
+            any_ms3 = true; break;
+        }
+    }
+    if (any_ms3) {
+        std::unordered_map<std::string, int32_t> id_to_idx;
+        std::unordered_map<int32_t, int32_t> scan_to_idx;
+        id_to_idx.reserve(static_cast<size_t>(n));
+        scan_to_idx.reserve(static_cast<size_t>(n));
+        for (int64_t i = 0; i < n; ++i) {
+            const auto& r = raw[static_cast<size_t>(i)];
+            if (!r.id_str.empty()) id_to_idx.emplace(r.id_str, static_cast<int32_t>(i));
+            scan_to_idx.emplace(r.scan_num, static_cast<int32_t>(i));
+        }
+        for (int64_t i = 0; i < n; ++i) {
+            if (run.ms_level[static_cast<size_t>(i)] != 3) continue;
+            int32_t resolved = -1;
+            for (const auto& sref : raw[static_cast<size_t>(i)].precursor_refs) {
+                int32_t cand = -1;
+                auto it = id_to_idx.find(sref);
+                if (it != id_to_idx.end()) {
+                    cand = it->second;
+                } else {
+                    size_t sp2 = sref.find("scan=");
+                    if (sp2 != std::string::npos) {
+                        int32_t sn = detail::parse_int(std::string_view(sref).substr(sp2 + 5), -1);
+                        auto it2 = scan_to_idx.find(sn);
+                        if (it2 != scan_to_idx.end()) cand = it2->second;
+                    }
+                }
+                if (cand >= 0 && run.ms_level[static_cast<size_t>(cand)] == 2) {
+                    resolved = cand;
+                }
+            }
+            run.parent_spec_idx[static_cast<size_t>(i)] = resolved;
+        }
     }
     canonicalize_run_order(run);
     return run;
@@ -613,6 +672,7 @@ inline SpectraRun read_mgf(const std::string& path) {
             run.iso_lower.push_back(0.0);
             run.iso_upper.push_back(0.0);
             run.precursor_charge.push_back(cur_z);
+            run.parent_spec_idx.push_back(-1);
             ++run.n_spectra;
         } else if (in_ions) {
             if (sv.rfind("PEPMASS=", 0) == 0) {
