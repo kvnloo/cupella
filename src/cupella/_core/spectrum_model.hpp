@@ -46,6 +46,7 @@ struct MatchBatch {
     const int16_t* mod_pos = nullptr;
     const double* mod_mass = nullptr;
     int n_mod = 0;
+    const double* mod_move = nullptr;       // how far a decoy displaces the modification; null: nowhere
     const uint8_t* stays = nullptr;         // modifications of phosphate mass that cannot leave as phosphoric acid; null: those not on S or T
     bool open_sites = false;                // which of S, T and Y carry the phosphates is not known: ions that depend on it are left out
 };
@@ -85,9 +86,11 @@ struct Peptide {
     int charge = 0;
     double total = 0.0;                          // residues and terminal static masses, without water
     double precursor_mz = 0.0;
+    double moved = 0.0;                          // displacement of all modifications together
     std::array<int8_t, kMaxLength> residue{};
     std::array<double, kMaxLength> prefix{};     // mass of the first k + 1 residues with the N-terminal static mass
     std::array<double, kMaxLength> shift{};      // variable modification mass among the first k + 1 residues
+    std::array<double, kMaxLength> move{};       // displacement of the modifications among the first k + 1 residues
     std::array<int16_t, kMaxLength> phospho{};   // phosphorylated S and T among the first k + 1 residues
     std::array<int16_t, kMaxLength> carrier{};   // S, T and Y without another modification among the first k + 1 residues
     std::array<int16_t, kMaxLength> tyrosine{};  // the Y of these
@@ -100,10 +103,11 @@ struct Peptide {
         length = static_cast<int>(b.offset[i + 1] - b.offset[i]);
         charge = b.charge[i];
         if (length < 2 || length > kMaxLength || charge < 1) return false;
-        double mass = masses.nterm, moved = 0.0;
+        double mass = masses.nterm, variable = 0.0;
         int16_t phos = 0, carriers = 0, tyrosines = 0;
         phosphates = 0;
         open_sites = b.open_sites;
+        moved = 0.0;
         basic[0] = 0.0f;
         for (int k = 0; k < length; ++k) {
             const size_t uk = static_cast<size_t>(k);
@@ -114,13 +118,15 @@ struct Peptide {
                 if (b.mod_pos[at] != k) continue;
                 delta += b.mod_mass[at];
                 if (std::abs(b.mod_mass[at] - MASS_PHOSPHO) < 1e-3) ++phosphates; else other = true;
+                if (b.mod_move != nullptr) moved += b.mod_move[at];
                 if (std::abs(b.mod_mass[at] - MASS_PHOSPHO) < 1e-3 && (b.stays != nullptr ? b.stays[at] == 0 : seq[k] == 'S' || seq[k] == 'T')) ++phos;
             }
             residue[uk] = static_cast<int8_t>(residue_index(seq[k]));
             mass += masses.aa[static_cast<size_t>(seq[k]) & 127U] + delta;
-            moved += delta;
+            variable += delta;
             prefix[uk] = mass;
-            shift[uk] = moved;
+            shift[uk] = variable;
+            move[uk] = moved;
             phospho[uk] = phos;
             if (!other && (seq[k] == 'S' || seq[k] == 'T' || seq[k] == 'Y')) { ++carriers; tyrosines = static_cast<int16_t>(tyrosines + (seq[k] == 'Y' ? 1 : 0)); }
             carrier[uk] = carriers;
@@ -143,7 +149,8 @@ struct Peptide {
 };
 
 struct Ion {
-    double mz = 0.0;
+    double mz = 0.0;    // as the chemistry of the peptide gives it; the models see this one
+    double at = 0.0;    // where the ion is looked for: `mz`, displaced for a decoy with a displaced modification
     int type = 0;       // 0 = b, 1 = y
     int charge = 1;
     int bond = 0;       // residues on the N-terminal side of the broken bond
@@ -162,11 +169,14 @@ inline void for_each_ion(const Peptide& p, Sink&& sink) {
             for (int bond = 1; bond < p.length; ++bond) {
                 const size_t at = static_cast<size_t>(bond - 1);
                 const double neutral = type == 0 ? p.prefix[at] : p.total - p.prefix[at] + MASS_H2O;
+                const double move = (type == 0 ? p.move[at] : p.moved - p.move[at]) / z;
                 const int phospho = type == 0 ? p.phospho[at] : all_phospho - p.phospho[at];
-                Ion ion{(neutral + z * MASS_PROTON) / z, type, z, bond, type == 0 ? bond : p.length - bond, 0};
+                Ion ion{(neutral + z * MASS_PROTON) / z, 0.0, type, z, bond, type == 0 ? bond : p.length - bond, 0};
+                ion.at = ion.mz + move;
                 if (!p.open_sites || p.settled(type, bond, false)) sink(ion);
                 if (phospho > 0 && (!p.open_sites || p.settled(type, bond, true))) {
                     ion.mz = (neutral - MASS_H3PO4 + z * MASS_PROTON) / z;
+                    ion.at = ion.mz + move;
                     ion.loss = 1;
                     sink(ion);
                 }
@@ -771,7 +781,7 @@ inline void agreement(const SpectraRun& run, const MatchBatch& b, const std::vec
                 IonBatch::Ions& e = ions.of_model[static_cast<size_t>(fold[i])];
                 peaks.load(run, b.spec[i], claimed);
                 y.clear();
-                for (int k = 0; k < r.n; ++k) y.push_back(static_cast<double>(peaks.strongest(e.ion[r.first + static_cast<size_t>(k)].mz, tol)));
+                for (int k = 0; k < r.n; ++k) y.push_back(static_cast<double>(peaks.strongest(e.ion[r.first + static_cast<size_t>(k)].at, tol)));
                 measure(e.f.data() + r.first, y.data(), e.ion.data() + r.first, r.n, peaks.current(), order, o);
             }
         }

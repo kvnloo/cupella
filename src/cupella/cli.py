@@ -42,6 +42,7 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--fasta", default=None, help="Protein database .fasta")
     sp.add_argument("--library", default=None, help="Optional spectral library .tsv")
     sp.add_argument("--mod", action="append", default=None, help="Biological modification (e.g. Oxidation@M, Phospho@STY, Acetyl@N-term, TMT10)")
+    sp.add_argument("--label-impurities", default=None, help="Optional isotope table of the TMT lot (TSV or CSV: a row per channel; columns such as -13C, -15N, +15N, +13C, in percent)")
     sp.add_argument("--enzyme", default="trypsin", help="Protease/digestion assay: trypsin (default), semi-tryptic, lysc, chymotrypsin, gluc, aspn, argc, nonspecific/hla")
     sp.add_argument("--design", default=None, help="Optional sample design TSV (must contain run_id column)")
     sp.add_argument("--fdr", type=float, default=0.01, help="Nominal FDR target (default: 0.01)")
@@ -65,6 +66,7 @@ def main(argv: list[str] | None = None) -> int:
                 fdr=args.fdr,
                 flr=args.flr,
                 threads=args.threads,
+                label_impurities=args.label_impurities,
             )
             out_dir = Path(args.out)
             res.write(out_dir, write_h5ad=args.h5ad, write_all=args.all_rows)

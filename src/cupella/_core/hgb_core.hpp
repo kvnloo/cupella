@@ -944,18 +944,19 @@ inline HgbModel fit_hgb_indexed_cpp(
     const int32_t* col_map, int32_t d_use,
     int max_iter, double lr, double l2_reg,
     int max_depth, int max_leaf_nodes, int min_samples_leaf,
-    uint64_t seed, int n_threads
+    uint64_t seed, int n_threads, const double* start = nullptr
 ) {
     if (n_fit < 2 || max_iter < 1 || !fit_idx) throw std::invalid_argument("Invalid HGB input dimensions");
     hgb_detail::validate_hgb_fit_params(X_base, d_base, X_dyn, d_dyn, col_map, d_use, true, lr, l2_reg, max_depth, max_leaf_nodes, min_samples_leaf, "fit_hgb_indexed_cpp");
     hgb_detail::validate_finite_labels(y_fit, n_fit, "fit_hgb_indexed_cpp");
-    const double b0 = compute_logistic_baseline(y_fit, n_fit);
+    const double b0 = start ? 0.0 : compute_logistic_baseline(y_fit, n_fit);
     HgbModel mdl;
     mdl.baseline = b0;
     mdl.tree_off.reserve(static_cast<size_t>(max_iter) + 1);
     mdl.tree_off.push_back(0);
     auto bd = hgb_detail::bin_indexed_f32(X_base, d_base, X_dyn, d_dyn, fit_idx, n_fit, col_map, d_use, seed, n_threads);
     hgb_detail::FlatForest forest(bd, col_map, hgb_detail::LogisticLoss{y_fit, n_fit}, b0, lr, l2_reg, max_depth, max_leaf_nodes, min_samples_leaf);
+    if (start) for (int32_t i = 0; i < n_fit; ++i) forest.raw[static_cast<size_t>(i)] = start[fit_idx[i]];
     int rc = forest.grow_trees(max_iter, true, n_threads, mdl);
     if (rc != 0) throw std::runtime_error("fit_hgb_indexed_cpp failed with rc=" + std::to_string(rc));
     return mdl;
@@ -971,7 +972,7 @@ inline int32_t fit_hgb_early_stop_indexed_cpp(
     const int32_t* col_map, int32_t d_use,
     int step, int cap, double lr, double l2_reg,
     int max_depth, int max_leaf_nodes, int min_samples_leaf,
-    uint64_t seed, int n_threads
+    uint64_t seed, int n_threads, const double* start = nullptr
 ) {
     if (step < 1 || cap < step || n_it < 0 || n_iv < 0 || (n_it > 0 && !it_idx) || (n_iv > 0 && !iv_idx))
         throw std::invalid_argument("fit_hgb_early_stop_indexed_cpp: invalid step/cap or sample index array");
@@ -979,7 +980,7 @@ inline int32_t fit_hgb_early_stop_indexed_cpp(
     hgb_detail::validate_finite_labels(y_it, n_it, "fit_hgb_early_stop_indexed_cpp");
     hgb_detail::validate_finite_labels(y_iv, n_iv, "fit_hgb_early_stop_indexed_cpp");
     if (n_it < 2 || n_iv < 2) return step;
-    const double b0 = compute_logistic_baseline(y_it, n_it);
+    const double b0 = start ? 0.0 : compute_logistic_baseline(y_it, n_it);
     HgbModel mdl;
     mdl.baseline = b0;
     mdl.tree_off.reserve(static_cast<size_t>(cap) + 1);
@@ -988,6 +989,10 @@ inline int32_t fit_hgb_early_stop_indexed_cpp(
     hgb_detail::FlatForest forest(bd, col_map, hgb_detail::LogisticLoss{y_it, n_it}, b0, lr, l2_reg, max_depth, max_leaf_nodes, min_samples_leaf);
 
     std::vector<double> zv(static_cast<size_t>(n_iv), b0);
+    if (start) {
+        for (int32_t i = 0; i < n_it; ++i) forest.raw[static_cast<size_t>(i)] = start[it_idx[i]];
+        for (int32_t i = 0; i < n_iv; ++i) zv[static_cast<size_t>(i)] = start[iv_idx[i]];
+    }
     std::vector<int32_t> pos_loc, neg_loc;
     pos_loc.reserve(static_cast<size_t>(n_iv));
     neg_loc.reserve(static_cast<size_t>(n_iv));

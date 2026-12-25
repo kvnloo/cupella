@@ -56,7 +56,7 @@ struct Pattern {
 };
 
 struct Group {
-    const Peptidoform* target;
+    int32_t family;
     int32_t z;
     double mz;
     int64_t first_fragment;
@@ -70,23 +70,25 @@ struct Plan {
 inline Plan plan(const DigestDB& db, double lo, double hi, const std::vector<int32_t>& charges, std::optional<int64_t> limit) {
     // The database is in mass order, but the output contract is (pair, input charge, rank).
     // Unmodified forms of a family are consecutive in the sequence arena, starting at its target.
-    std::vector<const Peptidoform*> targets(db.n_pairs, nullptr);
-    for (const Peptidoform& p : db.peptidoforms) {
+    std::vector<size_t> targets(db.n_pairs, db.forms.size());
+    for (size_t form_i = 0; form_i < db.forms.size(); ++form_i) {
+        const Peptidoform p = db.peptidoform(form_i);
         if (p.n_mods) throw std::invalid_argument("analytical library requires an unmodified digest");
-        if (!p.decoy_rank) targets[p.pair_id] = &p;
+        if (!p.decoy_rank) targets[p.pair_id] = form_i;
     }
     const int64_t ranks = static_cast<int64_t>(db.n_decoys_per_target) + 1;
     Plan out;
-    for (const auto* t : targets) {
-        if (!t) continue;  // no forms in the digest's mass range
-        const Pattern pattern(db.seq_view(t->seq_idx));
+    for (const auto i : targets) {
+        if (i == db.forms.size()) continue;  // no forms in the digest's mass range
+        const auto t = db.peptidoform(i);
+        const Pattern pattern(db.seq_view(t.seq_idx));
         for (const int32_t z : charges) {
             if (z == 0) throw std::domain_error("float division by zero");
-            const double mz = (t->neutral_mass + z * MASS_PROTON) / z;
+            const double mz = (t.neutral_mass + z * MASS_PROTON) / z;
             if (mz < lo || mz > hi || pattern.count < 4) continue;
             if (out.groups.size() >= static_cast<size_t>(std::numeric_limits<int32_t>::max()) / ranks)
                 throw std::overflow_error("analytical library exceeds int32 precursor indexing");
-            out.groups.push_back({t, z, mz, out.n_frag});
+            out.groups.push_back({t.pair_id, z, mz, out.n_frag});
             out.n_frag += static_cast<int64_t>(pattern.count) * ranks;
             if (limit && static_cast<int64_t>(out.groups.size()) >= *limit) return out;
         }
@@ -105,7 +107,7 @@ inline void fill(const DigestDB& db, const Plan& plan, double* mz, int32_t* char
 #endif
     for (int32_t i = 0; i < groups; ++i) {
         const auto& g = plan.groups[i];
-        const int32_t seq_id = g.target->seq_idx;
+        const int32_t seq_id = g.family * ranks;
         const auto target = db.seq_view(seq_id);
         const Pattern pattern(target);
         const double time = analytical_irt(target);

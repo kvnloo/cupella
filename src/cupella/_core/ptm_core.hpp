@@ -8,130 +8,168 @@
 
 namespace cupella {
 
-// Exact Lawson-Hanson NNLS: minimize ||A x - b||_2^2 subject to x >= 0.
-// A is row-major (m x n), b has length m. Returns (x, converged, n_iter).
+// Lawson-Hanson NNLS: dense and sparse storage use the same active-set
+// decisions, elimination, stopping conditions and column iteration order.
+struct NnlsScratch {
+    std::vector<uint8_t> passive;
+    std::vector<double> w, s, G, sp;
+    std::vector<int> active;
+
+    template<class Columns>
+    void solve(const Columns& columns, int n, std::vector<double>& x,
+               bool& converged, int& n_iter) {
+        x.assign(static_cast<size_t>(n), 0.0);
+        converged = true;
+        n_iter = 0;
+        if (n <= 0) return;
+        passive.assign(static_cast<size_t>(n), 0);
+        w.resize(static_cast<size_t>(n));
+        s.resize(static_cast<size_t>(n));
+        const int max_iter = std::max(30, 5 * n);
+        const double tol = 1e-12;
+
+        auto solve_normal = [&](const std::vector<int>& P, std::vector<double>& sol) -> bool {
+            int k = static_cast<int>(P.size());
+            if (k == 0) return true;
+            // Normal equations G = A_P^T A_P, rhs = A_P^T b, Cholesky/Gaussian elimination with partial pivoting
+            G.resize(static_cast<size_t>(k) * static_cast<size_t>(k + 1));
+            for (int i = 0; i < k; ++i) {
+                int ci = P[static_cast<size_t>(i)];
+                const double rb = columns.rhs(ci);
+                G[static_cast<size_t>(i * (k + 1) + k)] = rb;
+                for (int j = i; j < k; ++j) {
+                    int cj = P[static_cast<size_t>(j)];
+                    const double g = columns.dot(ci, cj);
+                    G[static_cast<size_t>(i * (k + 1) + j)] = g;
+                    G[static_cast<size_t>(j * (k + 1) + i)] = g;
+                }
+                G[static_cast<size_t>(i * (k + 1) + i)] += 1e-18;
+            }
+            for (int i = 0; i < k; ++i) {
+                int piv = i;
+                double best = std::abs(G[static_cast<size_t>(i * (k + 1) + i)]);
+                for (int r = i + 1; r < k; ++r) {
+                    double v = std::abs(G[static_cast<size_t>(r * (k + 1) + i)]);
+                    if (v > best) { best = v; piv = r; }
+                }
+                if (best <= 1e-30) return false;
+                if (piv != i) {
+                    for (int c = i; c <= k; ++c) {
+                        std::swap(G[static_cast<size_t>(i * (k + 1) + c)], G[static_cast<size_t>(piv * (k + 1) + c)]);
+                    }
+                }
+                double diag = G[static_cast<size_t>(i * (k + 1) + i)];
+                for (int r = i + 1; r < k; ++r) {
+                    double fac = G[static_cast<size_t>(r * (k + 1) + i)] / diag;
+                    for (int c = i; c <= k; ++c) {
+                        G[static_cast<size_t>(r * (k + 1) + c)] -= fac * G[static_cast<size_t>(i * (k + 1) + c)];
+                    }
+                }
+            }
+            sol.assign(static_cast<size_t>(k), 0.0);
+            for (int i = k - 1; i >= 0; --i) {
+                double sum = G[static_cast<size_t>(i * (k + 1) + k)];
+                for (int c = i + 1; c < k; ++c) sum -= G[static_cast<size_t>(i * (k + 1) + c)] * sol[static_cast<size_t>(c)];
+                sol[static_cast<size_t>(i)] = sum / G[static_cast<size_t>(i * (k + 1) + i)];
+            }
+            return true;
+        };
+
+        for (int outer = 0; outer < max_iter; ++outer) {
+            ++n_iter;
+            columns.project(x, passive, w);
+            int best_j = -1;
+            double best_w = tol;
+            for (int c = 0; c < n; ++c) {
+                if (passive[static_cast<size_t>(c)]) continue;
+                const double wc = w[static_cast<size_t>(c)];
+                if (wc > best_w) { best_w = wc; best_j = c; }
+            }
+            if (best_j < 0) return; // KKT optimal
+            passive[static_cast<size_t>(best_j)] = 1;
+
+            for (int inner = 0; inner < max_iter; ++inner) {
+                active.clear();
+                for (int c = 0; c < n; ++c) if (passive[static_cast<size_t>(c)]) active.push_back(c);
+                if (!solve_normal(active, sp)) {
+                    passive[static_cast<size_t>(best_j)] = 0;
+                    break;
+                }
+                std::fill(s.begin(), s.end(), 0.0);
+                double min_sp = 1.0;
+                for (size_t i = 0; i < active.size(); ++i) {
+                    s[static_cast<size_t>(active[i])] = sp[i];
+                    if (sp[i] < min_sp) min_sp = sp[i];
+                }
+                if (min_sp > 0.0) {
+                    x = s;
+                    break;
+                }
+                double alpha = 2.0;
+                for (int c : active) {
+                    if (s[static_cast<size_t>(c)] <= 0.0) {
+                        double denom = x[static_cast<size_t>(c)] - s[static_cast<size_t>(c)];
+                        if (denom > 0.0) {
+                            double a = x[static_cast<size_t>(c)] / denom;
+                            if (a < alpha) alpha = a;
+                        }
+                    }
+                }
+                for (int c : active) {
+                    x[static_cast<size_t>(c)] += alpha * (s[static_cast<size_t>(c)] - x[static_cast<size_t>(c)]);
+                    if (x[static_cast<size_t>(c)] <= 1e-15) {
+                        x[static_cast<size_t>(c)] = 0.0;
+                        passive[static_cast<size_t>(c)] = 0;
+                    }
+                }
+            }
+        }
+        converged = false;
+    }
+};
+
 inline void nnls_lawson_hanson(
     const double* A, int m, int n, const double* b,
     std::vector<double>& x, bool& converged, int& n_iter
 ) {
-    x.assign(static_cast<size_t>(n), 0.0);
-    converged = true;
-    n_iter = 0;
-    if (m <= 0 || n <= 0) return;
-
-    std::vector<uint8_t> passive(static_cast<size_t>(n), 0);
-    std::vector<double> w(static_cast<size_t>(n), 0.0);
-    std::vector<double> resid(static_cast<size_t>(m), 0.0);
-    std::vector<double> s(static_cast<size_t>(n), 0.0);
-    const int max_iter = std::max(30, 5 * n);
-    const double tol = 1e-12;
-
-    auto solve_normal = [&](const std::vector<int>& P, std::vector<double>& sol) -> bool {
-        int k = static_cast<int>(P.size());
-        if (k == 0) return true;
-        // Normal equations G = A_P^T A_P, rhs = A_P^T b, Cholesky/Gaussian elimination with partial pivoting
-        std::vector<double> G(static_cast<size_t>(k * (k + 1)), 0.0);
-        for (int i = 0; i < k; ++i) {
-            int ci = P[static_cast<size_t>(i)];
-            double rb = 0.0;
-            for (int r = 0; r < m; ++r) rb += A[r * n + ci] * b[r];
-            G[static_cast<size_t>(i * (k + 1) + k)] = rb;
-            for (int j = i; j < k; ++j) {
-                int cj = P[static_cast<size_t>(j)];
-                double g = 0.0;
-                for (int r = 0; r < m; ++r) g += A[r * n + ci] * A[r * n + cj];
-                G[static_cast<size_t>(i * (k + 1) + j)] = g;
-                G[static_cast<size_t>(j * (k + 1) + i)] = g;
-            }
-            G[static_cast<size_t>(i * (k + 1) + i)] += 1e-18;
-        }
-        for (int i = 0; i < k; ++i) {
-            int piv = i;
-            double best = std::abs(G[static_cast<size_t>(i * (k + 1) + i)]);
-            for (int r = i + 1; r < k; ++r) {
-                double v = std::abs(G[static_cast<size_t>(r * (k + 1) + i)]);
-                if (v > best) { best = v; piv = r; }
-            }
-            if (best <= 1e-30) return false;
-            if (piv != i) {
-                for (int c = i; c <= k; ++c) {
-                    std::swap(G[static_cast<size_t>(i * (k + 1) + c)], G[static_cast<size_t>(piv * (k + 1) + c)]);
-                }
-            }
-            double diag = G[static_cast<size_t>(i * (k + 1) + i)];
-            for (int r = i + 1; r < k; ++r) {
-                double fac = G[static_cast<size_t>(r * (k + 1) + i)] / diag;
-                for (int c = i; c <= k; ++c) {
-                    G[static_cast<size_t>(r * (k + 1) + c)] -= fac * G[static_cast<size_t>(i * (k + 1) + c)];
-                }
-            }
-        }
-        sol.assign(static_cast<size_t>(k), 0.0);
-        for (int i = k - 1; i >= 0; --i) {
-            double sum = G[static_cast<size_t>(i * (k + 1) + k)];
-            for (int c = i + 1; c < k; ++c) sum -= G[static_cast<size_t>(i * (k + 1) + c)] * sol[static_cast<size_t>(c)];
-            sol[static_cast<size_t>(i)] = sum / G[static_cast<size_t>(i * (k + 1) + i)];
-        }
-        return true;
-    };
-
-    for (int outer = 0; outer < max_iter; ++outer) {
-        ++n_iter;
-        for (int r = 0; r < m; ++r) {
-            double ax = 0.0;
-            for (int c = 0; c < n; ++c) ax += A[r * n + c] * x[static_cast<size_t>(c)];
-            resid[static_cast<size_t>(r)] = b[r] - ax;
-        }
-        int best_j = -1;
-        double best_w = tol;
-        for (int c = 0; c < n; ++c) {
-            if (passive[static_cast<size_t>(c)]) continue;
-            double wc = 0.0;
-            for (int r = 0; r < m; ++r) wc += A[r * n + c] * resid[static_cast<size_t>(r)];
-            w[static_cast<size_t>(c)] = wc;
-            if (wc > best_w) { best_w = wc; best_j = c; }
-        }
-        if (best_j < 0) return; // KKT optimal
-        passive[static_cast<size_t>(best_j)] = 1;
-
-        for (int inner = 0; inner < max_iter; ++inner) {
-            std::vector<int> P;
-            for (int c = 0; c < n; ++c) if (passive[static_cast<size_t>(c)]) P.push_back(c);
-            std::vector<double> sp;
-            if (!solve_normal(P, sp)) {
-                passive[static_cast<size_t>(best_j)] = 0;
-                break;
-            }
-            std::fill(s.begin(), s.end(), 0.0);
-            double min_sp = 1.0;
-            for (size_t i = 0; i < P.size(); ++i) {
-                s[static_cast<size_t>(P[i])] = sp[i];
-                if (sp[i] < min_sp) min_sp = sp[i];
-            }
-            if (min_sp > 0.0) {
-                x = s;
-                break;
-            }
-            double alpha = 2.0;
-            for (int c : P) {
-                if (s[static_cast<size_t>(c)] <= 0.0) {
-                    double denom = x[static_cast<size_t>(c)] - s[static_cast<size_t>(c)];
-                    if (denom > 0.0) {
-                        double a = x[static_cast<size_t>(c)] / denom;
-                        if (a < alpha) alpha = a;
-                    }
-                }
-            }
-            for (int c : P) {
-                x[static_cast<size_t>(c)] += alpha * (s[static_cast<size_t>(c)] - x[static_cast<size_t>(c)]);
-                if (x[static_cast<size_t>(c)] <= 1e-15) {
-                    x[static_cast<size_t>(c)] = 0.0;
-                    passive[static_cast<size_t>(c)] = 0;
-                }
-            }
-        }
+    if (m <= 0 || n <= 0) {
+        x.assign(static_cast<size_t>(std::max(0, n)), 0.0);
+        converged = true;
+        n_iter = 0;
+        return;
     }
-    converged = false;
+    struct Dense {
+        const double* a;
+        const double* y;
+        double* r;
+        int rows, cols;
+        double rhs(int i) const noexcept {
+            double v = 0.0;
+            for (int k = 0; k < rows; ++k) v += a[k * cols + i] * y[k];
+            return v;
+        }
+        double dot(int i, int j) const noexcept {
+            double v = 0.0;
+            for (int k = 0; k < rows; ++k) v += a[k * cols + i] * a[k * cols + j];
+            return v;
+        }
+        void project(const std::vector<double>& z, const std::vector<uint8_t>& active,
+                     std::vector<double>& w) const noexcept {
+            for (int i = 0; i < rows; ++i) {
+                double ax = 0.0;
+                for (int j = 0; j < cols; ++j) ax += a[i * cols + j] * z[static_cast<size_t>(j)];
+                r[i] = y[i] - ax;
+            }
+            for (int j = 0; j < cols; ++j) {
+                if (active[static_cast<size_t>(j)]) continue;
+                double v = 0.0;
+                for (int i = 0; i < rows; ++i) v += a[i * cols + j] * r[i];
+                w[static_cast<size_t>(j)] = v;
+            }
+        }
+    };
+    std::vector<double> residual(static_cast<size_t>(m));
+    NnlsScratch{}.solve(Dense{A, b, residual.data(), m, n}, n, x, converged, n_iter);
 }
 
 // Chromatographic XIC co-elution filter for DIA-PTM localization:

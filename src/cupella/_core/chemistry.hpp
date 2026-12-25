@@ -3,14 +3,18 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_set>
 #include <cstring>
 #include <memory>
+#include <mutex>
+#include <tuple>
 #include <utility>
 #include <vector>
 #ifdef _OPENMP
@@ -118,6 +122,19 @@ struct Peptidoform {
 };
 static_assert(sizeof(Peptidoform) == 32, "Peptidoform must stay 32 bytes");
 
+// A modification code keeps its kind in the low six bits. The two high bits number the decoys that carry the same
+// modification at a displaced mass (0: the modification itself).
+inline constexpr uint8_t kModKind = 63;
+inline constexpr int kModCopies = 3;
+inline constexpr uint8_t mod_kind(uint8_t code) noexcept { return code & kModKind; }
+inline constexpr uint8_t displaced_code(uint8_t code, int decoy_rank) noexcept { return static_cast<uint8_t>(code | (decoy_rank << 6)); }
+
+// Mass that decoy k adds to a modification. Peptide ions lie on a comb of 1.0005 Da per mass number (averagine), so a
+// displacement by whole teeth meets the same density of other ions. Five teeth clear the isotope envelopes of the
+// unmodified and of the modified peptide.
+inline constexpr double kCombSpacing = 1.0005;
+inline constexpr std::array<double, kModCopies> kDisplacement = {5.0 * kCombSpacing, -5.0 * kCombSpacing, -6.0 * kCombSpacing};
+
 inline double mod_type_mass(uint8_t code) {
     switch (code) {
         case 1: return MASS_OX_M;
@@ -170,24 +187,38 @@ inline double analytical_irt(std::string_view seq) {
     return (s + 0.0) * std::max(0.25, kl);
 }
 
-struct PfFast {
-    uint64_t seq_off = 0;       // byte offset into DigestDB::pf_seq_chars
-    uint8_t  seq_len = 0;       // peptide length
-    uint8_t  n_mods = 0;        // 0, 1, or 2
-    int8_t   mod_pos[2] = {-1, -1};
-    uint8_t  mod_type[2] = {0, 0};
-    uint8_t  n_phos_st = 0;     // count of mod_type==2 on S or T
-    uint8_t  has_cterm_mod = 0; // 1 if any mod sits on seq_len - 1
+// Every accepted permutation has the same length and digest membership
+// as its target. Only the variable sites and the sequence index vary by
+// form. Keep the mass column contiguous for the spectrum range search.
+struct DigestFamily {
+    uint64_t offset;
+    int32_t original;
+    uint16_t length;
+    uint8_t missed, semi;
 };
-static_assert(sizeof(PfFast) == 16, "PfFast must stay 16 bytes");
+
+struct FormKey {
+    int32_t rank_slot;
+    int8_t mod_pos[2] = {-1, -1};
+    uint8_t mod_type[2] = {0, 0};
+
+    uint8_t count() const noexcept {
+        return static_cast<uint8_t>((mod_type[0] != 0) + (mod_type[1] != 0));
+    }
+};
+static_assert(sizeof(FormKey) == 8);
+
+// Names the forms of a target and its decoys that have the same modifications: pair << 16 | kinds of the modifications.
+inline int64_t form_signature(const Peptidoform& f) noexcept {
+    const int a = f.n_mods > 0 ? mod_kind(f.mod_type[0]) : 0, b = f.n_mods > 1 ? mod_kind(f.mod_type[1]) : 0;
+    return static_cast<int64_t>(f.pair_id) << 16 | std::min(a, b) << 8 | std::max(a, b);
+}
 
 struct DigestDB {
-    std::vector<char> seq_chars;             // flat contiguous arena of all target + decoy sequences (raw, I/L preserved)
-    std::vector<uint64_t> seq_off;           // offsets into seq_chars (length n_sequences + 1)
-    std::vector<Peptidoform> peptidoforms;   // sorted strictly by neutral_mass, then tie-broken deterministically
-    std::vector<double> sorted_masses;       // parallel array for binary search
-    std::vector<PfFast> pf_fast;             // compact 16-byte metadata parallel to peptidoforms
-    std::vector<char> pf_seq_chars;          // contiguous sequences packed in sorted-mass peptidoform order
+    std::vector<char> seq_chars;
+    std::vector<DigestFamily> families;
+    std::vector<FormKey> forms;
+    std::vector<double> sorted_masses;
     static constexpr int MASS_BIN_LO = 400;
     static constexpr int MASS_BIN_HI = 6001;
     std::vector<int64_t> mass_bin_off;       // 1-Da prefix index into sorted_masses over [MASS_BIN_LO, MASS_BIN_HI]
@@ -198,6 +229,7 @@ struct DigestDB {
     std::vector<std::string> target_peps_il;
     int32_t n_pairs = 0;
     int32_t n_decoys_per_target = 1;
+    bool displaced = false;
     std::array<double, 128> aa_table = aa_mass_table(true);
     double static_nterm_mass = 0.0;
     double static_cterm_mass = 0.0;
@@ -208,8 +240,36 @@ struct DigestDB {
     }();
     bool has_neg_mod = false;
 
-    inline size_t n_sequences() const {
-        return seq_off.empty() ? 0 : (seq_off.size() - 1);
+    inline size_t n_sequences() const noexcept {
+        return families.size() * static_cast<size_t>(1 + n_decoys_per_target);
+    }
+
+    // rank_slot is family * (1 + decoy count) + competition rank.
+    // A displaced modification carries the rank in its high bits, but
+    // takes its sequence from the target. Ordinary custom modifications
+    // may use those bits as part of the modification code itself.
+    inline int32_t sequence(const FormKey& form) const noexcept {
+        return form.rank_slot - (displaced ? form.mod_type[0] >> 6 : 0);
+    }
+
+    inline Peptidoform peptidoform(size_t i) const noexcept {
+        const auto& key = forms[i];
+        const int32_t pair = key.rank_slot / (1 + n_decoys_per_target);
+        const auto& family = families[static_cast<size_t>(pair)];
+        Peptidoform pf;
+        pf.seq_idx = sequence(key);
+        pf.pair_id = pair;
+        pf.decoy_rank = key.rank_slot % (1 + n_decoys_per_target);
+        pf.orig_pep_id = family.original;
+        pf.n_mods = key.count();
+        for (int j = 0; j < 2; ++j) {
+            pf.mod_pos[j] = key.mod_pos[j];
+            pf.mod_type[j] = key.mod_type[j];
+        }
+        pf.missed = family.missed;
+        pf.semi = family.semi;
+        pf.neutral_mass = sorted_masses[i];
+        return pf;
     }
 
     inline std::pair<int64_t, int64_t> mass_range(double lo, double hi) const {
@@ -223,9 +283,11 @@ struct DigestDB {
         return {a - sorted_masses.begin(), std::upper_bound(a, sorted_masses.begin() + last, hi) - sorted_masses.begin()};
     }
 
-    inline std::string_view seq_view(int32_t idx) const {
-        size_t u = static_cast<size_t>(idx);
-        return std::string_view(seq_chars.data() + seq_off[u], seq_off[u + 1] - seq_off[u]);
+    inline std::string_view seq_view(int32_t idx) const noexcept {
+        const auto& family = families[static_cast<size_t>(idx / (1 + n_decoys_per_target))];
+        const int32_t rank = idx % (1 + n_decoys_per_target);
+        const uint64_t offset = family.offset + static_cast<uint64_t>(rank) * family.length;
+        return std::string_view(seq_chars.data() + offset, family.length);
     }
 };
 
@@ -307,6 +369,143 @@ struct ForeignILSet {
     }
 };
 
+// For a full set of partitions the count and fill passes also give an
+// exact packed index of all target hashes. One range per addressable
+// residue (rounded down to a power of two) keeps the directory linear
+// in the FASTA size, not in the number of peptide lengths.
+struct TargetRanges {
+    std::unique_ptr<std::atomic<size_t>[]> start;
+    std::vector<uint64_t> hashes;
+    size_t count = 0;
+
+    void prepare(const std::vector<std::string>& proteins) {
+        size_t size = 0;
+        for (const auto& p : proteins) size += p.size();
+        count = std::bit_floor(std::max<size_t>(1, size));
+        start = std::make_unique<std::atomic<size_t>[]>(count + 1);
+    }
+    size_t home(uint64_t h) const { return static_cast<size_t>(h ^ (h >> 32)) & (count - 1); }
+    void tally(uint64_t h) { start[home(h)].fetch_add(1, std::memory_order_relaxed); }
+    void reserve(size_t n) {
+        size_t end = 0;
+        for (size_t i = 0; i < count; ++i) {
+            end += start[i].load(std::memory_order_relaxed);
+            start[i].store(end, std::memory_order_relaxed);
+        }
+        if (end != n) throw std::logic_error("inconsistent digest window counts");
+        start[count].store(n, std::memory_order_relaxed);
+        hashes.resize(n);
+    }
+    void insert(uint64_t h) {
+        // Fill backwards. On completion each counter points at the first
+        // element of its range; the next counter points one past the last.
+        const size_t end = start[home(h)].fetch_sub(1, std::memory_order_relaxed);
+        hashes[end - 1] = h;
+    }
+    bool contains(uint64_t h) const {
+        if (h == 0) return true;  // Same sentinel rule as ForeignILSet.
+        const size_t i = home(h);
+        const size_t end = start[i + 1].load(std::memory_order_relaxed);
+        for (size_t j = start[i].load(std::memory_order_relaxed); j < end; ++j)
+            if (hashes[j] == h) return true;
+        return false;
+    }
+};
+
+// A peptide's source is a span in the canonical protein order, not a copy of its text.
+struct DigestWindow {
+    int32_t pid;
+    uint32_t offset;
+    uint16_t length;
+    uint8_t missed, semi;
+};
+
+// Once a partition has been read, its canonical windows and the chosen permutation
+// numbers suffice to reconstruct it. Retain every protein link of a shared peptide.
+struct DigestSlice {
+    std::vector<DigestWindow> windows;
+    std::vector<std::pair<int32_t, int32_t>> shared;
+    std::vector<uint8_t> attempts;
+    bool ready = false;
+};
+
+struct DigestPartitions {
+    std::mutex mutex;
+    using Source = std::tuple<std::vector<std::string>, std::vector<std::string>, int, int, int, int, int, int,
+                              std::array<double, 128>, std::vector<std::tuple<int, std::string, double>>>;
+    std::unique_ptr<Source> source;
+    std::vector<DigestSlice> part;
+    TargetRanges all;
+    size_t remaining = 0;
+};
+
+// Visit every admissible span exactly once per occurrence. The collector chooses
+// whether to count, partition, or materialize it; none of those operations changes
+// the enzyme or length rules.
+template<class Add>
+inline void visit_windows(const std::string& seq, int min_len, int max_len, int max_missed,
+                          int enzyme_code, std::vector<size_t>& cuts, Add&& add_occ) {
+    const size_t n = seq.size();
+    if (n < static_cast<size_t>(min_len)) return;
+    if (enzyme_code == 5) {
+        // Non-specific / HLA-I immunopeptidomics: all contiguous windows [min_len, max_len]
+        for (size_t s0 = 0; s0 + static_cast<size_t>(min_len) <= n; ++s0) {
+            const size_t lim = std::min(n, s0 + static_cast<size_t>(max_len));
+            for (size_t s1 = s0 + static_cast<size_t>(min_len); s1 <= lim; ++s1) {
+                add_occ(s0, s1, 0);
+            }
+        }
+    } else {
+        auto is_cut = [&](size_t i) -> bool {
+            const char c = seq[i], nxt = seq[i + 1];
+            if (enzyme_code == 2) return (c == 'K') && nxt != 'P';
+            if (enzyme_code == 3) return (c == 'F' || c == 'W' || c == 'Y' || c == 'L') && nxt != 'P';
+            if (enzyme_code == 4) return (c == 'E' || c == 'D') && nxt != 'P';
+            if (enzyme_code == 6) return (nxt == 'D');  // Asp-N: N-terminal of D
+            if (enzyme_code == 7) return (c == 'R') && nxt != 'P';  // Arg-C: C-terminal of R
+            return (c == 'K' || c == 'R') && nxt != 'P';
+        };
+        cuts.clear();
+        cuts.push_back(0);
+        for (size_t i = 0; i + 1 < n; ++i) {
+            if (is_cut(i)) cuts.push_back(i + 1);
+        }
+        cuts.push_back(n);
+        for (size_t i = 0; i + 1 < cuts.size(); ++i) {
+            for (int mc = 0; mc <= max_missed; ++mc) {
+                if (i + 1 + static_cast<size_t>(mc) >= cuts.size()) break;
+                const size_t s0 = cuts[i], s1 = cuts[i + 1 + static_cast<size_t>(mc)];
+                add_occ(s0, s1, static_cast<uint8_t>(mc));
+                if (i == 0 && seq[0] == 'M' && s1 > 1) {
+                    add_occ(1, s1, static_cast<uint8_t>(mc));
+                }
+                if (enzyme_code == 1) {
+                    // Semi-tryptic: ragged C-terminus from tryptic N-term s0 (and N-term M-clipped 1), and ragged N-terminus to tryptic C-term s1
+                    const size_t len_full = s1 - s0;
+                    if (len_full > static_cast<size_t>(min_len)) {
+                        for (size_t e = s0 + static_cast<size_t>(min_len); e < s1; ++e) {
+                            add_occ(s0, e, static_cast<uint8_t>(mc), 1);
+                        }
+                        if (i == 0 && seq[0] == 'M' && s1 > 1 + static_cast<size_t>(min_len)) {
+                            for (size_t e = 1 + static_cast<size_t>(min_len); e < s1; ++e) {
+                                add_occ(1, e, static_cast<uint8_t>(mc), 1);
+                            }
+                        }
+                        for (size_t b = s0 + 1; b + static_cast<size_t>(min_len) <= s1; ++b) {
+                            if (i == 0 && seq[0] == 'M' && b == 1) continue;
+                            add_occ(b, s1, static_cast<uint8_t>(mc), 1);
+                        }
+                    }
+                }
+            }
+        }
+        if (n <= static_cast<size_t>(max_len)) {
+            uint8_t n_int = static_cast<uint8_t>(std::min<size_t>(254, cuts.size() >= 2 ? cuts.size() - 2 : 0));
+            add_occ(0, n, n_int);
+        }
+    }
+}
+
 // Compact read-only open-addressing hash set for I/L-normalized target strings (interleaved 8-byte slots)
 struct FlatILSet {
     struct Slot {
@@ -317,6 +516,7 @@ struct FlatILSet {
     size_t mask = 0;
     const std::vector<std::string>* strings = nullptr;
     ForeignILSet foreign; // unused when unsharded
+    const TargetRanges* all = nullptr;
     int ext_shard_idx = 0;
     int ext_n_shards = 1;
 
@@ -343,7 +543,7 @@ struct FlatILSet {
     }
 
     inline bool contains_il(const char* s, size_t len, uint64_t h) const {
-        if (ext_n_shards > 1 && ext_shard_of(h, ext_n_shards) != ext_shard_idx) return foreign.contains(h);
+        if (ext_n_shards > 1 && ext_shard_of(h, ext_n_shards) != ext_shard_idx) return all ? all->contains(h) : foreign.contains(h);
         if (slots.empty()) return false;
         uint32_t tag = static_cast<uint32_t>(h ^ (h >> 32));
         size_t slot = static_cast<size_t>(tag) & mask;
@@ -361,13 +561,14 @@ struct FlatILSet {
 // Deterministic Fisher-Yates interior-shuffled paired decoy generator, zero heap allocation in common case.
 // Writes m distinct I/L-collision-free decoys of length seq.size() contiguously into out_flat.
 inline bool generate_paired_decoys_fast(
-    const std::string& seq,
+    std::string_view seq,
     int m,
     const FlatILSet& forbidden,
     char* out_flat,
     bool fix_nterm = false,
     bool fix_cterm = false,
-    int enzyme_code = 0
+    int enzyme_code = 0,
+    uint8_t* attempts = nullptr, bool replay = false
 ) {
     const size_t n = seq.size();
     if (n < 3 || m <= 0) return false;
@@ -418,11 +619,20 @@ inline bool generate_paired_decoys_fast(
 
     for (int k = 0; k < m; ++k) {
         bool placed = false;
+        if (replay && attempts[k] == UINT8_MAX) return false;
         for (int attempt = 0; attempt < 32; ++attempt) {
             std::memcpy(cand, seq.data(), n);
             for (size_t i = end - 1; i > start; --i) {
                 size_t j = start + static_cast<size_t>(splitmix64(seed) % (i - start + 1));
                 std::swap(cand[i], cand[j]);
+            }
+            // Replay exactly the draw originally accepted, consuming the same generator
+            // stream on retries. The target and the permutation rules are immutable.
+            if (replay) {
+                if (attempt != attempts[k]) continue;
+                std::memcpy(out_flat + static_cast<size_t>(k) * n, cand, n);
+                placed = true;
+                break;
             }
             normalize_il_buf(cand, n, cand_il);
             uint64_t ch = fnv1a_64(std::string_view(cand_il, n));
@@ -434,6 +644,7 @@ inline bool generate_paired_decoys_fast(
                 }
             }
             if (!dup && !forbidden.contains_il(cand_il, n, ch)) {
+                if (attempts) attempts[k] = static_cast<uint8_t>(attempt);
                 local_h[nloc] = ch;
                 std::memcpy(local_c + nloc * n, cand_il, n);
                 ++nloc;
@@ -466,10 +677,15 @@ inline DigestDB build_digest_db(
     const std::vector<std::pair<std::string, double>>& custom_static_mods = {},
     int enzyme_code = 0,
     int ext_shard_idx = 0,
-    int ext_n_shards = 1
+    int ext_n_shards = 1,
+    bool displaced_decoys = false,
+    detail::DigestPartitions* index = nullptr
 ) {
     DigestDB db;
+    if (n_decoys_per_target < 0 || n_decoys_per_target == std::numeric_limits<int32_t>::max())
+        throw std::invalid_argument("digest rank count must fit a positive int32");
     db.n_decoys_per_target = n_decoys_per_target;
+    db.displaced = displaced_decoys;
     db.aa_table = aa_mass_table(static_carbam_c);
     for (const auto& sm : custom_static_mods) {
         const std::string& tgt = sm.first;
@@ -506,6 +722,16 @@ inline DigestDB build_digest_db(
         if (sp.mass < 0.0) db.has_neg_mod = true;
         cvar.push_back(sp);
     }
+    if (displaced_decoys) {
+        if (n_decoys_per_target > kModCopies || cvar.size() + 4 > kModKind) throw std::invalid_argument("build_digest_db: too many decoys or modifications for displaced decoys");
+        for (int k = 1; k <= kModCopies; ++k) {
+            for (uint8_t code = 1; code < 4 + cvar.size(); ++code) {
+                const double mass = db.var_mod_mass[code] + kDisplacement[static_cast<size_t>(k - 1)];
+                db.var_mod_mass[displaced_code(code, k)] = mass;
+                if (mass < 0.0) db.has_neg_mod = true;
+            }
+        }
+    }
     const auto& aa = db.aa_table;
 
 #ifdef _OPENMP
@@ -515,6 +741,13 @@ inline DigestDB build_digest_db(
     (void)n_threads;
     int nt = 1;
 #endif
+
+    if (prot_names.size() != prot_seqs.size()) throw std::invalid_argument("different lengths for protein names and sequences");
+    if (ext_n_shards <= 0 || ext_shard_idx < 0 || ext_shard_idx >= ext_n_shards)
+        throw std::invalid_argument("invalid external digest partition");
+    if (prot_names.size() > static_cast<size_t>(INT32_MAX)) throw std::overflow_error("too many proteins");
+    for (const auto& s : prot_seqs)
+        if (s.size() > UINT32_MAX) throw std::overflow_error("protein exceeds digest offset range");
 
     // Canonicalize protein order by name so FASTA row permutation is 100% invariant
     std::vector<size_t> order(prot_names.size());
@@ -538,252 +771,325 @@ inline DigestDB build_digest_db(
     std::vector<std::vector<std::vector<RawOcc>>> tl_shards(static_cast<size_t>(nt), std::vector<std::vector<RawOcc>>(N_SHARDS));
     const int32_t n_prots = static_cast<int32_t>(order.size());
 
-    // Targets of other external shards stay forbidden as decoys: pass 0 counts windows to size their set, pass 1 digests
-    detail::FlatILSet forbidden_il;
     const bool keep_foreign = ext_n_shards > 1 && n_decoys_per_target > 0;
-    if (keep_foreign) {
-        forbidden_il.ext_shard_idx = ext_shard_idx;
-        forbidden_il.ext_n_shards = ext_n_shards;
+    detail::FlatILSet forbidden_il;
+    forbidden_il.ext_shard_idx = ext_shard_idx;
+    forbidden_il.ext_n_shards = ext_n_shards;
+    const auto valid = [&](const std::string& seq, size_t begin, size_t end) {
+        for (size_t j = begin; j < end; ++j) {
+            const auto ch = static_cast<unsigned char>(seq[j]);
+            if (ch >= aa.size() || aa[ch] < 0.0) return false;
+        }
+        return true;
+    };
+    auto length_ok = [&](size_t n) {
+        return n >= static_cast<size_t>(min_len) && n <= static_cast<size_t>(max_len) && n <= UINT16_MAX;
+    };
+    auto protein = [&](int32_t pid) -> const std::string& { return prot_seqs[order[static_cast<size_t>(pid)]]; };
+    const auto saved = [&](const detail::DigestWindow& w) {
+        return std::string_view(protein(w.pid).data() + w.offset, w.length);
+    };
+
+    // Repeated searches traverse every shard. Count and fill a single partition of
+    // the input spans; each logical slice owns its part of every destination.
+    std::unique_lock<std::mutex> lock;
+    detail::DigestSlice* cached = nullptr;
+    if (index) {
+        lock = std::unique_lock<std::mutex>(index->mutex);
+        const auto source = std::tie(prot_names, prot_seqs, min_len, max_len, max_missed, enzyme_code,
+                                     ext_n_shards, n_decoys_per_target, aa, custom_var_mods);
+        if (index->source && *index->source != source)
+            throw std::invalid_argument("digest partitions belong to a different input");
+        if (!index->source) {
+            const size_t count = static_cast<size_t>(ext_n_shards);
+            std::vector<detail::DigestSlice> parts(count);
+            detail::TargetRanges all;
+            if (keep_foreign) all.prepare(prot_seqs);
+            std::vector<size_t> offsets(count * static_cast<size_t>(nt));
+            for (int pass = 0; pass < 2; ++pass) {
+                if (pass == 1) {
+                    size_t total = 0;
+                    for (size_t s = 0; s < count; ++s) {
+                        size_t n = 0;
+                        for (int t = 0; t < nt; ++t) {
+                            auto& cursor = offsets[static_cast<size_t>(t) * count + s];
+                            n += std::exchange(cursor, n);
+                        }
+                        parts[s].windows.resize(n);
+                        total += n;
+                    }
+                    if (keep_foreign) all.reserve(total);
+                }
+#ifdef _OPENMP
+                #pragma omp parallel for num_threads(nt) schedule(static)
+#endif
+                for (int t = 0; t < nt; ++t) {
+                    auto* pos = offsets.data() + static_cast<size_t>(t) * count;
+                    std::vector<size_t> cuts;
+                    for (int64_t g = t; g < n_prots; g += nt) {
+                        const auto pid = static_cast<int32_t>(g);
+                        const std::string& seq = protein(pid);
+                        auto emit = [&](size_t b, size_t e, uint8_t mc, uint8_t semi = 0) {
+                            if (!length_ok(e - b) || !valid(seq, b, e)) return;
+                            uint64_t h = detail::fnv1a_il(seq.data() + b, e - b);
+                            size_t s = static_cast<size_t>(detail::ext_shard_of(h, ext_n_shards));
+                            size_t out = pos[s]++;
+                            if (pass == 0) {
+                                if (keep_foreign) all.tally(h);
+                                return;
+                            }
+                            parts[s].windows[out] = {pid, static_cast<uint32_t>(b), static_cast<uint16_t>(e - b), mc, semi};
+                            if (keep_foreign) all.insert(h);
+                        };
+                        detail::visit_windows(seq, min_len, max_len, max_missed, enzyme_code, cuts, emit);
+                    }
+                }
+            }
+            index->part = std::move(parts);
+            index->all = std::move(all);
+            index->remaining = count;
+            index->source = std::make_unique<detail::DigestPartitions::Source>(source);
+        }
+        cached = &index->part[static_cast<size_t>(ext_shard_idx)];
+        if (keep_foreign) forbidden_il.all = &index->all;
     }
-    size_t n_windows = 0;
-    for (int pass = keep_foreign ? 0 : 1; pass < 2; ++pass)
+    const bool replay = cached && cached->ready;
+    detail::DigestSlice created;
+    auto& slice = replay ? *cached : created;
+    const auto raw_at = [&](size_t i) { return saved(slice.windows[i]); };
+    const size_t group_sz = static_cast<size_t>(1 + n_decoys_per_target);
+    std::vector<uint64_t> byte_offset;
+    uint64_t bytes = 0;
+    db.pep_prot_offsets.push_back(0);
+    if (!replay) {
+        if (cached) {
+            // Only this shard's windows need the extra hash used for local deduplication.
+#ifdef _OPENMP
+            #pragma omp parallel for num_threads(nt) schedule(static)
+#endif
+            for (int t = 0; t < nt; ++t) {
+                const size_t n = cached->windows.size();
+                auto& my = tl_shards[static_cast<size_t>(t)];
+                const size_t first = n * static_cast<size_t>(t) / static_cast<size_t>(nt);
+                const size_t last = n * static_cast<size_t>(t + 1) / static_cast<size_t>(nt);
+                for (size_t j = first; j < last; ++j) {
+                    const auto& w = cached->windows[j];
+                    const auto seq = saved(w);
+                    uint64_t h = detail::fnv1a_il(seq.data(), seq.size());
+                    auto& dst = my[static_cast<size_t>((h >> 24) & (N_SHARDS - 1))];
+                    dst.push_back({h, w.pid, w.offset, w.length, w.missed, w.semi});
+                }
+            }
+        } else {
+            size_t n_windows = 0;
+            for (int pass = keep_foreign ? 0 : 1; pass < 2; ++pass)
 #ifdef _OPENMP
     #pragma omp parallel num_threads(nt)
 #endif
-    {
+            {
 #ifdef _OPENMP
-        int tid = omp_get_thread_num();
+                int tid = omp_get_thread_num();
 #else
-        int tid = 0;
+                int tid = 0;
 #endif
-        auto& my_shards = tl_shards[static_cast<size_t>(tid)];
-        std::vector<size_t> cuts;
-        cuts.reserve(256);
-        std::vector<uint64_t> my_foreign; // hashes of one protein, inserted once their slots are prefetched
+                auto& my_shards = tl_shards[static_cast<size_t>(tid)];
+                std::vector<size_t> cuts;
+                cuts.reserve(256);
+                std::vector<uint64_t> my_foreign; // hashes of one protein, inserted once their slots are prefetched
 
 #ifdef _OPENMP
         #pragma omp single
 #endif
-        if (keep_foreign && pass == 1) forbidden_il.foreign.reserve(n_windows);
+                if (keep_foreign && pass == 1) forbidden_il.foreign.reserve(n_windows);
 
 #ifdef _OPENMP
         #pragma omp for schedule(dynamic, 64) reduction(+ : n_windows)
 #endif
-        for (int32_t pid = 0; pid < n_prots; ++pid) {
-            const std::string& seq = prot_seqs[order[static_cast<size_t>(pid)]];
-            const size_t n = seq.size();
-            if (n < static_cast<size_t>(min_len)) continue;
-            auto add_occ = [&](size_t s0, size_t s1, uint8_t mc, uint8_t semi = 0) {
-                size_t len = s1 - s0;
-                if (len < static_cast<size_t>(min_len) || len > static_cast<size_t>(max_len) || len > 65535) return;
-                if (pass == 0) {
-                    ++n_windows;
-                    return;
-                }
-                for (size_t k = s0; k < s1; ++k) {
-                    unsigned char c = static_cast<unsigned char>(seq[k]);
-                    if (c >= 128 || aa[c] < 0.0) return;
-                }
-                uint64_t h = detail::fnv1a_il(seq.data() + s0, len);
-                if (ext_n_shards > 1 && detail::ext_shard_of(h, ext_n_shards) != ext_shard_idx) {
-                    if (keep_foreign) {
-                        forbidden_il.foreign.prefetch(h);
-                        my_foreign.push_back(h);
-                    }
-                    return;
-                }
-                size_t sh = static_cast<size_t>((h >> 24) & (N_SHARDS - 1));
-                my_shards[sh].push_back(RawOcc{h, pid, static_cast<uint32_t>(s0), static_cast<uint16_t>(len), mc, semi});
-            };
-            if (enzyme_code == 5) {
-                // Non-specific / HLA-I immunopeptidomics: all contiguous windows [min_len, max_len]
-                for (size_t s0 = 0; s0 + static_cast<size_t>(min_len) <= n; ++s0) {
-                    const size_t lim = std::min(n, s0 + static_cast<size_t>(max_len));
-                    for (size_t s1 = s0 + static_cast<size_t>(min_len); s1 <= lim; ++s1) {
-                        add_occ(s0, s1, 0);
-                    }
-                }
-            } else {
-                auto is_cut = [&](size_t i) -> bool {
-                    const char c = seq[i], nxt = seq[i + 1];
-                    if (enzyme_code == 2) return (c == 'K') && nxt != 'P';
-                    if (enzyme_code == 3) return (c == 'F' || c == 'W' || c == 'Y' || c == 'L') && nxt != 'P';
-                    if (enzyme_code == 4) return (c == 'E' || c == 'D') && nxt != 'P';
-                    if (enzyme_code == 6) return (nxt == 'D');  // Asp-N: N-terminal of D
-                    if (enzyme_code == 7) return (c == 'R') && nxt != 'P';  // Arg-C: C-terminal of R
-                    return (c == 'K' || c == 'R') && nxt != 'P';
-                };
-                cuts.clear();
-                cuts.push_back(0);
-                for (size_t i = 0; i + 1 < n; ++i) {
-                    if (is_cut(i)) cuts.push_back(i + 1);
-                }
-                cuts.push_back(n);
-                for (size_t i = 0; i + 1 < cuts.size(); ++i) {
-                    for (int mc = 0; mc <= max_missed; ++mc) {
-                        if (i + 1 + static_cast<size_t>(mc) >= cuts.size()) break;
-                        const size_t s0 = cuts[i], s1 = cuts[i + 1 + static_cast<size_t>(mc)];
-                        add_occ(s0, s1, static_cast<uint8_t>(mc));
-                        if (i == 0 && seq[0] == 'M' && s1 > 1) {
-                            add_occ(1, s1, static_cast<uint8_t>(mc));
+                for (int32_t pid = 0; pid < n_prots; ++pid) {
+                    const std::string& seq = prot_seqs[order[static_cast<size_t>(pid)]];
+                    auto add_occ = [&](size_t s0, size_t s1, uint8_t mc, uint8_t semi = 0) {
+                        size_t len = s1 - s0;
+                        if (!length_ok(len)) return;
+                        if (pass == 0) {
+                            ++n_windows;
+                            return;
                         }
-                        if (enzyme_code == 1) {
-                            // Semi-tryptic: ragged C-terminus from tryptic N-term s0 (and N-term M-clipped 1), and ragged N-terminus to tryptic C-term s1
-                            const size_t len_full = s1 - s0;
-                            if (len_full > static_cast<size_t>(min_len)) {
-                                for (size_t e = s0 + static_cast<size_t>(min_len); e < s1; ++e) {
-                                    add_occ(s0, e, static_cast<uint8_t>(mc), 1);
-                                }
-                                if (i == 0 && seq[0] == 'M' && s1 > 1 + static_cast<size_t>(min_len)) {
-                                    for (size_t e = 1 + static_cast<size_t>(min_len); e < s1; ++e) {
-                                        add_occ(1, e, static_cast<uint8_t>(mc), 1);
-                                    }
-                                }
-                                for (size_t b = s0 + 1; b + static_cast<size_t>(min_len) <= s1; ++b) {
-                                    if (i == 0 && seq[0] == 'M' && b == 1) continue;
-                                    add_occ(b, s1, static_cast<uint8_t>(mc), 1);
-                                }
+                        if (!valid(seq, s0, s1)) return;
+                        uint64_t h = detail::fnv1a_il(seq.data() + s0, len);
+                        if (ext_n_shards > 1 && detail::ext_shard_of(h, ext_n_shards) != ext_shard_idx) {
+                            if (keep_foreign) {
+                                forbidden_il.foreign.prefetch(h);
+                                my_foreign.push_back(h);
                             }
+                            return;
                         }
-                    }
-                }
-                if (n <= static_cast<size_t>(max_len)) {
-                    uint8_t n_int = static_cast<uint8_t>(std::min<size_t>(254, cuts.size() >= 2 ? cuts.size() - 2 : 0));
-                    add_occ(0, n, n_int);
+                        size_t sh = static_cast<size_t>((h >> 24) & (N_SHARDS - 1));
+                        my_shards[sh].push_back(RawOcc{h, pid, static_cast<uint32_t>(s0), static_cast<uint16_t>(len), mc, semi});
+                    };
+                    detail::visit_windows(seq, min_len, max_len, max_missed, enzyme_code, cuts, add_occ);
+                    for (uint64_t h : my_foreign) forbidden_il.foreign.insert(h);
+                    my_foreign.clear();
                 }
             }
-            for (uint64_t h : my_foreign) forbidden_il.foreign.insert(h);
-            my_foreign.clear();
-        }
-    }
 
-    // Step 2: Parallel per-shard deduplication (deterministic canonical raw_seq, min missed, sorted unique pids)
-    struct PepAcc {
-        uint64_t il_hash = 0;
-        std::string raw_seq;
-        std::string il_seq;
-        uint8_t missed = 255;
-        uint8_t semi = 1;
-        std::vector<int32_t> prots;
-    };
-    std::vector<std::vector<PepAcc>> shard_accs(N_SHARDS);
+        }
+        // Step 2: Parallel per-shard deduplication (deterministic canonical raw_seq, min missed, sorted unique pids)
+        struct PepAcc {
+            uint64_t il_hash = 0;
+            std::string_view raw_seq;
+            int32_t pid;
+            uint32_t offset;
+            std::string il_seq;
+            uint8_t missed = 255;
+            uint8_t semi = 1;
+            std::vector<int32_t> prots;
+        };
+        std::vector<std::vector<PepAcc>> shard_accs(N_SHARDS);
 
 #ifdef _OPENMP
     #pragma omp parallel for num_threads(nt) schedule(dynamic, 1)
 #endif
-    for (int sh = 0; sh < N_SHARDS; ++sh) {
-        size_t tot = 0;
-        for (int t = 0; t < nt; ++t) tot += tl_shards[static_cast<size_t>(t)][static_cast<size_t>(sh)].size();
-        if (tot == 0) continue;
-        std::vector<RawOcc> occs;
-        occs.reserve(tot);
-        for (int t = 0; t < nt; ++t) {
-            auto& v = tl_shards[static_cast<size_t>(t)][static_cast<size_t>(sh)];
-            occs.insert(occs.end(), v.begin(), v.end());
-            v.clear();
-            v.shrink_to_fit();
-        }
-        std::sort(occs.begin(), occs.end(), [&](const RawOcc& a, const RawOcc& b) {
-            if (a.hash != b.hash) return a.hash < b.hash;
-            const std::string& sa = prot_seqs[order[static_cast<size_t>(a.pid)]];
-            const std::string& sb = prot_seqs[order[static_cast<size_t>(b.pid)]];
-            int c = detail::cmp_il(sa.data() + a.off, a.len, sb.data() + b.off, b.len);
-            if (c != 0) return c < 0;
-            if (a.pid != b.pid) return a.pid < b.pid;
-            if (a.semi != b.semi) return a.semi < b.semi;
-            return a.missed < b.missed;
-        });
-        auto& out = shard_accs[static_cast<size_t>(sh)];
-        out.reserve(occs.size() / 2 + 1);
-        size_t i = 0;
-        while (i < occs.size()) {
-            const RawOcc& first = occs[i];
-            const std::string& sf = prot_seqs[order[static_cast<size_t>(first.pid)]];
-            std::string_view svf(sf.data() + first.off, first.len);
-            PepAcc pa;
-            pa.il_hash = first.hash;
-            pa.raw_seq.assign(svf);
-            pa.il_seq = normalize_il(svf);
-            pa.missed = first.missed;
-            pa.semi = first.semi;
-            pa.prots.push_back(first.pid);
-            size_t j = i + 1;
-            while (j < occs.size() && occs[j].hash == first.hash && occs[j].len == first.len) {
-                const std::string& sj = prot_seqs[order[static_cast<size_t>(occs[j].pid)]];
-                if (!detail::equal_il(sf.data() + first.off, sj.data() + occs[j].off, first.len)) break;
-                std::string_view svj(sj.data() + occs[j].off, occs[j].len);
-                if (occs[j].semi < pa.semi) pa.semi = occs[j].semi;
-                if (occs[j].missed < pa.missed) pa.missed = occs[j].missed;
-                if (svj < pa.raw_seq) pa.raw_seq.assign(svj);
-                if (pa.prots.back() != occs[j].pid) pa.prots.push_back(occs[j].pid);
-                ++j;
+        for (int sh = 0; sh < N_SHARDS; ++sh) {
+            size_t tot = 0;
+            for (int t = 0; t < nt; ++t) tot += tl_shards[static_cast<size_t>(t)][static_cast<size_t>(sh)].size();
+            if (tot == 0) continue;
+            std::vector<RawOcc> occs;
+            occs.reserve(tot);
+            for (int t = 0; t < nt; ++t) {
+                auto& v = tl_shards[static_cast<size_t>(t)][static_cast<size_t>(sh)];
+                occs.insert(occs.end(), v.begin(), v.end());
+                v.clear();
+                v.shrink_to_fit();
             }
-            out.push_back(std::move(pa));
-            i = j;
-        }
-    }
-
-    // Flatten and canonically sort unique peptides by precomputed il_seq (parallel 128-bucket on first AA)
-    std::vector<PepAcc> accs;
-    size_t n_uniq = 0;
-    for (int sh = 0; sh < N_SHARDS; ++sh) n_uniq += shard_accs[static_cast<size_t>(sh)].size();
-    accs.reserve(n_uniq);
-    for (int sh = 0; sh < N_SHARDS; ++sh) {
-        for (auto& pa : shard_accs[static_cast<size_t>(sh)]) accs.push_back(std::move(pa));
-        shard_accs[static_cast<size_t>(sh)].clear();
-        shard_accs[static_cast<size_t>(sh)].shrink_to_fit();
-    }
-
-    std::vector<std::vector<int32_t>> alpha_b(128);
-    for (int32_t i = 0; i < static_cast<int32_t>(accs.size()); ++i) {
-        unsigned char c = accs[static_cast<size_t>(i)].il_seq.empty() ? 0 : static_cast<unsigned char>(accs[static_cast<size_t>(i)].il_seq[0]);
-        if (c >= 128) c = 127;
-        alpha_b[c].push_back(i);
-    }
-#ifdef _OPENMP
-    #pragma omp parallel for num_threads(nt) schedule(dynamic, 1)
-#endif
-    for (int c = 0; c < 128; ++c) {
-        auto& v = alpha_b[static_cast<size_t>(c)];
-        if (v.size() > 1) {
-            std::sort(v.begin(), v.end(), [&](int32_t a, int32_t b) {
-                return accs[static_cast<size_t>(a)].il_seq < accs[static_cast<size_t>(b)].il_seq;
+            std::sort(occs.begin(), occs.end(), [&](const RawOcc& a, const RawOcc& b) {
+                if (a.hash != b.hash) return a.hash < b.hash;
+                const std::string& sa = prot_seqs[order[static_cast<size_t>(a.pid)]];
+                const std::string& sb = prot_seqs[order[static_cast<size_t>(b.pid)]];
+                int c = detail::cmp_il(sa.data() + a.off, a.len, sb.data() + b.off, b.len);
+                if (c != 0) return c < 0;
+                if (a.pid != b.pid) return a.pid < b.pid;
+                if (a.semi != b.semi) return a.semi < b.semi;
+                return a.missed < b.missed;
             });
+            auto& out = shard_accs[static_cast<size_t>(sh)];
+            out.reserve(occs.size() / 2 + 1);
+            size_t i = 0;
+            while (i < occs.size()) {
+                const RawOcc& first = occs[i];
+                const std::string& sf = prot_seqs[order[static_cast<size_t>(first.pid)]];
+                std::string_view svf(sf.data() + first.off, first.len);
+                PepAcc pa;
+                pa.il_hash = first.hash;
+                pa.raw_seq = svf;
+                pa.pid = first.pid;
+                pa.offset = first.off;
+                pa.il_seq = normalize_il(svf);
+                pa.missed = first.missed;
+                pa.semi = first.semi;
+                pa.prots.push_back(first.pid);
+                size_t j = i + 1;
+                while (j < occs.size() && occs[j].hash == first.hash && occs[j].len == first.len) {
+                    const std::string& sj = prot_seqs[order[static_cast<size_t>(occs[j].pid)]];
+                    if (!detail::equal_il(sf.data() + first.off, sj.data() + occs[j].off, first.len)) break;
+                    std::string_view svj(sj.data() + occs[j].off, occs[j].len);
+                    if (occs[j].semi < pa.semi) pa.semi = occs[j].semi;
+                    if (occs[j].missed < pa.missed) pa.missed = occs[j].missed;
+                    if (svj < pa.raw_seq) {
+                        pa.raw_seq = svj;
+                        pa.pid = occs[j].pid;
+                        pa.offset = occs[j].off;
+                    }
+                    if (pa.prots.back() != occs[j].pid) pa.prots.push_back(occs[j].pid);
+                    ++j;
+                }
+                out.push_back(std::move(pa));
+                i = j;
+            }
+        }
+
+        // Flatten and canonically sort unique peptides by precomputed il_seq (parallel 128-bucket on first AA)
+        std::vector<PepAcc> accs;
+        size_t n_uniq = 0;
+        for (int sh = 0; sh < N_SHARDS; ++sh) n_uniq += shard_accs[static_cast<size_t>(sh)].size();
+        if (n_uniq > static_cast<size_t>(std::numeric_limits<int32_t>::max()))
+            throw std::overflow_error("digest exceeds int32 peptide indexing; use more shards");
+        accs.reserve(n_uniq);
+        for (int sh = 0; sh < N_SHARDS; ++sh) {
+            for (auto& pa : shard_accs[static_cast<size_t>(sh)]) accs.push_back(std::move(pa));
+            shard_accs[static_cast<size_t>(sh)].clear();
+            shard_accs[static_cast<size_t>(sh)].shrink_to_fit();
+        }
+
+        std::vector<std::vector<int32_t>> alpha_b(128);
+        for (int32_t i = 0; i < static_cast<int32_t>(accs.size()); ++i) {
+            unsigned char c = accs[static_cast<size_t>(i)].il_seq.empty() ? 0 : static_cast<unsigned char>(accs[static_cast<size_t>(i)].il_seq[0]);
+            if (c >= 128) c = 127;
+            alpha_b[c].push_back(i);
+        }
+#ifdef _OPENMP
+    #pragma omp parallel for num_threads(nt) schedule(dynamic, 1)
+#endif
+        for (int c = 0; c < 128; ++c) {
+            auto& v = alpha_b[static_cast<size_t>(c)];
+            if (v.size() > 1) {
+                std::sort(v.begin(), v.end(), [&](int32_t a, int32_t b) {
+                    return accs[static_cast<size_t>(a)].il_seq < accs[static_cast<size_t>(b)].il_seq;
+                });
+            }
+        }
+        std::vector<int32_t> pord;
+        pord.reserve(n_uniq);
+        for (int c = 0; c < 128; ++c) {
+            pord.insert(pord.end(), alpha_b[static_cast<size_t>(c)].begin(), alpha_b[static_cast<size_t>(c)].end());
+        }
+
+        db.target_peps_il.reserve(n_uniq);
+        std::vector<uint64_t> target_hashes;
+        target_hashes.reserve(n_uniq);
+        slice.windows.reserve(n_uniq);
+        db.pep_prot_offsets.reserve(n_uniq + 1);
+        for (int32_t old_id : pord) {
+            auto& pa = accs[static_cast<size_t>(old_id)];
+            const int32_t id = static_cast<int32_t>(slice.windows.size());
+            slice.windows.push_back({pa.pid, pa.offset, static_cast<uint16_t>(pa.raw_seq.size()), pa.missed, pa.semi});
+            db.target_peps_il.push_back(std::move(pa.il_seq));
+            target_hashes.push_back(pa.il_hash);
+            for (int32_t pr : pa.prots) {
+                db.pep_prot_ids.push_back(pr);
+                if (cached && pa.prots.size() > 1) slice.shared.emplace_back(id, pr);
+            }
+            db.pep_prot_offsets.push_back(static_cast<int64_t>(db.pep_prot_ids.size()));
+        }
+        forbidden_il.build(db.target_peps_il, target_hashes);
+        if (cached) slice.attempts.assign(n_uniq * static_cast<size_t>(n_decoys_per_target), UINT8_MAX);
+    } else {
+        db.target_peps_il.resize(slice.windows.size());
+#ifdef _OPENMP
+        #pragma omp parallel for num_threads(nt) schedule(static)
+#endif
+        for (size_t i = 0; i < slice.windows.size(); ++i)
+            db.target_peps_il[i] = normalize_il(raw_at(i));
+        db.pep_prot_offsets.reserve(slice.windows.size() + 1);
+        db.pep_prot_ids.reserve(slice.windows.size());
+        size_t next = 0;
+        for (size_t i = 0; i < slice.windows.size(); ++i) {
+            const size_t first = next;
+            while (next < slice.shared.size() && slice.shared[next].first == static_cast<int32_t>(i))
+                db.pep_prot_ids.push_back(slice.shared[next++].second);
+            if (next == first) db.pep_prot_ids.push_back(slice.windows[i].pid);
+            db.pep_prot_offsets.push_back(static_cast<int64_t>(db.pep_prot_ids.size()));
         }
     }
-    std::vector<int32_t> pord;
-    pord.reserve(n_uniq);
-    for (int c = 0; c < 128; ++c) {
-        pord.insert(pord.end(), alpha_b[static_cast<size_t>(c)].begin(), alpha_b[static_cast<size_t>(c)].end());
-    }
 
-    db.target_peps_il.reserve(n_uniq);
-    std::vector<uint64_t> target_hashes;
-    target_hashes.reserve(n_uniq);
-    db.pep_prot_offsets.reserve(n_uniq + 1);
-    db.pep_prot_offsets.push_back(0);
-    for (int32_t old_id : pord) {
-        auto& pa = accs[static_cast<size_t>(old_id)];
-        db.target_peps_il.push_back(std::move(pa.il_seq));
-        target_hashes.push_back(pa.il_hash);
-        for (int32_t pr : pa.prots) db.pep_prot_ids.push_back(pr);
-        db.pep_prot_offsets.push_back(static_cast<int64_t>(db.pep_prot_ids.size()));
-    }
-
-    forbidden_il.build(db.target_peps_il, target_hashes);
-
-    // Step 3: Parallel paired-decoy generation into a single flat char arena + exact deterministic prefix-sum layout
+    const size_t n_uniq = slice.windows.size();
     const int32_t n_u = static_cast<int32_t>(n_uniq);
     const bool has_var = (max_var_mods > 0 && (var_ox_m || var_phospho_sty || var_pala || !cvar.empty()));
-    const size_t stride_d = static_cast<size_t>(std::max(0, n_decoys_per_target));
-    std::vector<uint64_t> dec_char_offs(static_cast<size_t>(n_u) + 1, 0);
-    uint64_t tot_dec_chars = 0;
-    for (int32_t new_id = 0; new_id < n_u; ++new_id) {
-        dec_char_offs[static_cast<size_t>(new_id)] = tot_dec_chars;
-        tot_dec_chars += static_cast<uint64_t>(accs[static_cast<size_t>(pord[static_cast<size_t>(new_id)])].raw_seq.size()) * stride_d;
+    byte_offset.reserve(n_uniq);
+    for (const auto& window : slice.windows) {
+        byte_offset.push_back(bytes);
+        bytes += window.length * group_sz;
     }
-    dec_char_offs[static_cast<size_t>(n_u)] = tot_dec_chars;
-    std::vector<char> decoy_chars(static_cast<size_t>(tot_dec_chars));
+    db.seq_chars.resize(static_cast<size_t>(bytes));
     std::vector<uint8_t> pair_ok(static_cast<size_t>(n_u), 0);
     std::vector<uint32_t> pf_counts(static_cast<size_t>(n_u), 0);
     std::vector<double> base_masses(static_cast<size_t>(n_u), 0.0);
@@ -816,13 +1122,19 @@ inline DigestDB build_digest_db(
         return ns;
     };
 
-    auto count_forms = [&](std::string_view s, double base_m) -> uint32_t {
+    // A modified form can be wrong in two ways: something else was matched, or the peptide is there but not its
+    // modification, and the form lives on the fragments of the unmodified peptide. The first is what a decoy with a
+    // shuffled sequence shows. With `displaced_decoys` each decoy also has the forms of the second: the sequence and the sites
+    // of the target, and the modification at a mass that no modification has. The better of the two competes.
+    // `displaced`: number of the decoy whose displaced forms are meant (0: all forms of the sequence itself).
+    auto count_forms = [&](std::string_view s, double base_m, int displaced) -> uint32_t {
         if (base_m < 400.0 || base_m > 6000.0) return 0;
-        uint32_t cnt = 1;
+        uint32_t cnt = displaced > 0 ? 0 : 1;
         if (!has_var) return cnt;
         int8_t spos[256];
         uint8_t stype[256];
         size_t ns = collect_sites(s, spos, stype);
+        if (displaced > 0) for (size_t i = 0; i < ns; ++i) stype[i] = displaced_code(stype[i], displaced);
         for (size_t i = 0; i < ns; ++i) {
             double m1 = base_m + db.var_mod_mass[stype[i]];
             if (m1 >= 400.0 && m1 <= 6000.0) ++cnt;
@@ -849,95 +1161,104 @@ inline DigestDB build_digest_db(
     #pragma omp parallel for num_threads(nt) schedule(dynamic, 1024)
 #endif
     for (int32_t new_id = 0; new_id < n_u; ++new_id) {
-        const auto& pa = accs[static_cast<size_t>(pord[static_cast<size_t>(new_id)])];
+        const auto seq = raw_at(static_cast<size_t>(new_id));
+        char* target = db.seq_chars.data() + byte_offset[static_cast<size_t>(new_id)];
+        std::memcpy(target, seq.data(), seq.size());
+        const auto decoy = target + seq.size();
         bool ok = false;
         if (n_decoys_per_target == 0) {
             ok = true;
         } else {
             ok = detail::generate_paired_decoys_fast(
-                pa.raw_seq, n_decoys_per_target, forbidden_il,
-                decoy_chars.data() + dec_char_offs[static_cast<size_t>(new_id)],
-                fix_nterm_decoy, fix_cterm_decoy, enzyme_code
+                seq, n_decoys_per_target, forbidden_il,
+                decoy,
+                fix_nterm_decoy, fix_cterm_decoy, enzyme_code,
+                cached ? slice.attempts.data() + static_cast<size_t>(new_id) * static_cast<size_t>(n_decoys_per_target) : nullptr, replay
             );
         }
         if (ok) {
             pair_ok[static_cast<size_t>(new_id)] = 1;
-            double bm = compute_neutral_mass(pa.raw_seq, aa) + db.static_nterm_mass + db.static_cterm_mass;
+            double bm = compute_neutral_mass(seq, aa) + db.static_nterm_mass + db.static_cterm_mass;
             base_masses[static_cast<size_t>(new_id)] = bm;
             // Exact sum over target and every decoy so allocation never overflows or leaves phantom records
-            size_t cnt_sum = count_forms(pa.raw_seq, bm);
-            const size_t slen = pa.raw_seq.size();
-            const char* dec_base = decoy_chars.data() + dec_char_offs[static_cast<size_t>(new_id)];
+            size_t cnt_sum = count_forms(seq, bm, 0);
+            const size_t slen = seq.size();
+            const char* dec_base = decoy;
             for (int k = 0; k < n_decoys_per_target; ++k) {
-                cnt_sum += count_forms(std::string_view(dec_base + static_cast<size_t>(k) * slen, slen), bm);
+                cnt_sum += count_forms(std::string_view(dec_base + static_cast<size_t>(k) * slen, slen), bm, 0);
+                if (displaced_decoys) cnt_sum += count_forms(seq, bm, k + 1);
             }
             pf_counts[static_cast<size_t>(new_id)] = cnt_sum;
         }
     }
 
     forbidden_il.foreign.slots.reset();
-
-    std::vector<int32_t> pair_ids(static_cast<size_t>(n_u), -1);
-    std::vector<size_t> pf_offs(static_cast<size_t>(n_u) + 1, 0);
-    std::vector<uint64_t> pair_char_offs(static_cast<size_t>(n_u) + 1, 0);
-    int32_t cur_pair = 0;
-    size_t cur_pf = 0;
-    uint64_t cur_seq_bytes = 0;
-    const size_t group_sz = static_cast<size_t>(1 + n_decoys_per_target);
-    for (int32_t new_id = 0; new_id < n_u; ++new_id) {
-        pf_offs[static_cast<size_t>(new_id)] = cur_pf;
-        pair_char_offs[static_cast<size_t>(new_id)] = cur_seq_bytes;
-        if (pair_ok[static_cast<size_t>(new_id)]) {
-            pair_ids[static_cast<size_t>(new_id)] = cur_pair++;
-            cur_pf += pf_counts[static_cast<size_t>(new_id)];
-            cur_seq_bytes += static_cast<uint64_t>(accs[static_cast<size_t>(pord[static_cast<size_t>(new_id)])].raw_seq.size()) * group_sz;
-        }
+    std::vector<detail::FlatILSet::Slot>().swap(forbidden_il.slots);
+    if (cached && !replay) {
+        created.ready = true;
+        *cached = std::move(created);
+        if (--index->remaining == 0) index->all = {};
     }
-    pf_offs[static_cast<size_t>(n_u)] = cur_pf;
-    pair_char_offs[static_cast<size_t>(n_u)] = cur_seq_bytes;
-    db.n_pairs = cur_pair;
-    const size_t n_seqs_tot = static_cast<size_t>(cur_pair) * group_sz;
-    db.seq_off.resize(n_seqs_tot + 1, 0);
-    db.seq_off[n_seqs_tot] = cur_seq_bytes;
-    db.seq_chars.resize(static_cast<size_t>(cur_seq_bytes));
-    db.peptidoforms.resize(cur_pf);
+    const auto& targets = cached ? cached->windows : created.windows;
 
-    auto emit_into = [&](int32_t seq_idx, std::string_view s, double base_m, int32_t pair_id, int32_t decoy_rank,
-                         int32_t orig_pep_id, uint8_t missed, uint8_t semi, size_t& wp) {
+    // Assign consecutive pair and sequence ids in canonical peptide order.
+    // Rejected permutations have no id. Their bytes are never referenced.
+    db.families.reserve(n_uniq);
+    std::vector<size_t> pf_offs;
+    pf_offs.reserve(n_uniq);
+    size_t cur_pf = 0;
+    for (int32_t id = 0; id < n_u; ++id) {
+        const size_t i = static_cast<size_t>(id);
+        if (!pair_ok[i]) continue;
+        const auto& pa = targets[i];
+        db.families.push_back(DigestFamily{byte_offset[i], id, pa.length, pa.missed, pa.semi});
+        pf_offs.push_back(cur_pf);
+        cur_pf += pf_counts[i];
+    }
+    // Sequence indices and search results address the digest with int32s.
+    constexpr auto max_index = static_cast<size_t>(std::numeric_limits<int32_t>::max());
+    if (db.families.size() > max_index / group_sz || cur_pf > max_index)
+        throw std::overflow_error("digest exceeds int32 indexing; use more shards");
+    db.n_pairs = static_cast<int32_t>(db.families.size());
+    std::vector<uint64_t>().swap(byte_offset);
+    std::vector<uint8_t>().swap(pair_ok);
+    std::vector<uint32_t>().swap(pf_counts);
+
+    struct Entry {
+        double neutral_mass;
+        FormKey key;
+    };
+    // Without variable sites or displaced decoys all members occupy one consecutive run in the
+    // sorted index: mass is shared and the secondary key is sequence id.
+    const size_t repeat = (has_var || displaced_decoys) ? 1 : group_sz;
+    const size_t n_sort = cur_pf / repeat;
+    std::vector<Entry> entries(n_sort);
+    auto emit_into = [&](int32_t slot, std::string_view s, double base_m, int shift, size_t& wp) {
         if (base_m < 400.0 || base_m > 6000.0) return;
-        Peptidoform pf{};
-        pf.seq_idx = seq_idx;
-        pf.pair_id = pair_id;
-        pf.decoy_rank = decoy_rank;
-        pf.orig_pep_id = orig_pep_id;
-        pf.n_mods = 0;
-        pf.missed = missed;
-        pf.semi = semi;
-        pf.neutral_mass = base_m;
-        db.peptidoforms[wp++] = pf;
+        Entry pf{base_m, FormKey{slot}};
+        if (shift == 0) entries[wp++] = pf;
         if (!has_var) return;
         int8_t spos[256];
         uint8_t stype[256];
-        size_t ns = collect_sites(s, spos, stype);
+        const size_t ns = collect_sites(s, spos, stype);
+        if (shift) for (size_t i = 0; i < ns; ++i) stype[i] = displaced_code(stype[i], shift);
         for (size_t i = 0; i < ns; ++i) {
-            Peptidoform p1 = pf;
-            p1.n_mods = 1;
-            p1.mod_pos[0] = spos[i];
-            p1.mod_type[0] = stype[i];
+            Entry p1 = pf;
+            p1.key.mod_pos[0] = spos[i];
+            p1.key.mod_type[0] = stype[i];
             p1.neutral_mass = base_m + db.var_mod_mass[stype[i]];
-            if (p1.neutral_mass >= 400.0 && p1.neutral_mass <= 6000.0) db.peptidoforms[wp++] = p1;
+            if (p1.neutral_mass >= 400.0 && p1.neutral_mass <= 6000.0) entries[wp++] = p1;
         }
         if (max_var_mods >= 2 && ns <= 12) {
             for (size_t i = 0; i < ns; ++i) {
                 for (size_t j = i + 1; j < ns; ++j) {
-                    Peptidoform p2 = pf;
-                    p2.n_mods = 2;
-                    p2.mod_pos[0] = spos[i];
-                    p2.mod_type[0] = stype[i];
-                    p2.mod_pos[1] = spos[j];
-                    p2.mod_type[1] = stype[j];
+                    Entry p2 = pf;
+                    p2.key.mod_pos[0] = spos[i];
+                    p2.key.mod_type[0] = stype[i];
+                    p2.key.mod_pos[1] = spos[j];
+                    p2.key.mod_type[1] = stype[j];
                     p2.neutral_mass = base_m + db.var_mod_mass[stype[i]] + db.var_mod_mass[stype[j]];
-                    if (p2.neutral_mass >= 400.0 && p2.neutral_mass <= 6000.0) db.peptidoforms[wp++] = p2;
+                    if (p2.neutral_mass >= 400.0 && p2.neutral_mass <= 6000.0) entries[wp++] = p2;
                 }
             }
         }
@@ -946,40 +1267,31 @@ inline DigestDB build_digest_db(
 #ifdef _OPENMP
     #pragma omp parallel for num_threads(nt) schedule(static)
 #endif
-    for (int32_t new_id = 0; new_id < n_u; ++new_id) {
-        if (!pair_ok[static_cast<size_t>(new_id)]) continue;
-        int32_t pid = pair_ids[static_cast<size_t>(new_id)];
-        const auto& pa = accs[static_cast<size_t>(pord[static_cast<size_t>(new_id)])];
-        const size_t slen = pa.raw_seq.size();
-        const double bm = base_masses[static_cast<size_t>(new_id)];
-        size_t sbase = static_cast<size_t>(pid) * group_sz;
-        uint64_t cbase = pair_char_offs[static_cast<size_t>(new_id)];
-        size_t wp = pf_offs[static_cast<size_t>(new_id)];
-
-        db.seq_off[sbase] = cbase;
-        std::memcpy(db.seq_chars.data() + cbase, pa.raw_seq.data(), slen);
-        emit_into(static_cast<int32_t>(sbase), std::string_view(db.seq_chars.data() + cbase, slen), bm, pid, 0, new_id, pa.missed, pa.semi, wp);
-        const char* dsrc = decoy_chars.data() + dec_char_offs[static_cast<size_t>(new_id)];
-        for (int k = 0; k < n_decoys_per_target; ++k) {
-            size_t ds = sbase + 1 + static_cast<size_t>(k);
-            uint64_t dc = cbase + static_cast<uint64_t>(k + 1) * slen;
-            db.seq_off[ds] = dc;
-            std::memcpy(db.seq_chars.data() + dc, dsrc + static_cast<size_t>(k) * slen, slen);
-            emit_into(static_cast<int32_t>(ds), std::string_view(db.seq_chars.data() + dc, slen), bm, pid, k + 1, new_id, pa.missed, pa.semi, wp);
+    for (int32_t pid = 0; pid < db.n_pairs; ++pid) {
+        const size_t i = static_cast<size_t>(pid);
+        const auto& f = db.families[i];
+        const double base = base_masses[static_cast<size_t>(f.original)];
+        size_t wp = pf_offs[i] / repeat;
+        for (size_t j = 0; j < group_sz; j += repeat) {
+            int32_t seq_idx = static_cast<int32_t>(i * group_sz + j);
+            emit_into(seq_idx, db.seq_view(seq_idx), base, 0, wp);
+            if (displaced_decoys && j != 0)
+                emit_into(seq_idx, db.seq_view(static_cast<int32_t>(i * group_sz)), base, static_cast<int>(j), wp);
         }
     }
-    decoy_chars.clear();
-    decoy_chars.shrink_to_fit();
+    std::vector<size_t>().swap(pf_offs);
+    std::vector<double>().swap(base_masses);
 
-    // Step 4: Parallel bucket count, scatter, and sort of peptidoforms by neutral_mass (exact deterministic order)
-    auto pf_cmp = [](const Peptidoform& a, const Peptidoform& b) {
+    // Competition slot orders pairs first, then ranks within a pair, exactly as
+    // the expanded representation does.
+    auto pf_cmp = [](const Entry& a, const Entry& b) {
         if (a.neutral_mass != b.neutral_mass) return a.neutral_mass < b.neutral_mass;
-        if (a.pair_id != b.pair_id) return a.pair_id < b.pair_id;
-        if (a.decoy_rank != b.decoy_rank) return a.decoy_rank < b.decoy_rank;
-        if (a.n_mods != b.n_mods) return a.n_mods < b.n_mods;
-        if (a.mod_pos[0] != b.mod_pos[0]) return a.mod_pos[0] < b.mod_pos[0];
-        if (a.mod_pos[1] != b.mod_pos[1]) return a.mod_pos[1] < b.mod_pos[1];
-        return a.mod_type[0] < b.mod_type[0];
+        if (a.key.rank_slot != b.key.rank_slot) return a.key.rank_slot < b.key.rank_slot;
+        if (a.key.count() != b.key.count()) return a.key.count() < b.key.count();
+        if (a.key.mod_pos[0] != b.key.mod_pos[0]) return a.key.mod_pos[0] < b.key.mod_pos[0];
+        if (a.key.mod_pos[1] != b.key.mod_pos[1]) return a.key.mod_pos[1] < b.key.mod_pos[1];
+        if (a.key.mod_type[0] != b.key.mod_type[0]) return a.key.mod_type[0] < b.key.mod_type[0];
+        return a.key.mod_type[1] < b.key.mod_type[1];
     };
     constexpr int N_MB = 512;
     auto mass_bin = [](double m) -> int {
@@ -988,17 +1300,17 @@ inline DigestDB build_digest_db(
         if (b >= N_MB) return N_MB - 1;
         return b;
     };
-    if (cur_pf > 65536 && nt > 1) {
+    if (n_sort > 65536 && nt > 1) {
         std::vector<size_t> tl_bcnt(static_cast<size_t>(nt) * N_MB, 0);
-        const size_t chunk = (cur_pf + static_cast<size_t>(nt) - 1) / static_cast<size_t>(nt);
+        const size_t chunk = (n_sort + static_cast<size_t>(nt) - 1) / static_cast<size_t>(nt);
 #ifdef _OPENMP
         #pragma omp parallel for num_threads(nt) schedule(static)
 #endif
         for (int tid = 0; tid < nt; ++tid) {
             size_t lo = static_cast<size_t>(tid) * chunk;
-            size_t hi = std::min(cur_pf, lo + chunk);
+            size_t hi = std::min(n_sort, lo + chunk);
             size_t* cnt = tl_bcnt.data() + static_cast<size_t>(tid) * N_MB;
-            for (size_t i = lo; i < hi; ++i) ++cnt[static_cast<size_t>(mass_bin(db.peptidoforms[i].neutral_mass))];
+            for (size_t i = lo; i < hi; ++i) ++cnt[static_cast<size_t>(mass_bin(entries[i].neutral_mass))];
         }
         std::vector<size_t> boff(N_MB + 1, 0);
         std::vector<size_t> tl_bpos(static_cast<size_t>(nt) * N_MB, 0);
@@ -1011,20 +1323,20 @@ inline DigestDB build_digest_db(
             }
         }
         boff[N_MB] = run_off;
-        std::vector<Peptidoform> sorted_pf(cur_pf);
+        std::vector<Entry> sorted_pf(n_sort);
 #ifdef _OPENMP
         #pragma omp parallel for num_threads(nt) schedule(static)
 #endif
         for (int tid = 0; tid < nt; ++tid) {
             size_t lo = static_cast<size_t>(tid) * chunk;
-            size_t hi = std::min(cur_pf, lo + chunk);
+            size_t hi = std::min(n_sort, lo + chunk);
             size_t* pos = tl_bpos.data() + static_cast<size_t>(tid) * N_MB;
             for (size_t i = lo; i < hi; ++i) {
-                int b = mass_bin(db.peptidoforms[i].neutral_mass);
-                sorted_pf[pos[static_cast<size_t>(b)]++] = db.peptidoforms[i];
+                int b = mass_bin(entries[i].neutral_mass);
+                sorted_pf[pos[static_cast<size_t>(b)]++] = entries[i];
             }
         }
-        db.peptidoforms.swap(sorted_pf);
+        entries.swap(sorted_pf);
         sorted_pf.clear();
         sorted_pf.shrink_to_fit();
 #ifdef _OPENMP
@@ -1034,69 +1346,26 @@ inline DigestDB build_digest_db(
             size_t lo = boff[static_cast<size_t>(b)];
             size_t hi = boff[static_cast<size_t>(b + 1)];
             if (hi - lo > 1) {
-                std::sort(db.peptidoforms.begin() + static_cast<std::ptrdiff_t>(lo),
-                          db.peptidoforms.begin() + static_cast<std::ptrdiff_t>(hi), pf_cmp);
+                std::sort(entries.begin() + static_cast<std::ptrdiff_t>(lo),
+                          entries.begin() + static_cast<std::ptrdiff_t>(hi), pf_cmp);
             }
         }
     } else {
-        std::sort(db.peptidoforms.begin(), db.peptidoforms.end(), pf_cmp);
+        std::sort(entries.begin(), entries.end(), pf_cmp);
     }
 
-    // Step 5: Parallel pack of sorted_masses, 16-byte PfFast, and contiguous sorted-mass pf_seq_chars
+    // Split the sorted entries into aligned mass and variant columns.
     db.sorted_masses.resize(cur_pf);
-    db.pf_fast.resize(cur_pf);
-    const size_t n_blk = static_cast<size_t>(std::min<int>(nt, std::max(1, static_cast<int>(cur_pf / 16384))));
-    const size_t b_chunk = (cur_pf + n_blk - 1) / n_blk;
-    std::vector<uint64_t> blk_bytes(n_blk + 1, 0);
+    db.forms.resize(cur_pf);
 #ifdef _OPENMP
-    #pragma omp parallel for num_threads(static_cast<int>(n_blk)) schedule(static)
+    #pragma omp parallel for num_threads(nt) schedule(static)
 #endif
-    for (size_t bi = 0; bi < n_blk; ++bi) {
-        size_t lo = bi * b_chunk;
-        size_t hi = std::min(cur_pf, lo + b_chunk);
-        uint64_t sum = 0;
-        for (size_t i = lo; i < hi; ++i) {
-            int32_t si = db.peptidoforms[i].seq_idx;
-            sum += db.seq_off[static_cast<size_t>(si) + 1] - db.seq_off[static_cast<size_t>(si)];
-        }
-        blk_bytes[bi + 1] = sum;
-    }
-    for (size_t bi = 1; bi <= n_blk; ++bi) blk_bytes[bi] += blk_bytes[bi - 1];
-    db.pf_seq_chars.resize(static_cast<size_t>(blk_bytes[n_blk]));
-#ifdef _OPENMP
-    #pragma omp parallel for num_threads(static_cast<int>(n_blk)) schedule(static)
-#endif
-    for (size_t bi = 0; bi < n_blk; ++bi) {
-        size_t lo = bi * b_chunk;
-        size_t hi = std::min(cur_pf, lo + b_chunk);
-        uint64_t wp = blk_bytes[bi];
-        for (size_t i = lo; i < hi; ++i) {
-            const Peptidoform& pf = db.peptidoforms[i];
-            db.sorted_masses[i] = pf.neutral_mass;
-            std::string_view sv = db.seq_view(pf.seq_idx);
-            size_t slen = sv.size();
-            std::memcpy(db.pf_seq_chars.data() + wp, sv.data(), slen);
-            PfFast ff{};
-            ff.seq_off = wp;
-            ff.seq_len = static_cast<uint8_t>(std::min<size_t>(255, slen));
-            ff.n_mods = pf.n_mods;
-            ff.mod_pos[0] = pf.mod_pos[0];
-            ff.mod_pos[1] = pf.mod_pos[1];
-            ff.mod_type[0] = pf.mod_type[0];
-            ff.mod_type[1] = pf.mod_type[1];
-            uint8_t nps = 0;
-            uint8_t hcm = 0;
-            for (uint8_t m = 0; m < pf.n_mods; ++m) {
-                int mp = static_cast<int>(pf.mod_pos[m]);
-                if (mp == static_cast<int>(slen) - 1) hcm = 1;
-                if (pf.mod_type[m] == 2 && mp >= 0 && mp < static_cast<int>(slen) && (sv[static_cast<size_t>(mp)] == 'S' || sv[static_cast<size_t>(mp)] == 'T')) {
-                    ++nps;
-                }
-            }
-            ff.n_phos_st = nps;
-            ff.has_cterm_mod = hcm;
-            db.pf_fast[i] = ff;
-            wp += slen;
+    for (size_t i = 0; i < n_sort; ++i) {
+        for (size_t j = 0; j < repeat; ++j) {
+            const size_t dst = i * repeat + j;
+            db.sorted_masses[dst] = entries[i].neutral_mass;
+            db.forms[dst] = entries[i].key;
+            db.forms[dst].rank_slot += static_cast<int32_t>(j);
         }
     }
 

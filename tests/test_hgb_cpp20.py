@@ -234,6 +234,36 @@ def test_hgb_score_trees_bounds_shape_and_topology_fail_closed() -> None:
     assert np.allclose(got_np, [10.0, 10.0, 10.0, 20.0])
 
 
+def test_trees_can_start_from_a_score_of_every_row() -> None:
+    rng = np.random.default_rng(5)
+    n, shape = 6000, (0.05, 10.0, 5, 31, 40, 42, 2)
+    x, none, columns = rng.standard_normal((n, 4)).astype(np.float32), np.empty((n, 0), np.float32), np.arange(4, dtype=np.int32)
+    truth = 2.0 * x[:, 0] + 1.5 * x[:, 1]
+    y = (rng.uniform(size=n) < 1.0 / (1.0 + np.exp(-truth))).astype(np.float32)
+    rows = rng.permutation(n).astype(np.int32)
+    fit, check, test = rows[:3500], rows[3500:4500], rows[4500:]
+    # From the logarithm of the odds in the data it is the usual fit.
+    usual = ext.fit_hgb_indexed_cpp(x, none, fit, y[fit], columns, 80, *shape)
+    same = ext.fit_hgb_indexed_cpp(x, none, fit, y[fit], columns, 80, *shape, start=np.full(n, usual[-1]))
+    assert same[-1] == 0.0
+    for a, b in zip(usual[:-1], same[:-1]):
+        np.testing.assert_array_equal(a, b)
+    stop = [ext.fit_hgb_early_stop_indexed_cpp(x, none, fit, y[fit], check, y[check], columns, 10, 400, *shape, start=s) for s in (None, np.full(n, np.log(y[fit].mean() / (1 - y[fit].mean()))))]
+    assert stop[0] == stop[1] > 50
+    # What the start tells about the first column need not be learned; the second column is added to it.
+    start = 2.0 * x[:, 0].astype(np.float64)
+    trees = ext.fit_hgb_indexed_cpp(x, none, fit, y[fit], columns, 80, *shape, start=start)
+    learned = np.asarray(ext.score_hgb_trees_indexed(x, none, test, *trees, 2))
+    assert abs(np.corrcoef(learned, x[test, 0])[0, 1]) < 0.2 and np.corrcoef(learned, x[test, 1])[0, 1] > 0.9
+    # Nothing is left where the start knows everything: the search for the number of trees ends at the first step.
+    assert ext.fit_hgb_early_stop_indexed_cpp(x, none, fit, y[fit], check, y[check], columns, 10, 400, *shape, start=truth.astype(np.float64)) == 10
+    for call in (lambda s: ext.fit_hgb_indexed_cpp(x, none, fit, y[fit], columns, 5, *shape, start=s), lambda s: ext.fit_hgb_early_stop_indexed_cpp(x, none, fit, y[fit], check, y[check], columns, 5, 5, *shape, start=s)):
+        with pytest.raises(ValueError, match="start"):
+            call(start[:-1])
+        with pytest.raises(RuntimeError):
+            call(np.full(n, np.nan))
+
+
 def test_hgb_score_trees_cyclic_topology_fails_closed() -> None:
     code = (
         "import numpy as np; from cupella import _cupella_ext as ext\n"

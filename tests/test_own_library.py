@@ -13,7 +13,7 @@ from cupella import _cupella_ext as ext
 from cupella import engine
 from cupella.calibration import fit_error_core, fit_rt_model
 from cupella.fdr import assign_group_folds, sequence_cv_group_ids
-from cupella.own_library import complete_groups, elution_width, form_signatures, unmodified
+from cupella.own_library import already_met, complete_groups, elution_width, form_signatures, unmodified
 
 OXIDATION = 15.99491461957
 
@@ -129,19 +129,53 @@ def test_groups_hold_one_form_of_every_decoy_for_each_form_of_the_target(max_mis
     peptides = _peptides(rng, 250)
     m = 3
     db = ext.build_digest_db(["p"], ["".join(peptides)], 7, 30, max_missed, m, oxidation, phospho, False, 2, True, True)
-    groups = complete_groups(db, m)
-    _, pair, rank, _, mass, _ = db.peptidoform_summary()
+    # Without displaced decoys a modified form has no complete group: nothing would show that its modification is not there.
+    plain = complete_groups(db, m)
+    _, pair, rank, _, _, _ = db.peptidoform_summary()
+    bare = (db.peptidoform_modifications()[1] == 0).all(axis=1)
+    assert len(plain) == 1 and bare[plain[0]].all() and plain[0].size == bare.sum()
+    db = ext.build_digest_db(["p"], ["".join(peptides)], 7, 30, max_missed, m, oxidation, phospho, False, 2, True, True, displaced_decoys=True)
+    seq, pair, rank, _, mass, _ = db.peptidoform_summary()
     pos, kind = db.peptidoform_modifications()
     fsig = form_signatures(pair, kind)
-    np.testing.assert_array_equal(rank[groups], np.tile(np.arange(m + 1), (groups.shape[0], 1)))
-    assert (fsig[groups] == fsig[groups[:, :1]]).all()
-    np.testing.assert_allclose(mass[groups], np.repeat(mass[groups[:, :1]], m + 1, axis=1), atol=1e-6)
-    assert np.unique(groups).size == groups.size == pair.size                     # every form once, none left over
-    some = np.unique(fsig[groups[::7, 0]])
-    part = complete_groups(db, m, some)
-    keep = np.isin(fsig[groups[:, 0]], some)
-    np.testing.assert_array_equal(part, groups[keep])
-    assert complete_groups(db, m, np.array([-1])).shape == (0, m + 1)
+    groups = complete_groups(db, m)
+    assert [g.shape[1] for g in groups] == [m + 1, 2 * m + 1][:1 + (oxidation or phospho)]
+    for g in groups:
+        np.testing.assert_array_equal(rank[g], np.tile(np.concatenate(([0], np.tile(np.arange(1, m + 1), (g.shape[1] - 1) // m))), (g.shape[0], 1)))
+        assert (fsig[g] == fsig[g[:, :1]]).all()
+        np.testing.assert_allclose(mass[g[:, :m + 1]], np.repeat(mass[g[:, :1]], m + 1, axis=1), atol=1e-6)
+        if g.shape[1] > m + 1:              # the other face: peptide and sites of the target, modification moved by whole teeth of the mass comb
+            twin, n_mods = g[:, m + 1:], (kind[g[:, 0]] > 0).sum(axis=1)
+            assert (seq[twin] == seq[g[:, :1]]).all() and (pos[twin] == pos[g[:, :1]]).all() and (kind[twin] % 64 == kind[g[:, :1]]).all()
+            np.testing.assert_allclose((mass[twin] - mass[g[:, :1]]) / n_mods[:, None], np.tile(1.0005 * np.array([5.0, -5.0, -6.0]), (g.shape[0], 1)), atol=1e-6)
+    # What the database tells about some of its forms is what it tells about all of them.
+    places = rng.permutation(pair.size)[:200]
+    for part, whole in zip(db.peptidoforms_at(places), (seq, pair, rank, db.peptidoform_summary()[3], mass, db.peptidoform_missed(), db.peptidoform_semi(), pos, kind)):
+        np.testing.assert_array_equal(part, whole[places])
+    signature, missed = db.target_forms()
+    np.testing.assert_array_equal(signature, fsig[rank == 0])
+    np.testing.assert_array_equal(missed, db.peptidoform_missed()[rank == 0])
+    asked = np.unique(np.concatenate([[-5, fsig.max() + 70000], rng.choice(fsig, 40)]))
+    for threads in (1, 3):
+        np.testing.assert_array_equal(db.places_of(asked, threads), np.flatnonzero(np.isin(fsig, asked)))
+    every = np.concatenate([g.ravel() for g in groups])
+    assert np.unique(every).size == every.size == pair.size                     # every form once, none left over
+    some = np.unique(np.concatenate([fsig[g[::7, 0]] for g in groups]))
+    for part, g in zip(complete_groups(db, m, some), groups):
+        np.testing.assert_array_equal(part, g[np.isin(fsig[g[:, 0]], some)])
+    assert complete_groups(db, m, np.array([-1])) == []
+
+
+def test_what_the_direct_search_met_is_told_for_every_form_and_charge() -> None:
+    rng = np.random.default_rng(6)
+    pair, sig, charge = rng.integers(0, 60, 150), rng.choice([0, 1, 257, 2], 150), rng.integers(1, 7, 150)
+    won = np.unique((((pair << 16) | sig) << 3) | charge)
+    met = {(int(k) >> 19, (int(k) >> 3) & 0xFFFF, int(k) & 7) for k in won}
+    form = np.array([(p << 16) | s for p in range(70) for s in (0, 1, 2, 257)])
+    at_charge, in_other_form = already_met(won, form)
+    for f, here, other in zip(form.tolist(), at_charge.tolist(), in_other_form.tolist()):
+        assert here == [(f >> 16, f & 0xFFFF, z) in met for z in range(5)]
+        assert other == any(p == f >> 16 and s != f & 0xFFFF for p, s, _ in met)
 
 
 def _retention_data(rng: np.random.Generator, n: int) -> dict:
@@ -213,19 +247,27 @@ def test_no_trees_are_kept_when_there_is_nothing_to_learn() -> None:
     assert np.abs(learned.predict(x, np.zeros(4000), 2) - np.where(x[:, 0] * x[:, 1] > 0, 3.0, -3.0)).mean() < 0.8
 
 
-@pytest.fixture(scope="module")
-def dia(tmp_path_factory: pytest.TempPathFactory) -> dict:
-    d = tmp_path_factory.mktemp("dia")
-    rng = np.random.default_rng(12)
+def _simulated_run(d: Path, seed: int, oxidized: float = 0.0) -> dict:
+    """1,100 of 4,000 peptides elute, each at one charge, in a run with 15 windows of 40 Th. `oxidized`: share of the peptides with
+    methionine that elute in an oxidized form as well, half of them together with the unmodified form and half before it."""
+    rng = np.random.default_rng(seed)
     peptides = _peptides(rng, 4000)
     present = [peptides[i] for i in np.sort(rng.choice(4000, 1100, replace=False))]
     index = np.asarray(ext.analytical_irts(present))
     z = np.where(rng.random(len(present)) < 0.7, 2, 3)
-    pmz = np.array([_fragments(p, int(c))[2] for p, c in zip(present, z)])
-    windows = [(400.0 + 40.0 * k, 440.0 + 40.0 * k) for k in range(15)]
     n_cycles = 240
     apex = 12 + (n_cycles - 24) * (np.argsort(np.argsort(index)) + 0.5) / index.size + rng.normal(0, 5, index.size)
     amount = np.exp(rng.normal(7.0, 0.9, index.size))
+    shown, delta = list(present), [np.zeros(len(p)) for p in present]
+    if oxidized > 0:
+        both = np.array([i for i, p in enumerate(present) if "M" in p and rng.random() < oxidized])
+        for i in both.tolist():
+            shown.append(present[i]); delta.append(np.where(np.arange(len(present[i])) == present[i].index("M"), OXIDATION, 0.0))
+        apex = np.append(apex, apex[both] - np.where(rng.random(both.size) < 0.5, 0.0, rng.uniform(8, 25, both.size)))
+        z, amount = np.append(z, z[both]), np.append(amount, amount[both] * rng.uniform(0.2, 1.0, both.size))
+    ions = [_fragments(p, int(c), s) for p, c, s in zip(shown, z, delta)]
+    pmz = np.array([i[2] for i in ions])
+    windows = [(400.0 + 40.0 * k, 440.0 + 40.0 * k) for k in range(15)]
     run = _Mzml()
     for c in range(n_cycles):
         rt = c * 0.05
@@ -239,12 +281,19 @@ def dia(tmp_path_factory: pytest.TempPathFactory) -> dict:
             mz, inten = [rng.uniform(150, 1800, 120)], [rng.exponential(6, 120)]
             for j, a in zip(near.tolist(), height.tolist()):
                 if lo <= pmz[j] < hi and a > 5:
-                    fmz, share, _ = _fragments(present[j], int(z[j]))
+                    fmz, share, _ = ions[j]
                     n = rng.poisson(a * share)
                     mz.append(fmz[n > 0] * (1 + rng.normal(0, 3, int((n > 0).sum())) * 1e-6)); inten.append(n[n > 0] * 10.0)
             run.fragment(rt + 0.001 * (w + 1), 0.5 * (lo + hi), 0, 0.5 * (hi - lo), np.concatenate(mz), np.concatenate(inten))
-    inside = (pmz > 400) & (pmz < 1000)
-    return {"mzml": run.write(d / "dia.mzML"), "fasta": _fasta(d / "db.fasta", peptides), "present": {p for p, k in zip(present, inside.tolist()) if k}, "dir": d}
+    inside = ((pmz > 400) & (pmz < 1000)).tolist()
+    n = len(present)
+    return {"mzml": run.write(d / "dia.mzML"), "fasta": _fasta(d / "db.fasta", peptides), "present": {p for p, k in zip(present, inside) if k}, "dir": d,
+            "charge": dict(zip(present, z.tolist())), "oxidized": {p for p, k in zip(shown[n:], inside[n:]) if k}}
+
+
+@pytest.fixture(scope="module")
+def dia(tmp_path_factory: pytest.TempPathFactory) -> dict:
+    return _simulated_run(tmp_path_factory.mktemp("dia"), 12)
 
 
 def _found(result: cupella.CupellaResult, present: set[str]) -> tuple[int, int]:
@@ -271,16 +320,27 @@ def test_a_run_is_searched_with_the_library_it_makes(dia: dict, monkeypatch: pyt
     # Self-predicted decoys: same precursor m/z, charge and pair_id; each member's ions match b/y masses of its own sequence,
     # and its RT and ion shares are predicted symmetrically from its own sequence.
     lib = made["library"]
-    assert lib.n_prec % 4 == 0 and (lib.decoy_rank.reshape(-1, 4) == np.arange(4)).all()
-    for col in (lib.precursor_mz, lib.charge, lib.pair_id):
-        assert (col.reshape(-1, 4) == col.reshape(-1, 4)[:, :1]).all()
+    start = np.flatnonzero(lib.decoy_rank == 0)
+    group = np.arange(lib.n_prec) - np.repeat(start, np.diff(np.append(start, lib.n_prec)))
+    assert (np.diff(np.append(start, lib.n_prec)) % 3 == 1).all() and (lib.decoy_rank == np.where(group == 0, 0, (group - 1) % 3 + 1)).all()
+    for col in (np.where(lib.displaced, 0.0, lib.precursor_mz), lib.charge, lib.pair_id):
+        same = col == np.repeat(col[start], np.diff(np.append(start, lib.n_prec)))
+        assert (same | (lib.displaced & (col == 0.0))).all()
     assert np.isfinite(lib.irt).all() and (np.diff(lib.frag_offsets) >= 4).all()
-    for g in np.random.default_rng(1).choice(lib.n_prec // 4, 60, replace=False).tolist():
-        for i in range(4 * g, 4 * g + 4):
+    # Decoys that test the charge: everything of their target but the precursor, which is in another isolation window.
+    twin = np.flatnonzero(lib.displaced)
+    of = np.searchsorted(start, twin, side="right") - 1
+    assert twin.size > 300 and (np.diff(twin.reshape(-1, 3), axis=1) == 1).all()
+    assert ((lib.precursor_mz[twin] // 40.0) != (lib.precursor_mz[start[of]] // 40.0)).all()
+    for i, t in zip(twin.tolist(), start[of].tolist()):
+        assert lib.pep_seq[i] == lib.pep_seq[t] and lib.irt[i] == lib.irt[t]
+        np.testing.assert_array_equal(lib.frag_mz[lib.frag_offsets[i]:lib.frag_offsets[i + 1]], lib.frag_mz[lib.frag_offsets[t]:lib.frag_offsets[t + 1]])
+    for g in np.random.default_rng(1).choice(start.size, 60, replace=False).tolist():
+        for i in range(start[g], start[g] + 4):
             a, b = lib.frag_offsets[i], lib.frag_offsets[i + 1]
             seq = lib.pep_seq[i]
             delta = np.zeros(len(seq))
-            text, k = (lib.mod_seq[i] if i == 4 * g else lib.mod_seq[i].split("_", 2)[2]), -1
+            text, k = (lib.mod_seq[i] if i == start[g] else lib.mod_seq[i].split("_", 2)[2]), -1
             for ch in text.replace("(UniMod:35)", "*"):
                 if ch == "*":
                     delta[k] = OXIDATION
@@ -291,6 +351,69 @@ def test_a_run_is_searched_with_the_library_it_makes(dia: dict, monkeypatch: pyt
             for x in lib.frag_mz[a:b]:
                 assert min(abs(m - x) for m in table) < 1e-4, (lib.mod_seq[i], x)
             assert float(lib.frag_int[a:b].max()) == pytest.approx(1.0, abs=1e-5)
+
+
+@pytest.mark.parametrize("windows, everywhere", [
+    ([(400.0 + 25.0 * k, 426.0 + 25.0 * k) for k in range(32)], True),                       # guard bands of 1 Th
+    ([(396.4 + 4.0 * k, 404.4 + 4.0 * k) for k in range(151)], True),                        # staggered by half
+    ([(350.0, 387.0), (386.0, 416.0), (415.0, 439.0), (438.0, 470.0), (469.0, 520.0), (519.0, 600.0), (599.0, 720.0), (719.0, 955.0), (954.0, 1650.0)], False),
+    ([(400.0, 1000.0)], False),
+])
+def test_a_precursor_that_tests_a_charge_is_where_the_peptide_is_not(windows: list[tuple[float, float]], everywhere: bool) -> None:
+    from cupella.own_library import other_windows
+    rng = np.random.default_rng(4)
+    w = np.array(windows)
+    z = rng.integers(2, 5, 3000)
+    mz = rng.uniform(700.0, 3500.0, z.size) / z + PROTON
+    z, mz = z[(mz > w.min()) & (mz < w.max())], mz[(mz > w.min()) & (mz < w.max())]
+    at = other_windows(mz, z, w[rng.permutation(len(w))], 3)
+    teeth = (at - mz[:, None]) * z[:, None] / 1.0005
+    np.testing.assert_allclose(teeth, np.rint(teeth), atol=1e-6)
+    assert (np.abs(teeth) > 0.5).all() and all(np.unique(np.rint(t)).size == 3 for t in teeth)
+
+    def together(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+        return np.array([((w[:, 0] <= min(x, y)) & (max(x, y) < w[:, 1])).any() for x, y in zip(a, b)])
+
+    apart = np.ones(at.shape, dtype=bool)
+    for k in range(3):
+        for other in range(1, 5):
+            apart[:, k] &= ~together(np.where(z == other, mz, (mz - PROTON) * z / other + PROTON), at[:, k])
+    near = np.abs(np.rint(teeth))
+    assert (apart | (near >= 5)).all() and (apart.all() if everywhere else apart.any() or len(w) == 1)
+    assert all(((w[:, 0] <= x) & (x < w[:, 1])).any() for x in at.ravel())          # each place is one that the run measures
+    if len(w) == 1:
+        far = near.max(axis=1)
+        middle = np.minimum(mz - w.min(), w.max() - mz) * z > 7.1
+        assert (far[middle] == 6).all() and (far[~middle] >= 6).all() and far.max() == 7
+
+
+def test_a_charge_state_that_is_not_there_is_not_called(dia: dict) -> None:
+    """Every peptide of the run has one charge. That it is there does not make it be there at another one."""
+    result = cupella.search([str(dia["mzml"])], fasta=str(dia["fasta"]), threads=3)
+    p = result.psms[result.psms["is_target"].astype(bool) & (result.psms["precursor_q"] <= 0.01)]
+    known = p[p["sequence"].isin(dia["present"])]
+    other = int((known["charge"].to_numpy() != np.array([dia["charge"][s] for s in known["sequence"]])).sum())
+    assert len(known) > 500 and other <= 0.01 * len(known)
+
+
+def test_oxidized_forms_are_called_where_they_are_and_not_beside_every_peptide(tmp_path: Path) -> None:
+    """In windows of 40 Th an oxidized form that is not there shares its unmodified fragments with the peptide that is."""
+    run = _simulated_run(tmp_path, 5, oxidized=0.6)
+    result = cupella.search([str(run["mzml"])], fasta=str(run["fasta"]), threads=3)
+    p = result.psms[result.psms["is_target"].astype(bool) & (result.psms["precursor_q"] <= 0.01)]
+    called = set(p.loc[p["mod_sequence"].astype(str).str.contains("UniMod:35", regex=False), "sequence"])
+    assert len(run["oxidized"]) > 100 and len(called & run["oxidized"]) > 0.7 * len(run["oxidized"])
+    assert len(called - run["oxidized"]) <= 0.02 * len(called)
+    # A modified form of a peptide that was met has decoys with its peptide and another modification; of others nothing is known.
+    lib = result.own_library
+    start = np.flatnonzero(lib.decoy_rank == 0)
+    size = np.diff(np.append(start, lib.n_prec))
+    modified = (lib.stratum[start] & 0xFFFFFF) > 0
+    away = np.abs(lib.precursor_mz - np.repeat(lib.precursor_mz[start], size)) * lib.charge
+    tested = np.add.reduceat(lib.displaced & (away < 7), start)
+    there = np.array([lib.pep_seq[i] in run["present"] for i in start.tolist()])
+    assert set(tested[modified]) == {0, 3} and not tested[~modified].any()
+    assert (tested[modified & there] > 0).mean() > 0.8 and (tested[modified & ~there] > 0).mean() < 0.5
 
 
 def test_the_route_does_not_depend_on_threads_or_on_the_order_of_the_fasta_file(dia: dict) -> None:
@@ -357,7 +480,7 @@ def test_sharded_and_nontryptic_dia_from_fasta(dia: dict, monkeypatch: pytest.Mo
     r_un, _ = _found(unsharded, dia["present"])
     r_sh, _ = _found(sharded, dia["present"])
     assert r_sh > 0.7 * len(dia["present"])
-    assert abs(r_un - r_sh) <= 0.03 * max(r_un, r_sh)
+    assert abs(r_un - r_sh) <= 34               # at 1% error one decoy more or less moves the list by 100 / 3 targets
     p = sharded.psms
     called = set(p.loc[p["is_target"].astype(bool) & (p["precursor_q"] <= 0.01), "sequence"])
     # Exclude semi-tryptic substrings or missed-cleavage junctions touching a planted peptide

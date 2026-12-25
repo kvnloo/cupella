@@ -151,9 +151,10 @@ def test_tmt18_and_sps_ms3_parent_scan_reporter_quant_and_order_invariance(tmp_p
     lfc_134c = res_fwd.protein_matrix["134C"] - res_fwd.protein_matrix["134N"]
     sp_lfc = lfc_134c.loc[[f"PROT_{i:02d}" for i in range(10)]]
     bg_lfc = lfc_134c.loc[[f"PROT_{i:02d}" for i in range(10, 40)]]
-    assert abs(float(np.median(sp_lfc)) - 2.0) < 1e-6
-    assert abs(float(np.median(bg_lfc)) - 0.0) < 1e-6
-    assert abs(float(np.median(res_fwd.protein_matrix["135N"] - res_fwd.protein_matrix["134N"]))) < 1e-6
+    # What the isotopes of the neighbouring labels add to a channel (up to 6% here) is taken off.
+    assert abs(float(np.median(sp_lfc)) - 2.0) < 0.1
+    assert abs(float(np.median(bg_lfc)) - 0.0) < 0.1
+    assert abs(float(np.median(res_fwd.protein_matrix["135N"] - res_fwd.protein_matrix["134N"]))) < 0.1
     assert np.allclose(res_fwd.protein_matrix.to_numpy(), res_rev.protein_matrix.to_numpy(), equal_nan=True)
     pytest.importorskip("anndata")
     out_d = tmp_path / "out_tmt18"
@@ -292,6 +293,6 @@ def test_export_own_library_td103_continuous_roundtrip_and_cli(tmp_path: Path) -
 def test_simulated_darwin_setup_and_import_safety(monkeypatch) -> None:
     """Simulated-Darwin check: platform.system()=='Darwin' keeps cupella import & public API functional."""
     monkeypatch.setattr(platform, "system", lambda: "Darwin")
-    assert cupella.__version__ == "0.9.0"
+    assert cupella.__version__ == "0.10.0"
     assert callable(cupella.export_own_library)
     assert callable(cupella.search)

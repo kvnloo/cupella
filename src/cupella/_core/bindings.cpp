@@ -15,6 +15,7 @@
 #include "text_core.hpp"
 #include "protein_core.hpp"
 #include "unmix.hpp"
+#include "isobaric.hpp"
 #include "dia_core.hpp"
 #include "hgb_core.hpp"
 #include "ptm_core.hpp"
@@ -156,6 +157,7 @@ static py::dict run_to_dict(const SpectraRun& r) {
     d["iso_upper"] = vec_to_np(r.iso_upper);
     d["precursor_charge"] = vec_to_np(r.precursor_charge);
     d["parent_spec_idx"] = vec_to_np(r.parent_spec_idx);
+    d["faims_cv"] = vec_to_np(r.faims_cv);
     return d;
 }
 
@@ -170,7 +172,8 @@ static SpectraRun build_run_from_arrays(
     py::array_t<double, py::array::c_style | py::array::forcecast> iso_lower,
     py::array_t<double, py::array::c_style | py::array::forcecast> iso_upper,
     py::array_t<int32_t, py::array::c_style | py::array::forcecast> precursor_charge,
-    std::optional<py::array_t<int32_t, py::array::c_style | py::array::forcecast>> parent_spec_idx = std::nullopt
+    std::optional<py::array_t<int32_t, py::array::c_style | py::array::forcecast>> parent_spec_idx = std::nullopt,
+    std::optional<py::array_t<float, py::array::c_style | py::array::forcecast>> faims_cv = std::nullopt
 ) {
     SpectraRun r;
     r.n_spectra = static_cast<int64_t>(ms_level.size());
@@ -220,6 +223,10 @@ static SpectraRun build_run_from_arrays(
         }
     } else {
         r.parent_spec_idx.assign(static_cast<size_t>(r.n_spectra), -1);
+    }
+    if (faims_cv.has_value() && faims_cv->size() > 0) {
+        if (faims_cv->size() != r.n_spectra) throw std::runtime_error("faims_cv length must equal n_spectra");
+        r.faims_cv.assign(faims_cv->data(), faims_cv->data() + faims_cv->size());
     }
     canonicalize_run_order(r);
     return r;
@@ -1107,12 +1114,13 @@ struct MatchTable {
     std::string residues;
     std::vector<int64_t> offset;
     std::vector<int16_t> mod_pos;
-    std::vector<double> mod_mass;
+    std::vector<double> mod_mass, mod_move;
     int n_mod = 0;
 
     MatchTable(const std::vector<int32_t>& spec_idx, const std::vector<std::string>& sequences, const std::vector<int32_t>& z,
                py::array_t<int16_t, py::array::c_style | py::array::forcecast> positions,
-               py::array_t<double, py::array::c_style | py::array::forcecast> masses)
+               py::array_t<double, py::array::c_style | py::array::forcecast> masses,
+               std::optional<py::array_t<double, py::array::c_style | py::array::forcecast>> moves)
         : spec(spec_idx), charge(z) {
         const size_t n = spec.size();
         if (sequences.size() != n || charge.size() != n || positions.ndim() != 2 || masses.ndim() != 2
@@ -1125,13 +1133,17 @@ struct MatchTable {
         for (const auto& s : sequences) { residues += s; offset.push_back(static_cast<int64_t>(residues.size())); }
         mod_pos.assign(positions.data(), positions.data() + positions.size());
         mod_mass.assign(masses.data(), masses.data() + masses.size());
+        if (moves) {
+            if (moves->ndim() != 2 || moves->shape(0) != masses.shape(0) || moves->shape(1) != masses.shape(1)) throw std::invalid_argument("MatchTable: column lengths differ");
+            mod_move.assign(moves->data(), moves->data() + moves->size());
+        }
     }
     MatchBatch view(const SpectraRun& run) const {
         for (int32_t s : spec) if (s < 0 || s >= run.n_spectra) throw std::out_of_range("MatchTable: spectrum index outside the run");
         return columns();
     }
     MatchBatch columns() const {        // without the spectra
-        return MatchBatch{static_cast<int64_t>(spec.size()), spec.data(), residues.data(), offset.data(), charge.data(), mod_pos.data(), mod_mass.data(), n_mod};
+        return MatchBatch{static_cast<int64_t>(spec.size()), spec.data(), residues.data(), offset.data(), charge.data(), mod_pos.data(), mod_mass.data(), n_mod, mod_move.empty() ? nullptr : mod_move.data()};
     }
 };
 
@@ -1203,6 +1215,7 @@ PYBIND11_MODULE(_cupella_ext, m) {
             d["iso_upper"] = vec_to_np(r.iso_upper);
             d["precursor_charge"] = vec_to_np(r.precursor_charge);
             d["parent_spec_idx"] = vec_to_np(r.parent_spec_idx);
+            d["faims_cv"] = vec_to_np(r.faims_cv);
             return d;
         })
         .def("spectrum_peaks", [](const SpectraRun& r, int64_t idx) {
@@ -1227,7 +1240,7 @@ PYBIND11_MODULE(_cupella_ext, m) {
           py::arg("offsets"), py::arg("mz"), py::arg("intensity"), py::arg("scan_num"),
           py::arg("ms_level"), py::arg("rt_min"), py::arg("precursor_mz"),
           py::arg("iso_lower"), py::arg("iso_upper"), py::arg("precursor_charge"),
-          py::arg("parent_spec_idx") = py::none());
+          py::arg("parent_spec_idx") = py::none(), py::arg("faims_cv") = py::none());
 
     py::class_<DigestDB>(m, "DigestDB")
         .def_readonly("n_pairs", &DigestDB::n_pairs)
@@ -1237,7 +1250,7 @@ PYBIND11_MODULE(_cupella_ext, m) {
         .def("residue_masses", [](const DigestDB& db) { return ResidueMasses{db.aa_table, db.static_nterm_mass, db.static_cterm_mass}; })
         .def("variable_mod_masses", [](const DigestDB& db) { return vec_to_np(std::vector<double>(db.var_mod_mass.begin(), db.var_mod_mass.end())); })
         .def("n_sequences", [](const DigestDB& db) { return static_cast<int64_t>(db.n_sequences()); })
-        .def("n_peptidoforms", [](const DigestDB& db) { return static_cast<int64_t>(db.peptidoforms.size()); })
+        .def("n_peptidoforms", [](const DigestDB& db) { return static_cast<int64_t>(db.forms.size()); })
         .def("get_sequences", [](const DigestDB& db, const std::vector<int32_t>& ids) {
             const size_t ns = db.n_sequences();
             std::vector<std::string> out;
@@ -1266,23 +1279,23 @@ PYBIND11_MODULE(_cupella_ext, m) {
         })
         .def("sorted_masses", [](const DigestDB& db) { return vec_to_np(db.sorted_masses); })
         .def("peptidoform_missed", [](const DigestDB& db) {
-            py::array_t<uint8_t> out(static_cast<py::ssize_t>(db.peptidoforms.size()));
-            for (size_t i = 0; i < db.peptidoforms.size(); ++i) out.mutable_data()[i] = db.peptidoforms[i].missed;
+            py::array_t<uint8_t> out(static_cast<py::ssize_t>(db.forms.size()));
+            for (size_t i = 0; i < db.forms.size(); ++i) out.mutable_data()[i] = db.peptidoform(i).missed;
             return out;
         })
         .def("peptidoform_semi", [](const DigestDB& db) {
-            py::array_t<uint8_t> out(static_cast<py::ssize_t>(db.peptidoforms.size()));
-            for (size_t i = 0; i < db.peptidoforms.size(); ++i) out.mutable_data()[i] = db.peptidoforms[i].semi;
+            py::array_t<uint8_t> out(static_cast<py::ssize_t>(db.forms.size()));
+            for (size_t i = 0; i < db.forms.size(); ++i) out.mutable_data()[i] = db.peptidoform(i).semi;
             return out;
         })
         .def("peptidoform_modifications", [](const DigestDB& db) {
-            const size_t n = db.peptidoforms.size();
+            const size_t n = db.forms.size();
             py::array_t<int8_t> pos(std::vector<py::ssize_t>{static_cast<py::ssize_t>(n), 2});
             py::array_t<uint8_t> type(std::vector<py::ssize_t>{static_cast<py::ssize_t>(n), 2});
             for (size_t i = 0; i < n; ++i) for (size_t m = 0; m < 2; ++m) {
-                const bool used = m < db.peptidoforms[i].n_mods;
-                pos.mutable_at(i, m) = used ? db.peptidoforms[i].mod_pos[m] : static_cast<int8_t>(-1);
-                type.mutable_at(i, m) = used ? db.peptidoforms[i].mod_type[m] : static_cast<uint8_t>(0);
+                const bool used = m < db.forms[i].count();
+                pos.mutable_at(i, m) = used ? db.forms[i].mod_pos[m] : static_cast<int8_t>(-1);
+                type.mutable_at(i, m) = used ? db.forms[i].mod_type[m] : static_cast<uint8_t>(0);
             }
             return py::make_tuple(pos, type);
         })
@@ -1311,18 +1324,18 @@ PYBIND11_MODULE(_cupella_ext, m) {
             // Charges of one digest pair share immutable sequence and protein strings.
             py::list peptides, modified, proteins;
             std::vector<py::str> seq(ranks), mod(ranks), prot(ranks);
-            const Peptidoform* last = nullptr;
+            int32_t last = -1;
             for (const auto& g : plan.groups) {
-                if (g.target != last) {
-                    last = g.target;
-                    const int32_t op = last->orig_pep_id;
+                if (g.family != last) {
+                    last = g.family;
+                    const int32_t op = db.families[static_cast<size_t>(last)].original;
                     std::string names;
                     for (int64_t k = db.pep_prot_offsets[op]; k < db.pep_prot_offsets[op + 1]; ++k) {
                         if (k > db.pep_prot_offsets[op]) names += ';';
                         names += db.protein_names[db.pep_prot_ids[k]];
                     }
                     for (int32_t j = 0; j < ranks; ++j) {
-                        const auto s = db.seq_view(last->seq_idx + j);
+                        const auto s = db.seq_view(last * ranks + j);
                         seq[j] = py::str(s.data(), s.size());
                         if (j == 0) {
                             mod[j] = seq[j];
@@ -1347,21 +1360,91 @@ PYBIND11_MODULE(_cupella_ext, m) {
             out["frag_offsets"] = offsets; out["frag_mz"] = frag_mz; out["frag_int"] = frag_int;
             return out;
         })
+        // The forms at the given places: sequence, pair, number of the decoy, peptide, mass, missed cleavages, whether an end is
+        // unspecific, and sites and codes of up to two modifications.
+        .def("peptidoforms_at", [](const DigestDB& db, const ArrC<int64_t>& places) {
+            const py::ssize_t n = places.size();
+            py::array_t<int32_t> sequence(n), pair(n), rank(n), peptide(n);
+            py::array_t<double> mass(n);
+            py::array_t<uint8_t> missed(n), semi(n);
+            py::array_t<int8_t> pos(std::vector<py::ssize_t>{n, 2});
+            py::array_t<uint8_t> kind(std::vector<py::ssize_t>{n, 2});
+            for (py::ssize_t i = 0; i < n; ++i) {
+                const int64_t at = places.data()[i];
+                if (at < 0 || at >= static_cast<int64_t>(db.forms.size())) throw std::out_of_range("peptidoforms_at: no form at this place");
+                const Peptidoform f = db.peptidoform(static_cast<size_t>(at));
+                sequence.mutable_data()[i] = f.seq_idx; pair.mutable_data()[i] = f.pair_id; rank.mutable_data()[i] = f.decoy_rank; peptide.mutable_data()[i] = f.orig_pep_id;
+                mass.mutable_data()[i] = f.neutral_mass; missed.mutable_data()[i] = f.missed; semi.mutable_data()[i] = f.semi;
+                for (int m = 0; m < 2; ++m) {
+                    pos.mutable_data()[2 * i + m] = m < f.n_mods ? f.mod_pos[m] : static_cast<int8_t>(-1);
+                    kind.mutable_data()[2 * i + m] = m < f.n_mods ? f.mod_type[m] : static_cast<uint8_t>(0);
+                }
+            }
+            return py::make_tuple(sequence, pair, rank, peptide, mass, missed, semi, pos, kind);
+        })
+        // Signature and missed cleavages of every form of a target.
+        .def("target_forms", [](const DigestDB& db) {
+            const auto of_target = [&](const FormKey& f) { return f.rank_slot % (db.n_decoys_per_target + 1) == 0; };
+            const py::ssize_t n = std::count_if(db.forms.begin(), db.forms.end(), of_target);
+            py::array_t<int64_t> signature(n);
+            py::array_t<uint8_t> missed(n);
+            py::ssize_t i = 0;
+            for (size_t j = 0; j < db.forms.size(); ++j) {
+                if (!of_target(db.forms[j])) continue;
+                const Peptidoform f = db.peptidoform(j);
+                signature.mutable_data()[i] = form_signature(f);
+                missed.mutable_data()[i++] = f.missed;
+            }
+            return py::make_tuple(signature, missed);
+        })
+        // Places of all forms, of targets and of decoys, with one of the given signatures (in ascending order).
+        .def("places_of", [](const DigestDB& db, const ArrC<int64_t>& signatures, int n_threads) {
+            const int64_t *const wanted = signatures.data(), n_wanted = signatures.size(), n = static_cast<int64_t>(db.forms.size()), n_pairs = db.n_pairs;
+            if (!std::is_sorted(wanted, wanted + n_wanted)) throw std::invalid_argument("places_of: signatures must be in ascending order");
+            std::vector<int64_t> places;
+            {
+                py::gil_scoped_release release;
+                std::vector<int64_t> first(static_cast<size_t>(n_pairs) + 1, 0);        // of the signatures of every pair
+                for (int64_t k = 0; k < n_wanted; ++k) if (wanted[k] >= 0 && (wanted[k] >> 16) < n_pairs) ++first[static_cast<size_t>(wanted[k] >> 16) + 1];
+                const int64_t skipped = std::lower_bound(wanted, wanted + n_wanted, int64_t{0}) - wanted;
+                first[0] = skipped;
+                for (size_t p = 1; p < first.size(); ++p) first[p] += first[p - 1];
+                constexpr int64_t kPart = 1 << 18;
+                std::vector<std::vector<int64_t>> found(static_cast<size_t>((n + kPart - 1) / kPart));
+#ifdef _OPENMP
+                #pragma omp parallel for num_threads(std::max(1, n_threads)) schedule(dynamic, 1)
+#else
+                (void)n_threads;
+#endif
+                for (int64_t part = 0; part < static_cast<int64_t>(found.size()); ++part) {
+                    for (int64_t i = part * kPart; i < std::min(n, (part + 1) * kPart); ++i) {
+                        const Peptidoform f = db.peptidoform(static_cast<size_t>(i));
+                        const int64_t *const a = wanted + first[static_cast<size_t>(f.pair_id)], *const b = wanted + first[static_cast<size_t>(f.pair_id) + 1];
+                        if (a != b && std::find(a, b, form_signature(f)) != b) found[static_cast<size_t>(part)].push_back(i);
+                    }
+                }
+                for (const auto& f : found) places.insert(places.end(), f.begin(), f.end());
+            }
+            return vec_to_np(places);
+        }, py::arg("signatures"), py::arg("n_threads") = 1)
         .def("peptidoform_summary", [](const DigestDB& db) {
-            size_t n = db.peptidoforms.size();
+            size_t n = db.forms.size();
             py::array_t<int32_t> sidx(n), pid(n), dr(n), op(n);
             py::array_t<double> nm(n);
             py::array_t<uint8_t> nmc(n);
             for (size_t i = 0; i < n; ++i) {
-                sidx.mutable_at(i) = db.peptidoforms[i].seq_idx;
-                pid.mutable_at(i) = db.peptidoforms[i].pair_id;
-                dr.mutable_at(i) = db.peptidoforms[i].decoy_rank;
-                op.mutable_at(i) = db.peptidoforms[i].orig_pep_id;
-                nm.mutable_at(i) = db.peptidoforms[i].neutral_mass;
-                nmc.mutable_at(i) = db.peptidoforms[i].missed;
+                const Peptidoform pf = db.peptidoform(i);
+                sidx.mutable_at(i) = pf.seq_idx;
+                pid.mutable_at(i) = pf.pair_id;
+                dr.mutable_at(i) = pf.decoy_rank;
+                op.mutable_at(i) = pf.orig_pep_id;
+                nm.mutable_at(i) = pf.neutral_mass;
+                nmc.mutable_at(i) = pf.missed;
             }
             return py::make_tuple(sidx, pid, dr, op, nm, nmc);
         });
+
+    py::class_<cupella::detail::DigestPartitions>(m, "_DigestPartitions").def(py::init<>());
 
     m.def("build_digest_db", [](
               const std::vector<std::string>& prot_names,
@@ -1373,14 +1456,16 @@ PYBIND11_MODULE(_cupella_ext, m) {
               const std::vector<std::pair<std::string, double>>& custom_static_mods,
               int enzyme_code,
               int ext_shard_idx,
-              int ext_n_shards
+              int ext_n_shards,
+              bool displaced_decoys,
+              cupella::detail::DigestPartitions* partitions
           ) {
               (void)tryptic_digest;
               return build_digest_db(prot_names, prot_seqs, min_len, max_len, max_missed,
                                      n_decoys_per_target, var_ox_m, var_phospho_sty, var_pala,
                                      max_var_mods, static_carbam_c, n_threads,
                                      custom_var_mods, custom_static_mods, enzyme_code,
-                                     ext_shard_idx, ext_n_shards);
+                                     ext_shard_idx, ext_n_shards, displaced_decoys, partitions);
           },
           py::arg("prot_names"), py::arg("prot_seqs"),
           py::arg("min_len"), py::arg("max_len"), py::arg("max_missed"),
@@ -1393,6 +1478,8 @@ PYBIND11_MODULE(_cupella_ext, m) {
           py::arg("enzyme_code") = 0,
           py::arg("ext_shard_idx") = 0,
           py::arg("ext_n_shards") = 1,
+          py::arg("displaced_decoys") = false,
+          py::kw_only(), py::arg("_partitions") = nullptr,
           py::call_guard<py::gil_scoped_release>());
 
     m.def("extract_tmt_reporters_cpp", [](
@@ -1657,8 +1744,9 @@ PYBIND11_MODULE(_cupella_ext, m) {
              py::arg("ppm"), py::arg("da"), py::arg("shift_ppm"), py::arg("shift_da"));
     py::class_<MatchTable>(m, "MatchTable")
         .def(py::init<const std::vector<int32_t>&, const std::vector<std::string>&, const std::vector<int32_t>&,
-                      py::array_t<int16_t, py::array::c_style | py::array::forcecast>, py::array_t<double, py::array::c_style | py::array::forcecast>>(),
-             py::arg("spec_idx"), py::arg("sequences"), py::arg("charge"), py::arg("mod_pos"), py::arg("mod_mass"))
+                      py::array_t<int16_t, py::array::c_style | py::array::forcecast>, py::array_t<double, py::array::c_style | py::array::forcecast>,
+                      std::optional<py::array_t<double, py::array::c_style | py::array::forcecast>>>(),
+             py::arg("spec_idx"), py::arg("sequences"), py::arg("charge"), py::arg("mod_pos"), py::arg("mod_mass"), py::arg("mod_move").none(true) = py::none())
         .def("__len__", [](const MatchTable& t) { return t.spec.size(); });
     py::class_<Unmixed>(m, "Unmixed")
         .def(py::init([](const SpectraRun& run, const std::vector<int32_t>& spec_idx, const std::vector<int32_t>& charge, const std::vector<double>& precursor_mz) {
@@ -1710,6 +1798,36 @@ PYBIND11_MODULE(_cupella_ext, m) {
         {
             py::gil_scoped_release rel;
             precursor_share_cpp(run, static_cast<int64_t>(spec_idx.size()), spec_idx.data(), mono_mz.data(), charge.data(), survey_tol_ppm, UnmixOptions{}.default_half_width, o, n_threads);
+        }
+        return out;
+    }, py::arg("run"), py::arg("spec_idx"), py::arg("mono_mz"), py::arg("charge"), py::arg("survey_tol_ppm"), py::arg("n_threads") = 0);
+
+    m.def("intensity_between", [](const SpectraRun& run, py::array_t<int32_t, py::array::c_style | py::array::forcecast> spec_idx,
+                                  py::array_t<double, py::array::c_style | py::array::forcecast> lo, py::array_t<double, py::array::c_style | py::array::forcecast> hi, int n_threads) {
+        if (lo.ndim() != 2 || hi.ndim() != 2 || lo.shape(0) != spec_idx.size() || hi.shape(0) != lo.shape(0) || hi.shape(1) != lo.shape(1)) throw std::invalid_argument("intensity_between: column lengths differ");
+        for (py::ssize_t i = 0; i < spec_idx.size(); ++i) if (spec_idx.data()[i] < 0 || spec_idx.data()[i] >= run.n_spectra) throw std::out_of_range("intensity_between: spectrum index outside the run");
+        py::array_t<double> out({lo.shape(0), lo.shape(1)});
+        double* o = out.mutable_data();
+        {
+            py::gil_scoped_release rel;
+            intensity_between(run, lo.shape(0), spec_idx.data(), lo.shape(1), lo.data(), hi.data(), o, n_threads);
+        }
+        return out;
+    }, py::arg("run"), py::arg("spec_idx"), py::arg("lo"), py::arg("hi"), py::arg("n_threads") = 0);
+
+    m.def("window_signals", [](const SpectraRun& run, py::array_t<int32_t, py::array::c_style | py::array::forcecast> spec_idx,
+                               py::array_t<double, py::array::c_style | py::array::forcecast> mono_mz,
+                               py::array_t<int32_t, py::array::c_style | py::array::forcecast> charge, double survey_tol_ppm, int n_threads) {
+        if (mono_mz.size() != spec_idx.size() || charge.size() != spec_idx.size()) throw std::invalid_argument("window_signals: column lengths differ");
+        for (py::ssize_t i = 0; i < spec_idx.size(); ++i) {
+            if (spec_idx.data()[i] < 0 || spec_idx.data()[i] >= run.n_spectra) throw std::out_of_range("window_signals: spectrum index outside the run");
+            if (charge.data()[i] <= 0) throw std::invalid_argument("window_signals: charge must be positive");
+        }
+        py::array_t<double> out({spec_idx.size(), static_cast<py::ssize_t>(3)});
+        double* o = out.mutable_data();
+        {
+            py::gil_scoped_release rel;
+            window_signals(run, spec_idx.size(), spec_idx.data(), mono_mz.data(), charge.data(), survey_tol_ppm, UnmixOptions{}.default_half_width, o, n_threads);
         }
         return out;
     }, py::arg("run"), py::arg("spec_idx"), py::arg("mono_mz"), py::arg("charge"), py::arg("survey_tol_ppm"), py::arg("n_threads") = 0);
@@ -2093,7 +2211,7 @@ PYBIND11_MODULE(_cupella_ext, m) {
     py::class_<RoughScores>(m, "RoughScores")
         .def("__len__", &RoughScores::size)
         .def("drop_below_typical_decoy", [](RoughScores& r, const DigestDB& db) {
-            const int64_t n_pf = static_cast<int64_t>(db.peptidoforms.size());
+            const int64_t n_pf = static_cast<int64_t>(db.forms.size());
             for (int64_t qi = 0; qi < r.size(); ++qi) {
                 for (const auto* c = r.begin(qi); c != r.end(qi); ++c) {
                     if (c->peptidoform < 0 || static_cast<int64_t>(c->peptidoform) >= n_pf)
@@ -2123,7 +2241,7 @@ PYBIND11_MODULE(_cupella_ext, m) {
         if (rough.size() != n || first < 0 || last < first || last > n) throw std::out_of_range("full_search: query range outside the list");
         for (int64_t qi = first; qi < last; ++qi) {
             if (further.queries[static_cast<size_t>(qi)].spec_idx < 0 || further.queries[static_cast<size_t>(qi)].spec_idx >= run.n_spectra) throw std::out_of_range("full_search: query spectrum index outside the run");
-            for (const auto* c = rough.begin(qi); c != rough.end(qi); ++c) if (c->peptidoform < 0 || c->peptidoform >= static_cast<int32_t>(db.peptidoforms.size())) throw std::out_of_range("full_search: candidate peptidoform outside database");
+            for (const auto* c = rough.begin(qi); c != rough.end(qi); ++c) if (c->peptidoform < 0 || c->peptidoform >= static_cast<int32_t>(db.forms.size())) throw std::out_of_range("full_search: candidate peptidoform outside database");
         }
         std::vector<PsmHit> hits;
         {
@@ -2167,15 +2285,9 @@ PYBIND11_MODULE(_cupella_ext, m) {
         std::vector<float> ms1_rts;
         {
             py::gil_scoped_release rel;
-            for (int64_t s = 0; s < run.n_spectra; ++s) {
-                if (run.ms_level[static_cast<size_t>(s)] == 1) ms1_rts.push_back(run.rt_min[static_cast<size_t>(s)]);
-            }
-            if (ms1_rts.size() > 1) {
-                auto rt_less = [](float a, float b) noexcept {
-                    const bool na = std::isnan(a), nb = std::isnan(b);
-                    return (na != nb) ? !na : (a < b);
-                };
-                if (!std::is_sorted(ms1_rts.begin(), ms1_rts.end(), rt_less)) std::stable_sort(ms1_rts.begin(), ms1_rts.end(), rt_less);
+            const SurveyScans surveys(run);
+            for (const auto& lane : surveys.lanes) {
+                ms1_rts.insert(ms1_rts.end(), lane.minute.begin(), lane.minute.end());
             }
             std::vector<double> scratch(4 * static_cast<size_t>(n));
             double* const s = scratch.data();
@@ -2669,9 +2781,10 @@ PYBIND11_MODULE(_cupella_ext, m) {
         py::array_t<int32_t, py::array::c_style | py::array::forcecast> col_map,
         int max_iter, double lr, double l2_reg,
         int max_depth, int max_leaf_nodes, int min_samples_leaf,
-        uint64_t seed, int n_threads
+        uint64_t seed, int n_threads, std::optional<py::array_t<double, py::array::c_style | py::array::forcecast>> start
     ) {
         const auto mv = validate_hgb_matrices(X_base, X_dyn, "fit_hgb_indexed_cpp");
+        if (start) validate_hgb_1d_len(*start, mv.n_rows, "start", "fit_hgb_indexed_cpp");
         validate_hgb_row_idx(fit_idx, mv.n_rows, true, "fit_idx", "fit_hgb_indexed_cpp");
         validate_hgb_1d_len(y_fit, static_cast<int64_t>(fit_idx.size()), "y_fit", "fit_hgb_indexed_cpp");
         if (col_map.ndim() != 1 || col_map.size() > std::numeric_limits<int32_t>::max())
@@ -2683,7 +2796,8 @@ PYBIND11_MODULE(_cupella_ext, m) {
                 mv.xb, mv.d_b, mv.xd, mv.d_d,
                 fit_idx.data(), y_fit.data(), static_cast<int32_t>(fit_idx.size()),
                 col_map.data(), static_cast<int32_t>(col_map.size()),
-                max_iter, lr, l2_reg, max_depth, max_leaf_nodes, min_samples_leaf, seed, n_threads
+                max_iter, lr, l2_reg, max_depth, max_leaf_nodes, min_samples_leaf, seed, n_threads,
+                start ? start->data() : nullptr
             );
         }
         return py::make_tuple(
@@ -2691,7 +2805,7 @@ PYBIND11_MODULE(_cupella_ext, m) {
             vec_to_np(mdl.value), vec_to_np(mdl.left), vec_to_np(mdl.right),
             vec_to_np(mdl.is_leaf), vec_to_np(mdl.miss_left), mdl.baseline
         );
-    });
+    }, py::arg("X_base"), py::arg("X_dyn"), py::arg("fit_idx"), py::arg("y_fit"), py::arg("col_map"), py::arg("max_iter"), py::arg("lr"), py::arg("l2_reg"), py::arg("max_depth"), py::arg("max_leaf_nodes"), py::arg("min_samples_leaf"), py::arg("seed"), py::arg("n_threads"), py::arg("start") = py::none());
 
     m.def("fit_hgb_early_stop_indexed_cpp", [](
         py::array_t<float, py::array::c_style | py::array::forcecast> X_base,
@@ -2703,9 +2817,10 @@ PYBIND11_MODULE(_cupella_ext, m) {
         py::array_t<int32_t, py::array::c_style | py::array::forcecast> col_map,
         int step, int cap, double lr, double l2_reg,
         int max_depth, int max_leaf_nodes, int min_samples_leaf,
-        uint64_t seed, int n_threads
+        uint64_t seed, int n_threads, std::optional<py::array_t<double, py::array::c_style | py::array::forcecast>> start
     ) {
         const auto mv = validate_hgb_matrices(X_base, X_dyn, "fit_hgb_early_stop_indexed_cpp");
+        if (start) validate_hgb_1d_len(*start, mv.n_rows, "start", "fit_hgb_early_stop_indexed_cpp");
         validate_hgb_row_idx(it_idx, mv.n_rows, true, "it_idx", "fit_hgb_early_stop_indexed_cpp");
         validate_hgb_1d_len(y_it, static_cast<int64_t>(it_idx.size()), "y_it", "fit_hgb_early_stop_indexed_cpp");
         validate_hgb_row_idx(iv_idx, mv.n_rows, true, "iv_idx", "fit_hgb_early_stop_indexed_cpp");
@@ -2720,11 +2835,12 @@ PYBIND11_MODULE(_cupella_ext, m) {
                 it_idx.data(), y_it.data(), static_cast<int32_t>(it_idx.size()),
                 iv_idx.data(), y_iv.data(), static_cast<int32_t>(iv_idx.size()),
                 col_map.data(), static_cast<int32_t>(col_map.size()),
-                step, cap, lr, l2_reg, max_depth, max_leaf_nodes, min_samples_leaf, seed, n_threads
+                step, cap, lr, l2_reg, max_depth, max_leaf_nodes, min_samples_leaf, seed, n_threads,
+                start ? start->data() : nullptr
             );
         }
         return best_it;
-    });
+    }, py::arg("X_base"), py::arg("X_dyn"), py::arg("it_idx"), py::arg("y_it"), py::arg("iv_idx"), py::arg("y_iv"), py::arg("col_map"), py::arg("step"), py::arg("cap"), py::arg("lr"), py::arg("l2_reg"), py::arg("max_depth"), py::arg("max_leaf_nodes"), py::arg("min_samples_leaf"), py::arg("seed"), py::arg("n_threads"), py::arg("start") = py::none());
 
     m.def("score_hgb_trees_indexed", [](
         py::array_t<float, py::array::c_style | py::array::forcecast> X_base,

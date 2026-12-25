@@ -84,11 +84,20 @@ def confident_matches(df: pd.DataFrame, cv_gid: np.ndarray, m: int, n_threads: i
     return score, hit, (score >= score[hit].min()) if hit.any() else hit
 
 
+def mod_kind(code: np.ndarray) -> np.ndarray:
+    """Kind of a modification code; the two high bits number the decoys that carry it at a displaced mass."""
+    return np.asarray(code) & 63
+
+
 def match_table(df: pd.DataFrame, mod_mass: np.ndarray) -> Any:
-    """Columns of `df` in the form the compiled kernels take. `mod_mass` maps a modification code to its mass."""
+    """Columns of `df` in the form the compiled kernels take. `mod_mass` maps a modification code to its mass.
+
+    A decoy with a displaced modification keeps the chemistry of its target; only its ions are looked for elsewhere."""
     code = df[["mod_type0", "mod_type1"]].to_numpy(dtype=np.int64)
     pos = np.where(code > 0, df[["mod_pos0", "mod_pos1"]].to_numpy(dtype=np.int64), -1)
-    return ext.MatchTable(df["spec_idx"].tolist(), df["sequence"].tolist(), df["charge"].tolist(), pos.astype(np.int16), mod_mass[code])
+    mass = mod_mass[mod_kind(code)]
+    move = mod_mass[code] - mass if bool((code > 63).any()) else None
+    return ext.MatchTable(df["spec_idx"].tolist(), df["sequence"].tolist(), df["charge"].tolist(), pos.astype(np.int16), mass, move)
 
 
 def model_folds(cv_gid: np.ndarray) -> np.ndarray:

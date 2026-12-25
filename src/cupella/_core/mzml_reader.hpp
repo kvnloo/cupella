@@ -34,6 +34,50 @@ struct SpectraRun {
     std::vector<double> iso_upper;
     std::vector<int32_t> precursor_charge;
     std::vector<int32_t> parent_spec_idx; // -1 if none; parent MS2 index for MS3 scans
+    std::vector<float> faims_cv;          // ion mobility (FAIMS) voltage; empty if the run states none, NaN for a scan without
+};
+
+// Survey scans by time, one list for every ion mobility voltage: at another voltage a scan shows other ions.
+struct SurveyScans {
+    struct Lane {
+        float voltage;
+        int32_t before = 0;             // survey scans in the lanes before this one
+        std::vector<int32_t> index;
+        std::vector<float> minute;
+    };
+    std::vector<Lane> lanes;
+
+    static float voltage_of(const SpectraRun& run, size_t s) noexcept { return run.faims_cv.empty() ? std::numeric_limits<float>::quiet_NaN() : run.faims_cv[s]; }
+    static bool same(float a, float b) noexcept { return a == b || (std::isnan(a) && std::isnan(b)); }
+
+    explicit SurveyScans(const SpectraRun& run) {
+        for (int64_t s = 0; s < run.n_spectra; ++s) {
+            const size_t u = static_cast<size_t>(s);
+            if (run.ms_level[u] != 1) continue;
+            const float v = voltage_of(run, u);
+            auto lane = std::find_if(lanes.begin(), lanes.end(), [&](const Lane& l) { return same(l.voltage, v); });
+            if (lane == lanes.end()) { lanes.push_back({v, 0, {}, {}}); lane = lanes.end() - 1; }
+            lane->index.push_back(static_cast<int32_t>(s));
+        }
+        int32_t before = 0;
+        const auto earlier = [](float a, float b) noexcept { return std::isnan(a) != std::isnan(b) ? !std::isnan(a) : a < b; };
+        for (Lane& l : lanes) {
+            std::stable_sort(l.index.begin(), l.index.end(), [&](int32_t a, int32_t b) { return earlier(run.rt_min[static_cast<size_t>(a)], run.rt_min[static_cast<size_t>(b)]); });
+            for (int32_t s : l.index) l.minute.push_back(run.rt_min[static_cast<size_t>(s)]);
+            l.before = before;
+            before += static_cast<int32_t>(l.index.size());
+        }
+    }
+    // The scans at the voltage of a spectrum, or null.
+    const Lane* of(const SpectraRun& run, size_t s) const noexcept {
+        for (const Lane& l : lanes) if (same(l.voltage, voltage_of(run, s))) return &l;
+        return nullptr;
+    }
+    static int32_t nearest(const Lane& l, float minute) noexcept {
+        const auto next = std::lower_bound(l.minute.begin(), l.minute.end(), minute);
+        const int32_t at = static_cast<int32_t>(next - l.minute.begin());
+        return next == l.minute.end() || (next != l.minute.begin() && minute - *(next - 1) <= *next - minute) ? at - 1 : at;
+    }
 };
 
 
@@ -115,6 +159,7 @@ inline void canonicalize_run_order(SpectraRun& run) {
     out.iso_upper.resize(static_cast<size_t>(n));
     out.precursor_charge.resize(static_cast<size_t>(n));
     out.parent_spec_idx.assign(static_cast<size_t>(n), -1);
+    out.faims_cv.resize(run.faims_cv.size());
     std::vector<int32_t> inv_perm(static_cast<size_t>(n), -1);
     for (int64_t oi = 0; oi < n; ++oi) inv_perm[static_cast<size_t>(perm[static_cast<size_t>(oi)])] = static_cast<int32_t>(oi);
     const bool has_par = (run.parent_spec_idx.size() == static_cast<size_t>(n));
@@ -138,6 +183,7 @@ inline void canonicalize_run_order(SpectraRun& run) {
         out.iso_lower[uo] = run.iso_lower[ui];
         out.iso_upper[uo] = run.iso_upper[ui];
         out.precursor_charge[uo] = run.precursor_charge[ui];
+        if (!run.faims_cv.empty()) out.faims_cv[uo] = run.faims_cv[ui];
         if (has_par) {
             int32_t op = run.parent_spec_idx[ui];
             out.parent_spec_idx[uo] = (op >= 0 && op < n) ? inv_perm[static_cast<size_t>(op)] : -1;
@@ -278,6 +324,7 @@ struct RawSpectrum {
     double iso_lower_off = 0.0;
     double iso_upper_off = 0.0;
     int32_t precursor_charge = 0;
+    float faims_cv = std::numeric_limits<float>::quiet_NaN();
     std::string id_str;
     std::vector<std::string> precursor_refs;
     std::vector<double> mz;
@@ -299,6 +346,7 @@ inline void parse_one_spectrum(
     out.iso_lower_off = 0.0;
     out.iso_upper_off = 0.0;
     out.precursor_charge = 0;
+    out.faims_cv = std::numeric_limits<float>::quiet_NaN();
     out.id_str.clear();
     out.precursor_refs.clear();
     out.mz.clear();
@@ -345,6 +393,8 @@ inline void parse_one_spectrum(
                 auto ua = find_attr(tag, "unitAccession");
                 if (ua == "UO:0000010") v /= 60.0; // seconds -> minutes
                 out.rt_min = static_cast<float>(v);
+            } else if (acc == "MS:1001581") {
+                out.faims_cv = static_cast<float>(parse_double(find_attr(tag, "value"), std::numeric_limits<double>::quiet_NaN()));
             } else if (acc == "MS:1000827") {
                 out.iso_target = parse_double(find_attr(tag, "value"), 0.0);
             } else if (acc == "MS:1000828") {
@@ -473,89 +523,117 @@ inline SpectraRun read_mzml(const std::string& path, int n_threads = 0) {
     std::streamsize sz = ifs.tellg();
     if (sz <= 0) throw std::runtime_error("Empty mzML file: " + path);
     ifs.seekg(0, std::ios::beg);
-    std::string buf(static_cast<size_t>(sz), '\0');
-    if (!ifs.read(buf.data(), sz)) throw std::runtime_error("Failed to read mzML file: " + path);
-
-    std::string_view sv(buf);
-    if (sv.find("<mzML") == std::string_view::npos) {
-        throw std::runtime_error("File is not valid mzML (missing <mzML> root): " + path);
-    }
-
-    // Locate all <spectrum ...> ... </spectrum> byte spans sequentially (fast memmem scan)
-    std::vector<std::pair<size_t, size_t>> spans;
-    spans.reserve(16384);
-    size_t pos = 0;
-    const std::string_view open_tok = "<spectrum ";
-    const std::string_view close_tok = "</spectrum>";
-    while (true) {
-        size_t s = sv.find(open_tok, pos);
-        if (s == std::string_view::npos) break;
-        size_t e = sv.find(close_tok, s + open_tok.size());
-        if (e == std::string_view::npos) {
-            throw std::runtime_error("Truncated mzML: unclosed <spectrum> element");
+    // Keep only one source window and a not-yet-closed spectrum. A
+    // spectrum can span arbitrarily many windows. Scan only the new
+    // bytes plus the possible crossing prefix of the token being sought.
+    constexpr size_t read_size = 8U << 20;
+    constexpr std::string_view start = "<spectrum ", finish = "</spectrum>";
+    constexpr std::string_view root = "<mzML", end = "</mzML>";
+    bool has_root = false, has_end = false, pending = false;
+    std::string buf, failure;
+    SpectraRun run;
+    run.offsets.push_back(0);
+    // Base64 encodes three bytes in four characters. Uncompressed peaks
+    // take at least two float32 values each. This reserves capacity only:
+    // zlib may yield more points and insert() then grows the columns.
+    const auto uncompressed = (static_cast<uint64_t>(sz) / 4 * 3) / (2 * sizeof(float));
+    if (uncompressed <= run.mz.max_size() && uncompressed <= run.intensity.max_size()) {
+        try {
+            run.mz.reserve(static_cast<size_t>(uncompressed));
+            run.intensity.reserve(static_cast<size_t>(uncompressed));
+        } catch (const std::bad_alloc&) {
+            // A sparse file or a small address space may not admit the hint.
+            std::vector<double>().swap(run.mz);
         }
-        spans.emplace_back(s, e - s);
-        pos = e + close_tok.size();
     }
-    if (sv.find("</mzML>", pos) == std::string_view::npos && sv.find("</mzML>") == std::string_view::npos) {
-        throw std::runtime_error("Truncated mzML: missing </mzML> closing tag");
-    }
-
-    const int64_t n = static_cast<int64_t>(spans.size());
-    if (n == 0) throw std::runtime_error("mzML file contains zero spectra: " + path);
-    std::vector<detail::RawSpectrum> raw(static_cast<size_t>(n));
-    std::string err_msg;
-    bool has_err = false;
-
+    std::vector<detail::RawSpectrum> raw;
+    std::vector<std::pair<size_t, size_t>> spans;
 #ifdef _OPENMP
-    int nt = n_threads > 0 ? n_threads : omp_get_max_threads();
-    #pragma omp parallel num_threads(nt)
+    const int nt = n_threads > 0 ? n_threads : omp_get_max_threads();
 #else
     (void)n_threads;
 #endif
-    {
-        std::vector<uint8_t> b64buf;
-        std::vector<uint8_t> zbuf;
+    while (sz > 0) {
+        const size_t prefix = buf.size();
+        const size_t count = static_cast<size_t>(std::min<std::streamsize>(sz, read_size));
+        buf.resize(prefix + count);
+        if (!ifs.read(buf.data() + prefix, static_cast<std::streamsize>(count))) {
+            throw std::runtime_error("Failed to read mzML file: " + path);
+        }
+        sz -= static_cast<std::streamsize>(count);
+        const std::string_view sv(buf);
+        const size_t join = prefix - std::min(prefix, end.size() - 1);
+        has_root = has_root || sv.find(root, join) != std::string_view::npos;
+        has_end = has_end || sv.find(end, join) != std::string_view::npos;
+        spans.clear();
+        size_t pos = 0, hold = 0;
+        // The entire unfinished spectrum, if any, begins at byte zero.
+        while (true) {
+            const size_t first = pending ? 0 : sv.find(start, pos);
+            if (first == std::string_view::npos) {
+                hold = sv.size() - std::min(sv.size(), start.size() - 1);
+                break;
+            }
+            const size_t cursor = pending ? prefix - std::min(prefix, finish.size() - 1) : first + start.size();
+            const size_t last = sv.find(finish, cursor);
+            if (last == std::string_view::npos) {
+                pending = true;
+                hold = first;
+                break;
+            }
+            pending = false;
+            spans.emplace_back(first, last - first);
+            pos = last + finish.size();
+        }
+        if (!spans.empty() && failure.empty()) {
+            const size_t base = raw.size();
+            raw.resize(base + spans.size());
+            std::vector<std::string> errors(spans.size());
 #ifdef _OPENMP
-        #pragma omp for schedule(dynamic, 16)
+            #pragma omp parallel num_threads(nt)
 #endif
-        for (int64_t i = 0; i < n; ++i) {
-            bool skip = false;
+            {
+                std::vector<uint8_t> b64buf, zbuf;
 #ifdef _OPENMP
-            #pragma omp atomic read
-            skip = has_err;
-#else
-            skip = has_err;
+                #pragma omp for schedule(dynamic, 16)
 #endif
-            if (skip) continue;
-            try {
-                detail::parse_one_spectrum(
-                    sv.substr(spans[static_cast<size_t>(i)].first, spans[static_cast<size_t>(i)].second),
-                    i, raw[static_cast<size_t>(i)], b64buf, zbuf
-                );
-            } catch (const std::exception& ex) {
-#ifdef _OPENMP
-                #pragma omp critical
-#endif
-                {
-                    if (!has_err) {
-                        err_msg = ex.what();
-#ifdef _OPENMP
-                        #pragma omp atomic write
-                        has_err = true;
-#else
-                        has_err = true;
-#endif
+                for (size_t i = 0; i < spans.size(); ++i) {
+                    const auto [first, len] = spans[i];
+                    try {
+                        detail::parse_one_spectrum(sv.substr(first, len), static_cast<int64_t>(base + i),
+                                                   raw[base + i], b64buf, zbuf);
+                    } catch (const std::exception& ex) {
+                        errors[i] = ex.what();
                     }
                 }
             }
+            // Report the first decoding error in file order, after full
+            // structural validation, regardless of worker scheduling.
+            for (const auto& error : errors) if (!error.empty()) { failure = error; break; }
+            if (failure.empty()) {
+                // Keep file order (including unresolved parent links) until
+                // the complete run is available for canonical sorting.
+                for (size_t i = base; i < raw.size(); ++i) {
+                    auto& r = raw[i];
+                    run.mz.insert(run.mz.end(), r.mz.begin(), r.mz.end());
+                    run.intensity.insert(run.intensity.end(), r.intensity.begin(), r.intensity.end());
+                    run.offsets.push_back(static_cast<int64_t>(run.mz.size()));
+                    std::vector<double>().swap(r.mz);
+                    std::vector<float>().swap(r.intensity);
+                }
+            }
         }
+        if (hold != 0) buf.erase(0, hold);
     }
-    if (has_err) throw std::runtime_error(err_msg);
+    if (!has_root) throw std::runtime_error("File is not valid mzML (missing <mzML> root): " + path);
+    if (pending) throw std::runtime_error("Truncated mzML: unclosed <spectrum> element");
+    if (!has_end) throw std::runtime_error("Truncated mzML: missing </mzML> closing tag");
+    if (!failure.empty()) throw std::runtime_error(failure);
+    const int64_t n = static_cast<int64_t>(raw.size());
+    if (n == 0) throw std::runtime_error("mzML file contains zero spectra: " + path);
+    std::string().swap(buf);
 
-    SpectraRun run;
     run.n_spectra = n;
-    run.offsets.resize(static_cast<size_t>(n + 1), 0);
     run.scan_num.resize(static_cast<size_t>(n));
     run.ms_level.resize(static_cast<size_t>(n));
     run.rt_min.resize(static_cast<size_t>(n));
@@ -566,24 +644,8 @@ inline SpectraRun read_mzml(const std::string& path, int n_threads = 0) {
     run.precursor_charge.resize(static_cast<size_t>(n));
     run.parent_spec_idx.assign(static_cast<size_t>(n), -1);
 
-    int64_t total_peaks = 0;
-    for (int64_t i = 0; i < n; ++i) {
-        total_peaks += static_cast<int64_t>(raw[static_cast<size_t>(i)].mz.size());
-        run.offsets[static_cast<size_t>(i + 1)] = total_peaks;
-    }
-    run.mz.resize(static_cast<size_t>(total_peaks));
-    run.intensity.resize(static_cast<size_t>(total_peaks));
-
-#ifdef _OPENMP
-    #pragma omp parallel for num_threads(nt) schedule(static)
-#endif
     for (int64_t i = 0; i < n; ++i) {
         const auto& r = raw[static_cast<size_t>(i)];
-        size_t off = static_cast<size_t>(run.offsets[static_cast<size_t>(i)]);
-        if (!r.mz.empty()) {
-            std::memcpy(run.mz.data() + off, r.mz.data(), r.mz.size() * sizeof(double));
-            std::memcpy(run.intensity.data() + off, r.intensity.data(), r.intensity.size() * sizeof(float));
-        }
         size_t ui = static_cast<size_t>(i);
         run.scan_num[ui] = r.scan_num;
         run.ms_level[ui] = r.ms_level;
@@ -594,6 +656,8 @@ inline SpectraRun read_mzml(const std::string& path, int n_threads = 0) {
         run.iso_upper[ui] = (r.iso_target > 0.0 && r.iso_upper_off > 0.0) ? (r.iso_target + r.iso_upper_off) : 0.0;
         run.precursor_charge[ui] = r.precursor_charge;
     }
+    if (std::any_of(raw.begin(), raw.end(), [](const auto& r) { return std::isfinite(r.faims_cv); }))
+        for (const auto& r : raw) run.faims_cv.push_back(r.faims_cv);
     // Resolve parent MS2 spectrum index for MS3 (SPS-MS3) scans before canonical reordering.
     bool any_ms3 = false;
     for (int64_t i = 0; i < n; ++i) {

@@ -139,28 +139,21 @@ def test_ffi_fuzz_guards_zero_cols_nan_delta_fit_error_core_form_keys() -> None:
         form_keys(np.array([0]), np.array([0]), np.array([[-1, -1]]), np.array([[0, 0]], dtype=np.uint8), np.array([8]), 4)
 
 
-def test_direct_evidence_shares_across_charges_without_cross_mod_leakage() -> None:
-    """DirectEvidence column 3 shares Stage-1 score across charges 2+/3+ of same peptidoform, NOT onto modified forms."""
-    # Entry 0: unmodified PEPTLDEK 2+, Entry 1: unmodified PEPTLDEK 3+, Entry 2: modified PEPTL[+66]DEK 2+
-    pair = np.array([0, 0, 0], dtype=np.int64)
-    rank = np.array([0, 0, 0], dtype=np.int64)
-    pos = np.array([[-1, -1], [-1, -1], [4, -1]], dtype=np.int8)
-    kind = np.array([[0, 0], [0, 0], [4, 0]], dtype=np.uint8)
-    charge = np.array([2, 3, 2], dtype=np.int32)
-    keys = form_keys(pair, rank, pos, kind, charge, 4)
-    mem = pair * 4 + rank
-
-    # Only unmodified 2+ (keys[0]) won Stage 1 at t = 24.5 min with score +11.5 (and a background decoy scored -3.0)
-    won_key = np.array([keys[0], form_keys(np.array([1]), np.array([1]), np.array([[-1, -1]], np.int8), np.array([[0, 0]], np.uint8), np.array([2]), 4)[0]])
-    won_mem = np.array([0, 5], dtype=np.int64)
-    de = DirectEvidence(keys, mem, won_key, won_mem, np.array([24.5, 10.0]), np.array([11.5, -3.0], dtype=np.float64))
-    cols = de.columns(np.array([0, 1, 2], dtype=np.int64), np.array([24.5, 24.5, 24.5]), np.array([0.5, 0.5, 0.5]))
-    assert cols[0, 0] == pytest.approx(11.5)
-    assert cols[0, 3] == pytest.approx(11.5)
-    assert cols[1, 0] == pytest.approx(-3.0)  # 3+ didn't win directly
-    assert cols[1, 3] == pytest.approx(11.5)  # 3+ of SAME unmodified peptidoform receives 2+ Stage-1 evidence!
-    assert cols[2, 0] == pytest.approx(-3.0)
-    assert cols[2, 3] == pytest.approx(-3.0)  # Modified form receives ZERO unmodified Stage-1 leakage!
+def test_direct_evidence_speaks_for_the_form_and_not_for_its_charge() -> None:
+    """What a form won at one charge is evidence for it at every charge alike, and none for a differently modified form."""
+    # Entries 0 and 1: unmodified peptide at 2+ and 3+; entry 2: the same peptide with a modification; entry 3: another peptide.
+    pair, rank = np.array([0, 0, 0, 1]), np.zeros(4, dtype=np.int64)
+    pos = np.array([[-1, -1], [-1, -1], [4, -1], [-1, -1]], dtype=np.int8)
+    kind = np.array([[0, 0], [0, 0], [4, 0], [0, 0]], dtype=np.uint8)
+    keys = form_keys(pair, rank, pos, kind, np.array([2, 3, 2, 2], dtype=np.int32), 4)
+    # The unmodified 2+ won at 24.5 min with score 11.5 and at 30 min with 7; a form outside the library won with -3.
+    outside = form_keys(np.array([1]), np.array([1]), np.array([[-1, -1]], np.int8), np.array([[0, 0]], np.uint8), np.array([2]), 4)[0]
+    de = DirectEvidence(keys, np.array([keys[0], keys[0], outside]), np.array([24.5, 30.0, 10.0]), np.array([11.5, 7.0, -3.0]))
+    cols = de.columns(np.arange(4), np.full(4, 24.5), np.full(4, 0.5))
+    np.testing.assert_allclose(cols[0], [11.5, np.log(2.0), 7.0], rtol=1e-6)
+    np.testing.assert_array_equal(cols[1], cols[0])
+    for row in cols[2:]:
+        np.testing.assert_array_equal(row, [-3.0, 0.0, -3.0])
 
 
 def test_subgroup_calibrated_fdr_controls_semitryptic_impossible_mod_and_keeps_small_ptm() -> None:

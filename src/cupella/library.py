@@ -109,6 +109,9 @@ class SpectralLibrary:
     direct: Any = None           # per run, what its search without a library found for the entries (own_library.DirectEvidence)
     stratum: np.ndarray | None = None  # pair-symmetric (semi << 24) | var_mod_mask per entry for subgroup FDR
     frag_code: np.ndarray | None = None  # optional (n_frag,) int32 ion codes (type*10000 + z*1000 + num)
+    displaced: np.ndarray | None = None  # (n_prec,) bool: decoy that keeps the peptide of its target and displaces the modification or the precursor
+    frag_own: np.ndarray | None = None  # (n_frag,) bool: the unmodified peptide does not have this fragment
+    forms: tuple[np.ndarray, np.ndarray] | None = None  # number and traits of the peptide form of every entry (own_library.form_keys)
 
 
 

@@ -36,13 +36,17 @@ struct Unmixed {
 
 namespace unmix_detail {
 
-// For every fragment spectrum the index of the preceding survey scan, or -1.
-inline std::vector<int32_t> preceding_survey(const SpectraRun& run) {
+// For every fragment spectrum the index of the preceding (or the following) survey scan at the same ion mobility voltage, or -1.
+inline std::vector<int32_t> adjacent_survey(const SpectraRun& run, bool following = false) {
     std::vector<int32_t> survey(static_cast<size_t>(run.n_spectra), -1);
-    int32_t last = -1;
-    for (int64_t s = 0; s < run.n_spectra; ++s) {
-        if (run.ms_level[static_cast<size_t>(s)] == 1) last = static_cast<int32_t>(s);
-        else survey[static_cast<size_t>(s)] = last;
+    std::vector<std::pair<float, int32_t>> last;            // by voltage
+    for (int64_t i = 0; i < run.n_spectra; ++i) {
+        const size_t s = static_cast<size_t>(following ? run.n_spectra - 1 - i : i);
+        const float voltage = SurveyScans::voltage_of(run, s);
+        auto at = std::find_if(last.begin(), last.end(), [&](const auto& l) { return SurveyScans::same(l.first, voltage); });
+        if (run.ms_level[s] != 1) survey[s] = at == last.end() ? -1 : at->second;
+        else if (at == last.end()) last.emplace_back(voltage, static_cast<int32_t>(s));
+        else at->second = static_cast<int32_t>(s);
     }
     return survey;
 }
@@ -121,7 +125,7 @@ inline double monoisotopic_mz(const Window& w, int64_t p, int charge, double tol
 // Share of the survey signal inside the isolation window that lies on the isotopes of each given precursor.
 inline void precursor_share_cpp(const SpectraRun& run, int64_t n, const int32_t* spec, const double* mono, const int32_t* charge,
                                 double tol_ppm, double default_half_width, float* out, [[maybe_unused]] int n_threads) {
-    const auto survey = unmix_detail::preceding_survey(run);
+    const auto survey = unmix_detail::adjacent_survey(run);
 #ifdef _OPENMP
     #pragma omp parallel for num_threads(std::max(1, n_threads)) schedule(static)
 #endif
@@ -148,7 +152,7 @@ inline Unmixed unmix_spectra(const SpectraRun& run, const MatchBatch& confident,
     const int64_t n = run.n_spectra;
     std::vector<int32_t> match_of(static_cast<size_t>(n), -1);
     for (int64_t i = 0; i < confident.n; ++i) match_of[static_cast<size_t>(confident.spec[i])] = static_cast<int32_t>(i);
-    const auto survey = unmix_detail::preceding_survey(run);
+    const auto survey = unmix_detail::adjacent_survey(run);
     Unmixed u;
     u.claimed.assign(run.mz.size(), 0);
     u.left.assign(static_cast<size_t>(n), 1.0f);
@@ -174,9 +178,9 @@ inline Unmixed unmix_spectra(const SpectraRun& run, const MatchBatch& confident,
                 // ammonia, and what is left of its precursor.
                 explained.clear();
                 spectrum_model::for_each_ion(p, [&](const spectrum_model::Ion& ion) {
-                    for (double delta : {0.0, MASS_C13_DIFF, 2.0 * MASS_C13_DIFF, -MASS_H2O, -MASS_NH3}) explained.push_back(tol.centre(ion.mz + delta / ion.charge));
+                    for (double delta : {0.0, MASS_C13_DIFF, 2.0 * MASS_C13_DIFF, -MASS_H2O, -MASS_NH3}) explained.push_back(tol.centre(ion.at + delta / ion.charge));
                 });
-                for (int k = 0; k < 4; ++k) explained.push_back(tol.centre(unmix_detail::isotope_mz(p.precursor_mz, k, p.charge)));
+                for (int k = 0; k < 4; ++k) explained.push_back(tol.centre(unmix_detail::isotope_mz(p.precursor_mz + p.moved / p.charge, k, p.charge)));
                 std::sort(explained.begin(), explained.end());
                 double all = 0.0, free = 0.0;
                 for (int64_t q = run.offsets[static_cast<size_t>(s)]; q < run.offsets[static_cast<size_t>(s) + 1]; ++q) {
@@ -207,7 +211,7 @@ inline Unmixed unmix_spectra(const SpectraRun& run, const MatchBatch& confident,
                     if (q >= 0) used[static_cast<size_t>(q)] = 1;
                 }
             };
-            if (named) use_envelope(p.precursor_mz * (1.0 + survey_shift_ppm * 1e-6), p.charge);
+            if (named) use_envelope((p.precursor_mz + p.moved / p.charge) * (1.0 + survey_shift_ppm * 1e-6), p.charge);
             auto& list = found[static_cast<size_t>(s)];
             for (int64_t q : order) {
                 if (used[static_cast<size_t>(q)] != 0) continue;
@@ -263,6 +267,7 @@ inline SpectraRun unclaimed_spectra(const SpectraRun& run, const std::vector<int
         r.iso_lower.push_back(run.iso_lower[s]);
         r.iso_upper.push_back(run.iso_upper[s]);
         r.precursor_charge.push_back(run.precursor_charge[s]);
+        if (!run.faims_cv.empty()) r.faims_cv.push_back(run.faims_cv[s]);
         int32_t orig_p = (s < run.parent_spec_idx.size()) ? run.parent_spec_idx[s] : -1;
         int32_t new_p = (orig_p >= 0 && static_cast<int64_t>(orig_p) < run.n_spectra) ? old_to_new[static_cast<size_t>(orig_p)] : -1;
         if (new_p == static_cast<int32_t>(r.n_spectra)) new_p = -1;

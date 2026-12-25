@@ -80,7 +80,7 @@ public:
         }
     };
     static inline uint64_t label_free_hash(const DigestDB& db, int32_t pf, int8_t charge, int8_t isotope) noexcept {
-        const auto& p = db.peptidoforms[static_cast<size_t>(pf)];
+        const auto& p = db.peptidoform(static_cast<size_t>(pf));
         const std::string_view sv = db.seq_view(p.seq_idx);
         uint64_t h = 14695981039346656037ULL;
         for (unsigned char c : sv) { h ^= c; h *= 1099511628211ULL; }
@@ -143,7 +143,7 @@ public:
     // Saves the full score where nothing can come of it: a query whose best candidate scores below the median of the
     // queries that a decoy wins. Targets and decoys are treated alike.
     void drop_below_typical_decoy(const DigestDB& db) {
-        const int64_t n_pf = static_cast<int64_t>(db.peptidoforms.size());
+        const int64_t n_pf = static_cast<int64_t>(db.forms.size());
         std::vector<float> decoys;
         for (int64_t q = 0; q < size(); ++q) {
             for (const Candidate* c = begin(q); c != end(q); ++c) {
@@ -151,7 +151,7 @@ public:
                     throw std::out_of_range("drop_below_typical_decoy: candidate peptidoform index outside database");
                 }
             }
-            if (!empty(q) && db.peptidoforms[static_cast<size_t>(begin(q)->peptidoform)].decoy_rank > 0) decoys.push_back(begin(q)->score);
+            if (!empty(q) && db.peptidoform(static_cast<size_t>(begin(q)->peptidoform)).decoy_rank > 0) decoys.push_back(begin(q)->score);
         }
         if (decoys.empty()) return;
         const auto middle = decoys.begin() + static_cast<std::ptrdiff_t>(decoys.size() / 2);
@@ -254,16 +254,26 @@ struct Tile {
         uint32_t highest = 0;
         shortest = 255; longest = 0;
         for (int64_t i = from; i < to; ++i) {
-            const PfFast& f = db.pf_fast[static_cast<size_t>(i)];
-            const char* seq = db.pf_seq_chars.data() + f.seq_off;
-            const int n = f.seq_len;
-            length[static_cast<size_t>(i - from)] = f.seq_len;
+            const auto& f = db.forms[static_cast<size_t>(i)];
+            const auto text = db.seq_view(db.sequence(f));
+            const char* seq = text.data();
+            const uint8_t size = static_cast<uint8_t>(std::min<size_t>(255, text.size()));
+            const int n = size;
+            const int n_mods = f.count();
+            length[static_cast<size_t>(i - from)] = size;
             shortest = std::min(shortest, n); longest = std::max(longest, n);
             if (n < 3) continue;
             const uint32_t id = static_cast<uint32_t>(i - from) << 2;
             const uint32_t total = fixed(db.sorted_masses[static_cast<size_t>(i)] + MASS_PROTON);
             highest = std::max(highest, total);
-            const bool losses = phospho_losses && f.n_phos_st > 0;
+            int phosphates = 0;
+            if (phospho_losses) {
+                for (int j = 0; j < n_mods; ++j) {
+                    const int p = f.mod_pos[j];
+                    if (mod_kind(f.mod_type[j]) == 2 && p >= 0 && p < n && (seq[p] == 'S' || seq[p] == 'T')) ++phosphates;
+                }
+            }
+            const bool losses = phosphates > 0;
             const size_t start = mz_.size();
             mz_.resize(start + static_cast<size_t>(losses ? 4 * n : 2 * n));
             of_.resize(mz_.size());
@@ -273,10 +283,10 @@ struct Tile {
             int phospho = 0;
             for (int k = 0; k + 1 < n; ++k) {
                 prefix += masses.residue[static_cast<unsigned char>(seq[k])];
-                for (int m = 0; m < f.n_mods; ++m) {
+                for (int m = 0; m < n_mods; ++m) {
                     if (f.mod_pos[m] != k) continue;
                     prefix += masses.modification[f.mod_type[m]];
-                    phospho += f.mod_type[m] == 2 && (seq[k] == 'S' || seq[k] == 'T');
+                    phospho += mod_kind(f.mod_type[m]) == 2 && (seq[k] == 'S' || seq[k] == 'T');
                 }
                 if (k >= 1) {
                     add(prefix + masses.proton, kB);
@@ -284,7 +294,7 @@ struct Tile {
                 }
                 if (k + 2 < n) {
                     add(total - prefix, kY);
-                    if (losses && f.n_phos_st > phospho) add(total - prefix - masses.phosphoric, kOther);
+                    if (losses && phosphates > phospho) add(total - prefix - masses.phosphoric, kOther);
                 }
             }
             add(fixed(db.aa_table[static_cast<unsigned char>(seq[n - 1])] + masses.last_residue), kOther);
@@ -621,7 +631,7 @@ inline RoughScores rough_search(const SpectraRun& run, const DigestDB& db, const
                                 for (size_t k = 0; k < n; ++k) {
                                     if (batch.rank[k] < bar) continue;
                                     const int32_t pf_id = static_cast<int32_t>(i + static_cast<int64_t>(k));
-                                    const int32_t s_id = db.peptidoforms[static_cast<size_t>(pf_id)].seq_idx;
+                                    const int32_t s_id = db.sequence(db.forms[static_cast<size_t>(pf_id)]);
                                     best.push_back({batch.rank[k], pf_id, s_id, RoughScores::label_free_hash(db, pf_id, w.charge, w.isotope), w.charge, w.isotope});
                                     if (best.size() < 2 * RoughScores::kBest) continue;
                                     RoughScores::keep_distinct_sequences(best);

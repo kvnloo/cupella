@@ -479,7 +479,7 @@ public:
 
     // False if the candidate explains too little to be reported.
     bool score(const RoughScores::Candidate& candidate, const DdaQuery& query, ScoredCandidate& out) {
-        const Peptidoform& pf = db_.peptidoforms[static_cast<size_t>(candidate.peptidoform)];
+        const Peptidoform& pf = db_.peptidoform(static_cast<size_t>(candidate.peptidoform));
         const std::string_view seq = db_.seq_view(pf.seq_idx);
         const size_t length = seq.size();
         if (length < 3 || length > static_cast<size_t>(kMostResidues)) return false;
@@ -520,7 +520,7 @@ public:
 
     // Background-subtracted signal of the a2 ion and of the losses of water and ammonia from b and y ions.
     double neutral_losses(int32_t pf_idx) {
-        const Peptidoform& pf = db_.peptidoforms[static_cast<size_t>(pf_idx)];
+        const Peptidoform& pf = db_.peptidoform(static_cast<size_t>(pf_idx));
         const std::string_view seq = db_.seq_view(pf.seq_idx);
         const size_t length = seq.size();
         set_masses(pf, seq);
@@ -556,7 +556,7 @@ public:
 
     // Median and median absolute deviation of the fragment mass errors, in ppm and Da.
     void mass_errors(PsmHit& h) {
-        const Peptidoform& pf = db_.peptidoforms[static_cast<size_t>(h.pf_idx)];
+        const Peptidoform& pf = db_.peptidoform(static_cast<size_t>(h.pf_idx));
         const std::string_view seq = db_.seq_view(pf.seq_idx);
         set_masses(pf, seq);
         errors_ppm_.clear(); errors_da_.clear();
@@ -615,7 +615,7 @@ private:
             for (uint8_t m = 0; m < pf.n_mods; ++m) {
                 if (pf.mod_pos[m] != static_cast<int8_t>(k)) continue;
                 mass += db_.var_mod_mass[pf.mod_type[m]];
-                phospho = static_cast<uint8_t>(phospho + (pf.mod_type[m] == 2 && (seq[k] == 'S' || seq[k] == 'T')));
+                phospho = static_cast<uint8_t>(phospho + (mod_kind(pf.mod_type[m]) == 2 && (seq[k] == 'S' || seq[k] == 'T')));
             }
             prefix_[k] = mass;
             phospho_[k] = phospho;
@@ -732,7 +732,7 @@ namespace detail {
 inline void report(const SpectraRun& run, const DigestDB& db, SpectrumScorer& scorer, const DdaQuery& query, const RoughScores::Total& all,
                    std::vector<ScoredCandidate>& scored, int top_k, std::vector<PsmHit>& out) {
     if (scored.empty()) return;
-    const auto form = [&](const ScoredCandidate& c) -> const Peptidoform& { return db.peptidoforms[static_cast<size_t>(c.pf_idx)]; };
+    const auto form = [&](const ScoredCandidate& c) -> Peptidoform { return db.peptidoform(static_cast<size_t>(c.pf_idx)); };
     // Ties are settled without reference to targets and decoys or to positions in the database.
     const auto better = [&](const ScoredCandidate& a, const ScoredCandidate& b) {
         if (a.comb != b.comb) return a.comb > b.comb;
@@ -786,16 +786,7 @@ inline void report(const SpectraRun& run, const DigestDB& db, SpectrumScorer& sc
 // does not depend on the number of threads or on how the queries are divided into calls.
 inline std::vector<PsmHit> full_search(const SpectraRun& run, const DigestDB& db, const SearchSettings& set, const DdaQueries& queries, const RoughScores& rough,
                                        int64_t first, int64_t last, int top_k, bool compute_ms1, [[maybe_unused]] int n_threads) {
-    std::vector<int32_t> ms1_indices;
-    std::vector<float> ms1_rts;
-    if (compute_ms1) {
-        for (int64_t i = 0; i < run.n_spectra; ++i) if (run.ms_level[static_cast<size_t>(i)] == 1) ms1_indices.push_back(static_cast<int32_t>(i));
-        std::stable_sort(ms1_indices.begin(), ms1_indices.end(), [&](int32_t a, int32_t b) {
-            const float x = run.rt_min[static_cast<size_t>(a)], y = run.rt_min[static_cast<size_t>(b)];
-            return std::isnan(x) != std::isnan(y) ? !std::isnan(x) : x < y;
-        });
-        for (int32_t s : ms1_indices) ms1_rts.push_back(run.rt_min[static_cast<size_t>(s)]);
-    }
+    const SurveyScans surveys(run);
     const DdaQuery* list = queries.list;
     std::vector<int64_t> spectrum;              // first query of every spectrum in the range
     for (int64_t q = first; q < last; ++q) if (q == first || list[q].spec_idx != list[q - 1].spec_idx) spectrum.push_back(q);
@@ -825,12 +816,8 @@ inline std::vector<PsmHit> full_search(const SpectraRun& run, const DigestDB& db
             for (int64_t q = begin; q < end; ++q) add_precursor_traces(list[q].precursor_mz, list[q].charge, set.phospho_losses, set.fragment, traces);
             if (!scorer.load(run, s, queries.claimed, traces)) continue;
             const float minute = run.rt_min[static_cast<size_t>(s)];
-            int32_t survey = -1;
-            if (!ms1_rts.empty()) {
-                const auto next = std::lower_bound(ms1_rts.begin(), ms1_rts.end(), minute);
-                survey = static_cast<int32_t>(next - ms1_rts.begin());
-                if (next == ms1_rts.end() || (next != ms1_rts.begin() && minute - *(next - 1) <= *next - minute)) --survey;
-            }
+            const SurveyScans::Lane* const lane = compute_ms1 ? surveys.of(run, static_cast<size_t>(s)) : nullptr;
+            const int32_t survey = lane != nullptr ? SurveyScans::nearest(*lane, minute) : -1;
             for (int64_t q = a; q < b; ++q) {
                 scored.clear();
                 for (const RoughScores::Candidate* c = rough.begin(q); c != rough.end(q); ++c) {
@@ -844,7 +831,7 @@ inline std::vector<PsmHit> full_search(const SpectraRun& run, const DigestDB& db
                     h.rt_min = minute;
                     if (survey < 0) continue;
                     const double mono = (h.calc_mass / static_cast<double>(h.charge) + MASS_PROTON) * (1.0 + set.precursor_shift_ppm * 1e-6);
-                    detail::integrate_ms1_xic(run, ms1_indices, ms1_rts, survey, minute, mono, h.charge, h.calc_mass, std::max(10.0, set.precursor_tol_ppm),
+                    detail::integrate_ms1_xic(run, lane->index, lane->minute, survey, minute, mono, h.charge, h.calc_mass, std::max(10.0, set.precursor_tol_ppm),
                                               h.ms1_iso_cos, h.ms1_ppm, h.ms1_log_int, h.ms1_apex_dt);
                 }
             }
@@ -890,7 +877,7 @@ inline void compute_dda_ms1_xic(
     double* out_log_int,
     double* out_apex_dt,
     int n_threads = 0,
-    int32_t* out_survey = nullptr,                          // the survey scan next to every spectrum
+    int32_t* out_survey = nullptr,                          // the survey scan next to every spectrum (its place in `SurveyScans`)
     std::array<int32_t, 2>* out_span = nullptr              // first and last survey scan of its elution peak; without one: {-1, -1}
 ) {
     for (int64_t i = 0; i < n_hits; ++i) {
@@ -900,30 +887,8 @@ inline void compute_dda_ms1_xic(
         out_apex_dt[i] = 0.0;
     }
     if (n_hits <= 0 || run.n_spectra <= 0) return;
-    std::vector<int32_t> ms1_indices;
-    std::vector<float> ms1_rts;
-    for (int64_t i = 0; i < run.n_spectra; ++i) {
-        if (run.ms_level[static_cast<size_t>(i)] == 1) {
-            ms1_indices.push_back(static_cast<int32_t>(i));
-            ms1_rts.push_back(run.rt_min[static_cast<size_t>(i)]);
-        }
-    }
-    if (ms1_indices.empty()) return;
-    if (ms1_rts.size() > 1) {
-        auto rt_less = [](float a, float b) noexcept {
-            const bool na = std::isnan(a), nb = std::isnan(b);
-            if (na != nb) return !na;
-            return a < b;
-        };
-        if (!std::is_sorted(ms1_rts.begin(), ms1_rts.end(), rt_less)) {
-            std::stable_sort(ms1_indices.begin(), ms1_indices.end(), [&](int32_t a, int32_t b) {
-                return rt_less(run.rt_min[static_cast<size_t>(a)], run.rt_min[static_cast<size_t>(b)]);
-            });
-            for (size_t i = 0; i < ms1_indices.size(); ++i) {
-                ms1_rts[i] = run.rt_min[static_cast<size_t>(ms1_indices[i])];
-            }
-        }
-    }
+    const SurveyScans surveys(run);
+    if (surveys.lanes.empty()) return;
     const double tol_use = std::max(10.0, pre_tol_ppm);
     const double sh = 1.0 + pre_shift_ppm * 1e-6;
 #ifdef _OPENMP
@@ -938,21 +903,21 @@ inline void compute_dda_ms1_xic(
         int32_t z = static_cast<int32_t>(charge[i]);
         if (z <= 0) continue;
         float rt_s = run.rt_min[static_cast<size_t>(sidx)];
-        auto it = std::lower_bound(ms1_rts.begin(), ms1_rts.end(), rt_s);
-        int32_t npos = 0;
-        if (it == ms1_rts.end()) npos = static_cast<int32_t>(ms1_rts.size() - 1);
-        else if (it != ms1_rts.begin()) {
-            size_t i1 = static_cast<size_t>(it - ms1_rts.begin());
-            npos = static_cast<int32_t>((rt_s - ms1_rts[i1 - 1] <= ms1_rts[i1] - rt_s) ? (i1 - 1) : i1);
-        }
+        const SurveyScans::Lane* const lane = surveys.of(run, static_cast<size_t>(sidx));
+        if (lane == nullptr) continue;
+        const int32_t npos = SurveyScans::nearest(*lane, rt_s);
         double mono_mz = ((neutral_mass[i] / static_cast<double>(z)) + MASS_PROTON) * sh;
         if (out_survey != nullptr) out_survey[i] = -1;
         if (out_span != nullptr) out_span[i] = {-1, -1};
+        std::array<int32_t, 2> span = {-1, -1};
         detail::integrate_ms1_xic(
-            run, ms1_indices, ms1_rts, npos, rt_s, mono_mz, z, neutral_mass[i], tol_use,
-            out_cos[i], out_ppm[i], out_log_int[i], out_apex_dt[i], out_span != nullptr ? out_span + i : nullptr
+            run, lane->index, lane->minute, npos, rt_s, mono_mz, z, neutral_mass[i], tol_use,
+            out_cos[i], out_ppm[i], out_log_int[i], out_apex_dt[i], out_span != nullptr ? &span : nullptr
         );
-        if (out_survey != nullptr && out_span != nullptr && out_span[i][0] >= 0) out_survey[i] = npos;
+        if (out_span != nullptr && span[0] >= 0) {
+            out_span[i] = {lane->before + span[0], lane->before + span[1]};
+            if (out_survey != nullptr) out_survey[i] = lane->before + npos;
+        }
     }
 }
 
