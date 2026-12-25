@@ -28,6 +28,12 @@
 #include <omp.h>
 #endif
 
+#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__) && !defined(__SANITIZE_ADDRESS__)
+#define CUPELLA_HGB_CLONES __attribute__((target_clones("default", "avx2"), noinline))
+#else
+#define CUPELLA_HGB_CLONES
+#endif
+
 namespace cupella {
 
 struct HgbModel {
@@ -209,6 +215,27 @@ inline void sync_team() noexcept {
 #endif
 }
 
+// Sorts floating-point numbers by their bits, eleven at a time.
+inline void sort_floats(std::vector<float>& v) {
+    constexpr int kBits = 11;
+    constexpr u32 kSize = 1U << kBits;
+    const size_t n = v.size();
+    std::vector<u32> a(n), b(n);
+    std::array<std::array<u32, kSize>, 3> count{};
+    for (size_t i = 0; i < n; ++i) {
+        const u32 x = std::bit_cast<u32>(v[i]), key = x ^ ((x >> 31) != 0 ? 0xFFFFFFFFU : 0x80000000U);
+        a[i] = key;
+        for (int p = 0; p < 3; ++p) ++count[static_cast<size_t>(p)][(key >> (p * kBits)) & (kSize - 1)];
+    }
+    for (int p = 0; p < 3; ++p) {
+        u32 at = 0;
+        for (u32& c : count[static_cast<size_t>(p)]) { const u32 m = c; c = at; at += m; }
+        for (const u32 key : a) b[count[static_cast<size_t>(p)][(key >> (p * kBits)) & (kSize - 1)]++] = key;
+        a.swap(b);
+    }
+    for (size_t i = 0; i < n; ++i) v[i] = std::bit_cast<float>(a[i] ^ ((a[i] >> 31) != 0 ? 0x80000000U : 0xFFFFFFFFU));
+}
+
 struct BinnedData {
     int n = 0;
     int d = 0;
@@ -304,7 +331,7 @@ inline BinnedData bin_indexed_f32(
         double* tp = th_pad.data() + static_cast<size_t>(c) * 256;
         int n_th = 0;
         if (vals.size() >= 2) {
-            std::sort(vals.begin(), vals.end());
+            sort_floats(vals);
             std::vector<double> uniq;
             uniq.reserve(257);
             uniq.push_back(static_cast<double>(vals[0]));

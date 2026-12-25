@@ -240,6 +240,13 @@ inline Unmixed unmix_spectra(const SpectraRun& run, const MatchBatch& confident,
 inline SpectraRun unclaimed_spectra(const SpectraRun& run, const std::vector<int32_t>& spec, const uint8_t* claimed) {
     SpectraRun r;
     r.offsets.push_back(0);
+    std::vector<int32_t> old_to_new(static_cast<size_t>(run.n_spectra), -1);
+    for (size_t k = 0; k < spec.size(); ++k) {
+        int32_t oi = spec[k];
+        if (oi >= 0 && static_cast<int64_t>(oi) < run.n_spectra && old_to_new[static_cast<size_t>(oi)] < 0) {
+            old_to_new[static_cast<size_t>(oi)] = static_cast<int32_t>(k);
+        }
+    }
     for (int32_t i : spec) {
         const size_t s = static_cast<size_t>(i);
         for (int64_t p = run.offsets[s]; p < run.offsets[s + 1]; ++p) {
@@ -256,7 +263,10 @@ inline SpectraRun unclaimed_spectra(const SpectraRun& run, const std::vector<int
         r.iso_lower.push_back(run.iso_lower[s]);
         r.iso_upper.push_back(run.iso_upper[s]);
         r.precursor_charge.push_back(run.precursor_charge[s]);
-        r.parent_spec_idx.push_back(s < run.parent_spec_idx.size() ? run.parent_spec_idx[s] : -1);
+        int32_t orig_p = (s < run.parent_spec_idx.size()) ? run.parent_spec_idx[s] : -1;
+        int32_t new_p = (orig_p >= 0 && static_cast<int64_t>(orig_p) < run.n_spectra) ? old_to_new[static_cast<size_t>(orig_p)] : -1;
+        if (new_p == static_cast<int32_t>(r.n_spectra)) new_p = -1;
+        r.parent_spec_idx.push_back(new_p);
         ++r.n_spectra;
     }
     return r;

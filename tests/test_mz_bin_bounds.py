@@ -119,10 +119,7 @@ def test_dda_and_ptm_no_ub_on_huge_mz(tmp_path: Path) -> None:
     assert float(np.max(hits["hyperscore"])) > 0.0
     assert int(np.max(hits["n_b"] + hits["n_y"])) > 0
 
-    iso = ext.score_ptm_isomers(run, 0, seq, [3, 4], 1, 79.966331, True, 2, 20.0, 0.0, 0.0, 0.0, True, [], [])
-    assert len(iso) == 2
-    assert all(r["n_det_total"] > 0 and np.isfinite(r["ll_total"]) for r in iso)
-    fm = ext.PtmFragModel()
-    iso_b = ext.score_ptm_isomers_bayes(run, 0, seq, [3, 4], 1, 79.966331, True, 2, 20.0, 0.0, 0.0, 0.0, True, [], [], fm)
-    assert len(iso_b) == 2
-    assert all(r["n_det_total"] > 0 and np.isfinite(r["ll_total"]) for r in iso_b)
+    from test_sites import place
+    r = place(run, 0, seq, 2)
+    assert r["sites"].tolist() == [[3], [4], [9]] and (r["own"] > 0).all()
+    assert np.isfinite(r["score"]).all() and abs(float(r["prob"].sum()) - 1.0) < 1e-12

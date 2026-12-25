@@ -529,7 +529,11 @@ def build_anndata(
     X_cnt = prot_counts.reindex(index=prots, columns=runs).fillna(0).T.to_numpy(dtype=np.int32)
     X_det = np.isfinite(X_log2).astype(np.uint8)
     # Map TMT channel columns (e.g. 'run__126' or single-run '126') back to their parent run metadata
-    # so reindex never replaces boolean/numeric metadata columns with all-NaN object columns.
+    # strictly for recognized TMT channel labels so unknown run columns are never misattributed.
+    _tmt_channel_names = frozenset({
+        "126", "127N", "127C", "128N", "128C", "129N", "129C", "130N", "130C",
+        "131", "131N", "131C", "132N", "132C", "133N", "133C", "134N", "134C", "135N",
+    })
     if len(runs) > 0 and len(run_obs) > 0 and not all(r in run_obs.index for r in runs):
         src_runs: list[str] = []
         tmt_chs: list[str] = []
@@ -541,12 +545,16 @@ def build_anndata(
             if rs in idx_set:
                 src_runs.append(rs)
                 tmt_chs.append("")
-            elif "__" in rs and rs.rsplit("__", 1)[0] in idx_set:
+            elif "__" in rs:
                 base_r, ch_r = rs.rsplit("__", 1)
-                src_runs.append(base_r)
-                tmt_chs.append(ch_r)
-                mapped_any = True
-            elif single_rid is not None:
+                if base_r in idx_set and ch_r in _tmt_channel_names:
+                    src_runs.append(base_r)
+                    tmt_chs.append(ch_r)
+                    mapped_any = True
+                else:
+                    src_runs.append(rs)
+                    tmt_chs.append("")
+            elif single_rid is not None and rs in _tmt_channel_names:
                 src_runs.append(single_rid)
                 tmt_chs.append(rs)
                 mapped_any = True

@@ -410,6 +410,9 @@ def test_run_level_protein_confidence_needs_evidence_of_the_run() -> None:
         pep_proteins = np.repeat(np.arange(n_prot, dtype=np.int32), per)
         protein_names = [f"P{i:03d}" for i in range(n_prot)]
 
+        def target_il_map(self, peptides: np.ndarray) -> None:
+            return None
+
     def rows(run: int, peptides: np.ndarray, rank: np.ndarray, score: np.ndarray) -> pd.DataFrame:
         return pd.DataFrame({"run_idx": run, "pair_id": peptides, "orig_pep_id": peptides, "decoy_rank": rank, "is_target": rank == 0, "score": score})
 

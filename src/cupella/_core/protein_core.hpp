@@ -10,6 +10,7 @@
 #include <queue>
 #include <stdexcept>
 #include <unordered_map>
+#include <string>
 #include <vector>
 #ifdef _OPENMP
 #include <omp.h>
@@ -34,6 +35,66 @@ struct ProteinGroups {
     std::vector<int32_t> group_of;          // per peptide; -1: not observed
     inline int32_t size() const noexcept { return static_cast<int32_t>(offset.size()) - 1; }
 };
+
+// Peptides one residue apart. An observed peptide that differs in one residue from a likelier one with a higher score is
+// explained as well by an unsearched modification of that one, and then also counts for its proteins.
+// `sequence[i]` belongs to peptide observed[i]; an empty one takes no part. Returns the sorted proteins of every observed
+// peptide that gains any, and an empty list for the others.
+inline std::vector<std::vector<int32_t>> proteins_of_neighbours(const PeptideProteinMap& map, const std::vector<int32_t>& observed, const std::vector<std::string>& sequence,
+                                                                const double* best_score, [[maybe_unused]] int n_threads) {
+    // Hash of a sequence without one place; equal hashes are only candidates, the residues decide.
+    constexpr uint64_t kBase = 0x100000001B3ULL;
+    const auto each_place = [](const std::string& s, const auto& visit) {
+        uint64_t whole = s.size(), power = kBase;
+        for (unsigned char c : s) { whole += c * power; power *= kBase; }
+        power = kBase;
+        for (size_t i = 0; i < s.size(); ++i, power *= kBase) {
+            uint64_t h = whole - static_cast<unsigned char>(s[i]) * power + 256 * power;
+            h = (h ^ (h >> 31)) * 0x9E3779B97F4A7C15ULL;
+            visit(h ^ (h >> 29), i);
+        }
+    };
+    struct Entry { uint64_t hash; int32_t row; };
+    size_t n_entries = 0;
+    const auto likely = [&](size_t r) { return !(map.weight[observed[r]] < 0.5); };
+    for (size_t r = 0; r < observed.size(); ++r) if (likely(r)) n_entries += sequence[r].size();
+    size_t slots = 16;
+    while (slots < 2 * n_entries) slots *= 2;
+    std::vector<Entry> table(slots, Entry{0, -1});
+    for (size_t r = 0; r < observed.size(); ++r) {
+        if (!likely(r)) continue;
+        each_place(sequence[r], [&](uint64_t hash, size_t) {
+            size_t at = static_cast<size_t>(hash) & (slots - 1);
+            while (table[at].row >= 0) at = (at + 1) & (slots - 1);
+            table[at] = {hash, static_cast<int32_t>(r)};
+        });
+    }
+    std::vector<std::vector<int32_t>> out(observed.size());
+#ifdef _OPENMP
+    #pragma omp parallel for num_threads(std::max(1, n_threads)) schedule(dynamic, 1024)
+#endif
+    for (int64_t q = 0; q < static_cast<int64_t>(observed.size()); ++q) {
+        const size_t r = static_cast<size_t>(q);
+        const std::string& s = sequence[r];
+        const int64_t own = map.offset[observed[r]], own_end = map.offset[observed[r] + 1];
+        std::vector<int32_t>& all = out[r];
+        each_place(s, [&](uint64_t hash, size_t i) {
+            for (size_t at = static_cast<size_t>(hash) & (slots - 1); table[at].row >= 0; at = (at + 1) & (slots - 1)) {
+                const size_t o = static_cast<size_t>(table[at].row);
+                if (table[at].hash != hash || o == r || !(best_score[observed[o]] > best_score[observed[r]])) continue;
+                const std::string& t = sequence[o];
+                if (t.size() != s.size() || t.compare(0, i, s, 0, i) != 0 || t.compare(i + 1, std::string::npos, s, i + 1, std::string::npos) != 0) continue;
+                all.insert(all.end(), map.protein + map.offset[observed[o]], map.protein + map.offset[observed[o] + 1]);
+            }
+        });
+        if (all.empty()) continue;
+        all.insert(all.end(), map.protein + own, map.protein + own_end);
+        std::sort(all.begin(), all.end());
+        all.erase(std::unique(all.begin(), all.end()), all.end());
+        if (static_cast<int64_t>(all.size()) <= own_end - own) all.clear();
+    }
+    return out;
+}
 
 namespace protein_detail {
 

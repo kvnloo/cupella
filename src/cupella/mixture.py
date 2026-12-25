@@ -96,29 +96,36 @@ def model_folds(cv_gid: np.ndarray) -> np.ndarray:
     return (_mix64(cv_gid, 0xA24BAED4963EE407) >> np.uint64(63)).astype(np.int32)
 
 
-def fit_spectrum_models(
-    run: Any, df: pd.DataFrame, score: np.ndarray, hit: np.ndarray, cv_gid: np.ndarray,
-    mod_mass: np.ndarray, masses: Any, tol: Any, n_threads: int,
+def fit_models(
+    run: Any, matches: Any, charge: np.ndarray, score: np.ndarray, hit: np.ndarray, cv_gid: np.ndarray, masses: Any, tol: Any, n_threads: int, open_sites: bool = False,
 ) -> tuple[Any, np.ndarray]:
     """Two spectrum models, each trained on the confident matches of the other half of the peptide families.
 
     One spectrum per peptide family and charge, the best-scoring one, so abundant peptides do not dominate.
-    An eighth of the families chooses the number of trees. Returns the models and the fold of every match."""
+    An eighth of the families chooses the number of trees. `open_sites`: the residues given for the phosphates are not to be
+    trusted; only fragments that are the same for every placement teach. Returns the models and the fold of every match."""
     fold = model_folds(cv_gid)
     held = (_mix64(cv_gid, 0x5BD1E9955BD1E995) >> np.uint64(61)) == 0
     use = np.flatnonzero(hit)
     if use.size:
         with np.errstate(over="ignore"):
-            family = np.asarray(cv_gid, dtype=np.uint64) ^ (df["charge"].to_numpy(dtype=np.uint64) * np.uint64(0x9E3779B97F4A7C15))
+            family = np.asarray(cv_gid, dtype=np.uint64) ^ (charge.astype(np.uint64) * np.uint64(0x9E3779B97F4A7C15))
         use = use[np.lexsort((-score[use], family[use]))]
         use = use[np.concatenate(([True], family[use][1:] != family[use][:-1]))]
         if use.size > _MAX_TRAINING_SPECTRA:
             lot = _mix64(family[use], 0xD6E8FEB86659FD93)
             use = use[lot <= np.partition(lot, _MAX_TRAINING_SPECTRA - 1)[_MAX_TRAINING_SPECTRA - 1]]
-    train = np.zeros(len(df), dtype=np.uint8)
+    train = np.zeros(charge.size, dtype=np.uint8)
     train[use] = 1
-    models = ext.fit_spectrum_models(run, match_table(df, mod_mass), train, held.astype(np.uint8), fold, 2, masses, tol, n_threads)
-    return models, fold
+    return ext.fit_spectrum_models(run, matches, train, held.astype(np.uint8), fold, 2, masses, tol, n_threads, open_sites), fold
+
+
+def fit_spectrum_models(
+    run: Any, df: pd.DataFrame, score: np.ndarray, hit: np.ndarray, cv_gid: np.ndarray,
+    mod_mass: np.ndarray, masses: Any, tol: Any, n_threads: int,
+) -> tuple[Any, np.ndarray]:
+    """`fit_models` for matches in the columns of `df`."""
+    return fit_models(run, match_table(df, mod_mass), df["charge"].to_numpy(), score, hit, cv_gid, masses, tol, n_threads)
 
 
 def drop_repeats(further: pd.DataFrame, ordinary: pd.DataFrame) -> np.ndarray:

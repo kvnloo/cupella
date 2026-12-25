@@ -166,22 +166,34 @@ inline const uint8_t* b64_table() {
 
 inline void base64_decode(std::string_view src, std::vector<uint8_t>& out) {
     const uint8_t* tbl = b64_table();
-    out.clear();
-    out.reserve((src.size() * 3) / 4 + 4);
+    out.resize((src.size() / 4) * 3 + 4);
+    const unsigned char* in = reinterpret_cast<const unsigned char*>(src.data());
+    size_t at = 0, n = 0;
+    // Whole groups of four digits; the first other character ends this part.
+    for (; at + 4 <= src.size(); at += 4, n += 3) {
+        const uint32_t a = tbl[in[at]], b = tbl[in[at + 1]], c = tbl[in[at + 2]], d = tbl[in[at + 3]];
+        if ((a | b | c | d) > 63U) break;
+        const uint32_t v = a << 18 | b << 12 | c << 6 | d;
+        out[n] = static_cast<uint8_t>(v >> 16);
+        out[n + 1] = static_cast<uint8_t>(v >> 8);
+        out[n + 2] = static_cast<uint8_t>(v);
+    }
     uint32_t val = 0;
     int valb = -8;
-    for (unsigned char c : src) {
+    for (; at < src.size(); ++at) {
+        const unsigned char c = in[at];
         if (c == '=') break;
         if (c <= ' ') continue;
-        uint8_t d = tbl[c];
+        const uint8_t d = tbl[c];
         if (d == 0xFF) throw std::runtime_error("Invalid base64 character in mzML binary block");
         val = (val << 6) | d;
         valb += 6;
         if (valb >= 0) {
-            out.push_back(static_cast<uint8_t>((val >> valb) & 0xFF));
+            out[n++] = static_cast<uint8_t>((val >> valb) & 0xFF);
             valb -= 8;
         }
     }
+    out.resize(n);
 }
 
 inline void zlib_inflate(const std::vector<uint8_t>& in, std::vector<uint8_t>& out, size_t hint) {
@@ -207,16 +219,20 @@ inline void zlib_inflate(const std::vector<uint8_t>& in, std::vector<uint8_t>& o
 
 inline std::string_view find_attr(std::string_view tag, std::string_view key) {
     std::string needle;
-    needle.reserve(key.size() + 2);
+    needle.reserve(key.size() + 1);
     needle.append(key);
-    needle.append("=\"");
+    needle.push_back('=');
     size_t pos = tag.find(needle);
     while (pos != std::string_view::npos) {
         if (pos == 0 || std::isspace(static_cast<unsigned char>(tag[pos - 1]))) {
-            size_t start = pos + needle.size();
-            size_t end = tag.find('"', start);
-            if (end != std::string_view::npos) return tag.substr(start, end - start);
-            return {};
+            size_t qpos = pos + needle.size();
+            if (qpos < tag.size() && (tag[qpos] == '"' || tag[qpos] == '\'')) {
+                char quote = tag[qpos];
+                size_t start = qpos + 1;
+                size_t end = tag.find(quote, start);
+                if (end != std::string_view::npos) return tag.substr(start, end - start);
+                return {};
+            }
         }
         pos = tag.find(needle, pos + 1);
     }
@@ -354,7 +370,7 @@ inline void parse_one_spectrum(
             is_zlib = false;
         } else if (tag == "/binaryDataArray") {
             in_binary_array = false;
-        } else if (tag.rfind("precursor", 0) == 0 && tag.size() > 9 && (tag[9] == ' ' || tag[9] == '\t')) {
+        } else if (tag.rfind("precursor", 0) == 0 && tag.size() > 9 && std::isspace(static_cast<unsigned char>(tag[9]))) {
             auto sref = find_attr(tag, "spectrumRef");
             if (!sref.empty()) out.precursor_refs.emplace_back(sref.data(), sref.size());
         } else if (tag.rfind("selectedIon", 0) == 0 && (tag.size() == 11 || tag[11] == ' ')) {
@@ -501,7 +517,7 @@ inline SpectraRun read_mzml(const std::string& path, int n_threads = 0) {
         std::vector<uint8_t> b64buf;
         std::vector<uint8_t> zbuf;
 #ifdef _OPENMP
-        #pragma omp for schedule(static)
+        #pragma omp for schedule(dynamic, 16)
 #endif
         for (int64_t i = 0; i < n; ++i) {
             bool skip = false;
@@ -558,6 +574,9 @@ inline SpectraRun read_mzml(const std::string& path, int n_threads = 0) {
     run.mz.resize(static_cast<size_t>(total_peaks));
     run.intensity.resize(static_cast<size_t>(total_peaks));
 
+#ifdef _OPENMP
+    #pragma omp parallel for num_threads(nt) schedule(static)
+#endif
     for (int64_t i = 0; i < n; ++i) {
         const auto& r = raw[static_cast<size_t>(i)];
         size_t off = static_cast<size_t>(run.offsets[static_cast<size_t>(i)]);

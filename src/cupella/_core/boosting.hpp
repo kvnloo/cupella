@@ -20,6 +20,16 @@
 
 namespace cupella {
 
+// Sends the rows of a node to its children: right where the rank lies above the cut and is not above `highest`.
+CUPELLA_HGB_CLONES inline void split_rows(const uint8_t* __restrict rank, const uint8_t* __restrict own, uint8_t cut, uint8_t highest, int n,
+                                          uint8_t* __restrict left, uint8_t* __restrict right) noexcept {
+    for (int i = 0; i < n; ++i) {
+        const uint8_t above = static_cast<uint8_t>(((rank[i] > cut) & (rank[i] <= highest)) ? 0xFF : 0);
+        right[i] = static_cast<uint8_t>(own[i] & above);
+        left[i] = static_cast<uint8_t>(own[i] & static_cast<uint8_t>(~above));
+    }
+}
+
 // Evaluates a range of trees on short blocks of rows. A value is replaced by the number of split thresholds
 // below it, nodes become byte masks over the block, and leaf values are added in tree order, so the sum equals
 // the pointer walk bit for bit.
@@ -108,11 +118,7 @@ public:
                 uint8_t* l = s.mask.data() + static_cast<size_t>(v.left) * kBlock;
                 uint8_t* r = s.mask.data() + static_cast<size_t>(v.right) * kBlock;
                 const uint8_t highest = v.missing_left != 0 ? kMissing - 1 : kMissing;
-                for (int i = 0; i < n; ++i) {
-                    const uint8_t above = static_cast<uint8_t>(((rank[i] > v.cut) & (rank[i] <= highest)) ? 0xFF : 0);
-                    r[i] = static_cast<uint8_t>(own[i] & above);
-                    l[i] = static_cast<uint8_t>(own[i] & static_cast<uint8_t>(~above));
-                }
+                split_rows(rank, own, v.cut, highest, n, l, r);
             }
             for (int i = 0; i < n; ++i) out[i] += value[leaf[static_cast<size_t>(i)]];
         }

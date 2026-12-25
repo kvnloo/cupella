@@ -162,14 +162,6 @@ def ref_nnls(A: np.ndarray, b: np.ndarray) -> np.ndarray:
     return x
 
 
-def ref_ptm_posteriors(ll: Sequence[float], beta: float = 1.0) -> list[float]:
-    xs = [beta * float(v) for v in ll]
-    mx = max(xs)
-    es = [math.exp(v - mx) for v in xs]
-    s = sum(es)
-    return [v / s for v in es]
-
-
 def ref_entrapment_fdp(n_target: int, n_entrap: int, r_ratio: float) -> tuple[float, float]:
     """Wen et al. (Nature Methods 2025) combined and lower-bound entrapment FDP."""
     denom = max(1, n_target + n_entrap)

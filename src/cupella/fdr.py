@@ -461,6 +461,15 @@ def _decoy_share(score: np.ndarray, is_target: np.ndarray, m: int, n_bins: int =
     return x, np.clip(fit.x, 0.0, m / (m + 1.0))
 
 
+def match_error(score: np.ndarray, is_target: np.ndarray, m: int) -> np.ndarray:
+    """Probability that a target of this score is false, for every score: the decoys there are `m` for every false target."""
+    curve = _decoy_share(score, is_target, m) if score.size else None
+    if curve is None:
+        return np.zeros(score.size)
+    decoys = np.interp(score, *curve)
+    return np.clip(decoys / np.maximum(1e-12, 1.0 - decoys) / m, 0.0, 1.0)
+
+
 def _enough_to_calibrate(is_target: np.ndarray) -> bool:
     return int(is_target.sum()) >= 20 and int((~is_target).sum()) >= 20
 
@@ -622,46 +631,9 @@ def infer_protein_groups(
     if pep_il_seqs:
         best_sc = np.full(n_pep, -np.inf, dtype=np.float64)
         np.maximum.at(best_sc, op, sc)
-        wild: dict[str, list[int]] = {}
-        for x in seen.tolist():
-            if weight[x] < 0.5:
-                continue
-            sq = pep_il_seqs.get(x)
-            if not sq:
-                continue
-            for i in range(len(sq)):
-                wild.setdefault(sq[:i] + "*" + sq[i + 1 :], []).append(x)
-        if wild:
-            expanded: dict[int, np.ndarray] = {}
-            for x in seen.tolist():
-                sq = pep_il_seqs.get(x)
-                if not sq:
-                    continue
-                extra: list[np.ndarray] = []
-                for i in range(len(sq)):
-                    for y in wild.get(sq[:i] + "*" + sq[i + 1 :], ()):
-                        if y != x and best_sc[y] > best_sc[x]:
-                            extra.append(pep_prot_ids[int(pep_prot_offsets[y]) : int(pep_prot_offsets[y + 1])])
-                if extra:
-                    base_slice = pep_prot_ids[int(pep_prot_offsets[x]) : int(pep_prot_offsets[x + 1])]
-                    u_arr = np.unique(np.concatenate([base_slice, *extra])).astype(np.int32, copy=False)
-                    if u_arr.size > base_slice.size:
-                        expanded[x] = u_arr
-            if expanded:
-                lens = np.diff(pep_prot_offsets).copy()
-                chunks: list[np.ndarray] = []
-                for x in range(n_pep):
-                    arr = expanded.get(x)
-                    if arr is not None:
-                        lens[x] = arr.size
-                        chunks.append(arr)
-                    else:
-                        s0, s1 = int(pep_prot_offsets[x]), int(pep_prot_offsets[x + 1])
-                        if s1 > s0:
-                            chunks.append(pep_prot_ids[s0:s1])
-                use_off = np.zeros(n_pep + 1, dtype=np.int64)
-                np.cumsum(lens, out=use_off[1:])
-                use_ids = np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.int32)
+        use_off, use_ids = ext.share_with_neighbours(
+            pep_prot_offsets, pep_prot_ids, weight, best_sc, seen.astype(np.int32), [pep_il_seqs.get(x) or "" for x in seen.tolist()], n_threads,
+        )
     group_of, member, offset = ext.infer_protein_groups(use_off, use_ids, weight, name_hash, name_rank, seen.astype(np.int32))
     n_groups = offset.size - 1
 

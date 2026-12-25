@@ -8,7 +8,6 @@ import numpy as np
 import pytest
 
 from cupella.calibration import calibrate_dda_mass
-from cupella.ptm import calibrate_inverse_temperature_from_pala, estimate_godambe_beta_prior
 
 
 def _make_synthetic_pass1(
@@ -90,73 +89,6 @@ def test_pre_tol_null_and_degenerate_inputs_safe() -> None:
     }
     cal = calibrate_dda_mass(p_null, True, 0.01)
     assert math.isfinite(cal.pre_tol_ppm) and cal.pre_tol_ppm > 0.0
-
-
-def _make_godambe_records(redundancy: int, n_psm: int = 40, n_cuts: int = 8) -> list[dict]:
-    rng = np.random.default_rng(123)
-    recs = []
-    for _ in range(n_psm):
-        cuts = []
-        for _ in range(n_cuts):
-            if redundancy == 1:
-                # Independent channels
-                v0 = float(rng.random() < 0.5)
-                v1 = float(rng.random() < 0.5)
-                v2 = float(rng.random() < 0.5)
-                cuts.append([(0, v0), (1, v1), (2, v2)])
-            elif redundancy == 2:
-                # Two perfectly correlated complementary channels
-                v = float(rng.random() < 0.5)
-                cuts.append([(0, v), (2, v)])
-            else:
-                # Three perfectly correlated channels
-                v = float(rng.random() < 0.5)
-                cuts.append([(0, v), (1, v), (2, v)])
-        recs.append({
-            "_godambe_cuts": cuts,
-            "_godambe_pbg": 0.01,
-            "is_ala_isomer": [False, True],
-            "ll": np.array([6.0, 1.0], dtype=np.float64),
-        })
-    return recs
-
-
-def test_godambe_beta_prior_tracks_ion_redundancy_and_order_invariance() -> None:
-    rec_indep = _make_godambe_records(redundancy=1)
-    rec_pair = _make_godambe_records(redundancy=2)
-    rec_trip = _make_godambe_records(redundancy=3)
-
-    b1, sd1 = estimate_godambe_beta_prior(rec_indep)
-    b2, sd2 = estimate_godambe_beta_prior(rec_pair)
-    b3, sd3 = estimate_godambe_beta_prior(rec_trip)
-
-    assert b1 > 0.85
-    assert abs(b2 - 0.5) < 0.05
-    assert abs(b3 - 1.0 / 3.0) < 0.05
-    assert b1 > b2 > b3
-    assert all(math.isfinite(x) and x >= 0.15 for x in (sd1, sd2, sd3))
-
-    # Order invariance
-    b2_rev, sd2_rev = estimate_godambe_beta_prior(list(reversed(rec_pair)))
-    assert b2_rev == pytest.approx(b2, rel=0.0, abs=1e-12)
-    assert sd2_rev == pytest.approx(sd2, rel=0.0, abs=1e-12)
-
-    beta_fwd = calibrate_inverse_temperature_from_pala(rec_pair)
-    beta_rev = calibrate_inverse_temperature_from_pala(list(reversed(rec_pair)))
-    assert beta_fwd == pytest.approx(beta_rev, rel=0.0, abs=1e-12)
-    assert 0.02 <= beta_fwd <= 1.0
-
-
-def test_godambe_beta_prior_fallback_on_small_records() -> None:
-    # Fewer than 10 records without _godambe_cuts falls back cleanly and remains finite
-    small = [
-        {"is_ala_isomer": [False, True], "ll": np.array([5.0, 2.0], dtype=np.float64)},
-        {"is_ala_isomer": [False, True], "ll": np.array([4.0, 4.0], dtype=np.float64)},
-    ]
-    b0, sd0 = estimate_godambe_beta_prior(small)
-    assert b0 == 0.5 and sd0 == 0.6
-    beta = calibrate_inverse_temperature_from_pala(small)
-    assert math.isfinite(beta) and 0.02 <= beta <= 1.0
 
 
 def test_dia_hgb_early_stopping_adaptive_and_thread_deterministic() -> None:

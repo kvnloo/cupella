@@ -144,7 +144,7 @@ inline double compute_neutral_mass(
 }
 
 // Compute analytical hydrophobicity iRT proxy (Kyte-Doolittle + length + basicity, dimensionless)
-inline double analytical_irt(const std::string& seq) {
+inline double analytical_irt(std::string_view seq) {
     // SSRCalc-like retention coefficients (Krokhin 2006 / retention scale for RP-C18)
     static const std::array<double, 128> rc = []() {
         std::array<double, 128> t{};
@@ -992,14 +992,9 @@ inline DigestDB build_digest_db(
         std::vector<size_t> tl_bcnt(static_cast<size_t>(nt) * N_MB, 0);
         const size_t chunk = (cur_pf + static_cast<size_t>(nt) - 1) / static_cast<size_t>(nt);
 #ifdef _OPENMP
-        #pragma omp parallel num_threads(nt)
+        #pragma omp parallel for num_threads(nt) schedule(static)
 #endif
-        {
-#ifdef _OPENMP
-            int tid = omp_get_thread_num();
-#else
-            int tid = 0;
-#endif
+        for (int tid = 0; tid < nt; ++tid) {
             size_t lo = static_cast<size_t>(tid) * chunk;
             size_t hi = std::min(cur_pf, lo + chunk);
             size_t* cnt = tl_bcnt.data() + static_cast<size_t>(tid) * N_MB;
@@ -1018,14 +1013,9 @@ inline DigestDB build_digest_db(
         boff[N_MB] = run_off;
         std::vector<Peptidoform> sorted_pf(cur_pf);
 #ifdef _OPENMP
-        #pragma omp parallel num_threads(nt)
+        #pragma omp parallel for num_threads(nt) schedule(static)
 #endif
-        {
-#ifdef _OPENMP
-            int tid = omp_get_thread_num();
-#else
-            int tid = 0;
-#endif
+        for (int tid = 0; tid < nt; ++tid) {
             size_t lo = static_cast<size_t>(tid) * chunk;
             size_t hi = std::min(cur_pf, lo + chunk);
             size_t* pos = tl_bpos.data() + static_cast<size_t>(tid) * N_MB;

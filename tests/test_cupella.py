@@ -52,7 +52,7 @@ def _write_synthetic_mgf(path: Path, n_spec: int, seed: int = 1, plant_seq: str 
 
 
 def test_version_and_api_contract() -> None:
-    assert cupella.__version__ == "0.8.1"
+    assert cupella.__version__ == "0.9.0"
     params = set(inspect.signature(cupella.search).parameters.keys())
     assert params == {"spectra", "fasta", "library", "modifications", "enzyme", "design", "fdr", "flr", "threads"}
 
@@ -100,17 +100,11 @@ def test_twin_multi_knockoff_with_ties_and_global_null() -> None:
     assert int((ist0 & (q0 <= 0.01)).sum()) == 0
 
 
-def test_twin_laplace_bayes_pg_and_ptm_posteriors() -> None:
+def test_twin_laplace_bayes_pg() -> None:
     bfs = [1.0, 15.0, 0.2, 200.0]
     lb = twin.ref_laplace_bayes_pg(bfs, k_razor=6)
     assert math.isfinite(lb) and lb > 0.0
     assert twin.ref_laplace_bayes_pg([0.1, 0.1], k_razor=2) < 0.0
-
-    ll = np.array([10.0, 25.0, 10.0], dtype=np.float64)
-    post, sp = ptm.isomer_posteriors(ll, [[1], [4], [7]], beta=0.5)
-    ref = twin.ref_ptm_posteriors(ll, beta=0.5)
-    assert np.max(np.abs(post - np.asarray(ref))) < 1e-14
-    assert abs(sum(sp.values()) - 1.0) < 1e-14
 
 
 def test_maxlfq_exact_fold_change_and_missingness() -> None:
@@ -672,12 +666,13 @@ def test_flr_argument_sets_passes_flr() -> None:
     for i, dll in enumerate([20.0, 12.0, 2.5, 0.5, 0.1]):
         recs.append({
             "row": {"run_id": "r1", "scan_num": i + 1, "sequence": "ASATAGK", "is_target": True, "spectrum_q": 0.0},
-            "isomer_sites": [[1], [3]],
-            "ll": np.array([dll, 0.0], dtype=np.float64),
-            "scores": [{"n_det_matched": 2, "n_det_total": 4}, {"n_det_matched": 0, "n_det_total": 4}],
+            "sites": np.array([[1], [3]]),
+            "score": np.array([dll, 0.0]),
+            "prob": np.array([1.0, math.exp(-dll)]) / (1.0 + math.exp(-dll)),
+            "own_seen": np.array([2, 0]), "own": np.array([4, 4]),
         })
-    r_tight, _ = ptm.finalize_phospho_localization(recs, fdr=0.01, flr=0.01)
-    r_loose, _ = ptm.finalize_phospho_localization(recs, fdr=0.01, flr=0.50)
+    r_tight = ptm.finalize_phospho_localization(recs, fdr=0.01, flr=0.01)
+    r_loose = ptm.finalize_phospho_localization(recs, fdr=0.01, flr=0.50)
     assert sum(1 for x in r_loose if x["passes_flr"]) > sum(1 for x in r_tight if x["passes_flr"])
 
 
@@ -962,7 +957,7 @@ def test_dia_phospho_localization_end_to_end(tmp_path: Path) -> None:
     assert corr_f / len(sub_f) >= 0.90, f"DIA-PTM relied on library annotation instead of spectrum: {corr_f}/{len(sub_f)}"
     # Verify parse_mod_seq_phospho handles UniMod, bracket, numeric mass, Ox, Carbamidomethyl
     sq, kp, fp, fm, hc = ptm.parse_mod_seq_phospho("_AC(UniMod:4)M(UniMod:35)S[+79.9663]T(Phospho)K_")
-    assert sq == "ACMSTK" and kp == 2 and fp == [2] and len(fm) == 1 and abs(fm[0] - 15.9949146) < 1e-4 and hc
+    assert sq == "ACMSTK" and kp == [3, 4] and fp == [2] and len(fm) == 1 and abs(fm[0] - 15.9949146) < 1e-4 and hc
 
 
 def test_empty_dia_schema_has_precursor_q() -> None:

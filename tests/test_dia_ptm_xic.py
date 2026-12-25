@@ -4,8 +4,10 @@ from __future__ import annotations
 import numpy as np
 
 from cupella import _cupella_ext as ext
-from cupella.ptm import score_phospho_psms_raw
+from cupella import ptm
 from test_custom_mods_and_tmt import _theo_by_peaks
+from test_mixture import _table
+from test_sites import best, place
 
 
 def test_xic_weighted_dia_ptm_rejects_chimeric_interference() -> None:
@@ -54,27 +56,16 @@ def test_xic_weighted_dia_ptm_rejects_chimeric_interference() -> None:
         np.full(n_scans, 600.0, dtype=np.float64), np.full(n_scans, 590.0), np.full(n_scans, 610.0),
         np.full(n_scans, 2, dtype=np.int32),
     )
-    req = {
-        "run_id": "r1", "spec_idx": 4, "scan_num": 5, "sequence": seq, "proteins": "P1",
-        "is_target": True, "pair_id": 0, "decoy_rank": 0, "charge": 2, "k_phospho": 1,
-        "fixed_var_pos": [], "fixed_var_mass": [], "base_score": 50.0,
-    }
-    # 1. Raw apex scoring gets fooled by the 10x brighter wrong-site chimeric peaks!
-    raw_res = score_phospho_psms_raw(ext, run, [req], 20.0, 0.0015, 0.0, 0.0, include_pala_decoy=False, static_carbam_c=True)[0]
-    raw_best = list(raw_res["isomer_sites"][int(np.argmax(raw_res["ll"]))])
-    assert raw_best == [7], f"Expected chimeric peak to fool raw apex, got {raw_best}"
+    # 1. The raw apex spectrum is fooled by the 10x brighter peaks of the wrong site
+    assert best(place(run, 4, seq, 2))[0] == [7]
 
     # 2. XIC-weighted DIA-PTM eliminates the chimeric interference and recovers true site 3 cleanly!
     xic_run = ext.build_xic_filtered_dia_ptm_run(
         run, [4], [seq], [2], [1], [[]], [[]], [0], [list(range(n_scans))],
         20.0, 0.0, 3, False, True, 2,
     )
-    req_x = dict(req, spec_idx=0)
-    xic_res = score_phospho_psms_raw(ext, xic_run, [req_x], 20.0, 0.0015, 0.0, 0.0, include_pala_decoy=False, static_carbam_c=True)[0]
-    ll_x = np.asarray(xic_res["ll"], dtype=np.float64)
-    xic_best = list(xic_res["isomer_sites"][int(np.argmax(ll_x))])
-    assert xic_best == [3], f"Expected XIC filter to recover true site [3], got {xic_best}"
-    assert float(ll_x[int(np.argmax(ll_x))]) - float(np.sort(ll_x)[-2]) > 15.0
+    at, prob = best(place(xic_run, 0, seq, 2))
+    assert at == [3] and prob > 0.99, f"Expected XIC filter to recover true site [3], got {at} at {prob}"
 
     # 3. 1t == 4t bit-for-bit identical!
     xic_r1 = ext.build_xic_filtered_dia_ptm_run(run, [4], [seq], [2], [1], [[]], [[]], [0], [list(range(n_scans))], 20.0, 0.0, 3, False, True, 1)
@@ -159,45 +150,26 @@ def test_xic_weighted_dia_ptm_handles_nonzero_instrument_mass_shift() -> None:
         run, [4], [seq], [2], [1], [[]], [[]], [0], [list(range(n_scans))],
         tol_ppm, shift_ppm, 3, False, True, 2,
     )
-    req_x = {
-        "run_id": "r1", "spec_idx": 0, "scan_num": 5, "sequence": seq, "proteins": "P1",
-        "is_target": True, "pair_id": 0, "decoy_rank": 0, "charge": 2, "k_phospho": 1,
-        "fixed_var_pos": [], "fixed_var_mass": [], "base_score": 50.0,
-    }
-    xic_res = score_phospho_psms_raw(ext, xic_run, [req_x], tol_ppm, 0.0015, shift_ppm, 0.0, include_pala_decoy=False, static_carbam_c=True)[0]
-    ll_x = np.asarray(xic_res["ll"], dtype=np.float64)
-    assert list(xic_res["isomer_sites"][int(np.argmax(ll_x))]) == [3]
-    assert float(ll_x[int(np.argmax(ll_x))]) - float(np.sort(ll_x)[-2]) > 15.0
+    at, prob = best(place(xic_run, 0, seq, 2, tol=ext.FragmentTolerance(tol_ppm, 0.0015, shift_ppm, 0.0)))
+    assert at == [3] and prob > 0.99
 
 
-def test_dia_ptm_spec_idx_stays_aligned_when_prior_request_is_skipped() -> None:
-    """Regression test: if score_phospho_psms_raw skips request 0 (e.g. k_phospho=4 > 3),
-    subsequent returned records must retain their own original spec_idx rather than shifting by -1."""
+def test_records_stay_with_their_match_when_another_has_no_placement() -> None:
+    """A match without any possible placement (four phosphates, three S or T) gives no record; the next one keeps its own row."""
     seq = "AAASVVVSAAAAR"
-    _, mzs = _theo_by_peaks(seq, pos_mods={3: 79.966331})
-    mzs_s = sorted(mzs)
+    mzs = sorted(_theo_by_peaks(seq, pos_mods={3: 79.966331})[1])
     run = ext.from_arrays(
-        np.array([0, len(mzs_s), 2 * len(mzs_s)], dtype=np.int64),
-        np.asarray(mzs_s + mzs_s, dtype=np.float64),
-        np.full(2 * len(mzs_s), 5000.0, dtype=np.float32),
-        np.array([11, 22], dtype=np.int32), np.array([2, 2], dtype=np.uint8),
-        np.array([10.0, 12.0], dtype=np.float32), np.array([600.0, 600.0]),
+        np.array([0, len(mzs), 2 * len(mzs)], dtype=np.int64), np.asarray(mzs + mzs, dtype=np.float64), np.full(2 * len(mzs), 5000.0, dtype=np.float32),
+        np.array([11, 22], dtype=np.int32), np.array([2, 2], dtype=np.uint8), np.array([10.0, 12.0], dtype=np.float32), np.array([600.0, 600.0]),
         np.array([590.0, 590.0]), np.array([610.0, 610.0]), np.array([2, 2], dtype=np.int32),
     )
-    reqs_d = [
-        {"run_id": "r1", "spec_idx": 0, "scan_num": 11, "sequence": "AAAASSTTYK", "proteins": "P0",
-         "is_target": True, "pair_id": 0, "decoy_rank": 0, "charge": 2, "k_phospho": 4,
-         "fixed_var_pos": [], "fixed_var_mass": [], "base_score": 40.0},
-        {"run_id": "r1", "spec_idx": 1, "scan_num": 22, "sequence": seq, "proteins": "P1",
-         "is_target": True, "pair_id": 1, "decoy_rank": 0, "charge": 2, "k_phospho": 1,
-         "fixed_var_pos": [], "fixed_var_mass": [], "base_score": 50.0},
-    ]
-    reqs_xic = [dict(r, spec_idx=i) for i, r in enumerate(reqs_d)]
-    raw_ptm = score_phospho_psms_raw(ext, run, reqs_xic, 20.0, 0.0015, 0.0, 0.0, include_pala_decoy=False, static_carbam_c=True)
-    assert len(raw_ptm) == 1
-    for item in raw_ptm:
-        item["row"]["spec_idx"] = int(reqs_d[int(item["row"]["spec_idx"])]["spec_idx"])
-    assert raw_ptm[0]["row"]["spec_idx"] == 1 and raw_ptm[0]["row"]["scan_num"] == 22
+    masses, tol = ext.ResidueMasses(True), ext.FragmentTolerance(20.0, 0.0015, 0.0, 0.0)
+    matches = _table([(0, "AAAASSTAAK", 2), (1, seq, 2)])
+    two, fold = np.array([4, 1], dtype=np.int32), np.zeros(2, dtype=np.int32)
+    models = ext.fit_spectrum_models(run, _table([(0, seq, 2), (1, seq, 2)], [[(3, 79.966331)]] * 2), np.ones(2, np.uint8), np.zeros(2, np.uint8), fold, 2, masses, tol, 1)
+    rows = [{"scan_num": 11, "spec_idx": 0}, {"scan_num": 22, "spec_idx": 1}]
+    out = ptm.place_phosphates(run, models, [(matches, two, fold, None)], np.arange(2), np.ones(2), ptm.SiteModel(), False, rows, 1)
+    assert [r["row"]["scan_num"] for r in out] == [22] and best(out[0])[0] == [3]
 
 
 def test_xic_weighted_dia_ptm_staggered_overlapping_windows() -> None:
@@ -245,15 +217,8 @@ def test_xic_weighted_dia_ptm_staggered_overlapping_windows() -> None:
         run, [8], [seq], [2], [1], [[]], [[]], [0], [strip0, strip1],
         20.0, 0.0, 3, False, True, 2,
     )
-    req_x = {
-        "run_id": "r1", "spec_idx": 0, "scan_num": 9, "sequence": seq, "proteins": "P1",
-        "is_target": True, "pair_id": 0, "decoy_rank": 0, "charge": 2, "k_phospho": 1,
-        "fixed_var_pos": [], "fixed_var_mass": [], "base_score": 50.0,
-    }
-    res = score_phospho_psms_raw(ext, xic_run, [req_x], 20.0, 0.0015, 0.0, 0.0, include_pala_decoy=False, static_carbam_c=True)[0]
-    ll = np.asarray(res["ll"], dtype=np.float64)
-    assert list(res["isomer_sites"][int(np.argmax(ll))]) == [3]
-    assert float(ll[int(np.argmax(ll))]) - float(np.sort(ll)[-2]) > 15.0
+    at, prob = best(place(xic_run, 0, seq, 2))
+    assert at == [3] and prob > 0.99
 
 
 def test_xic_r_delta_preserves_censored_apex_only_true_ion() -> None:

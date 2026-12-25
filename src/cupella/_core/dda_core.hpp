@@ -182,7 +182,8 @@ inline void integrate_ms1_xic(
     double& out_cos,
     double& out_ppm,
     double& out_log_area,
-    double& out_apex_dt
+    double& out_apex_dt,
+    std::array<int32_t, 2>* out_span = nullptr      // first and last survey scan of the peak
 ) {
     out_cos = 0.0;
     out_ppm = 0.0;
@@ -338,6 +339,7 @@ inline void integrate_ms1_xic(
     }
     out_log_area = std::log1p(std::max(0.0, area));
     out_apex_dt = std::abs(static_cast<double>(rts[apex] - rt_ms2));
+    if (out_span != nullptr) *out_span = {j_lo + pk_l, j_lo + pk_r};
 
     // Apex isotope cosine & M0 ppm averaged over [apex-1, apex+1] (restricted to [pk_l, pk_r])
     double s0 = 0.0, s1 = 0.0, s2 = 0.0, wp = 0.0, sp = 0.0;
@@ -887,7 +889,9 @@ inline void compute_dda_ms1_xic(
     double* out_ppm,
     double* out_log_int,
     double* out_apex_dt,
-    int n_threads = 0
+    int n_threads = 0,
+    int32_t* out_survey = nullptr,                          // the survey scan next to every spectrum
+    std::array<int32_t, 2>* out_span = nullptr              // first and last survey scan of its elution peak; without one: {-1, -1}
 ) {
     for (int64_t i = 0; i < n_hits; ++i) {
         out_cos[i] = 0.0;
@@ -942,10 +946,13 @@ inline void compute_dda_ms1_xic(
             npos = static_cast<int32_t>((rt_s - ms1_rts[i1 - 1] <= ms1_rts[i1] - rt_s) ? (i1 - 1) : i1);
         }
         double mono_mz = ((neutral_mass[i] / static_cast<double>(z)) + MASS_PROTON) * sh;
+        if (out_survey != nullptr) out_survey[i] = -1;
+        if (out_span != nullptr) out_span[i] = {-1, -1};
         detail::integrate_ms1_xic(
             run, ms1_indices, ms1_rts, npos, rt_s, mono_mz, z, neutral_mass[i], tol_use,
-            out_cos[i], out_ppm[i], out_log_int[i], out_apex_dt[i]
+            out_cos[i], out_ppm[i], out_log_int[i], out_apex_dt[i], out_span != nullptr ? out_span + i : nullptr
         );
+        if (out_survey != nullptr && out_span != nullptr && out_span[i][0] >= 0) out_survey[i] = npos;
     }
 }
 

@@ -24,6 +24,12 @@
 #include <omp.h>
 #endif
 
+#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__) && !defined(__SANITIZE_ADDRESS__)
+#define CUPELLA_TILE_CLONES __attribute__((target_clones("default", "avx2", "avx512f"), noinline))
+#else
+#define CUPELLA_TILE_CLONES
+#endif
+
 namespace cupella {
 
 // One precursor hypothesis to be searched against one fragment spectrum.
@@ -414,39 +420,46 @@ struct LengthTerms {
     }
 };
 
-// Rough scores of up to kSize candidates in a row. The arithmetic runs over whole arrays and has no branches.
+constexpr size_t kBatch = 64;
+constexpr float kNever = -1e30f;                 // the score of a candidate without a matched b or y ion
+
+// Rough scores of up to kBatch candidates in a row, and the same in units of the totals. The arithmetic runs over whole
+// arrays and has no branches.
+CUPELLA_TILE_CLONES inline void score_batch(const Sum* __restrict sum, const uint8_t* __restrict length, const double* __restrict mass, size_t n, double target, float per_ppm, float prior,
+                                            const LengthTerms::Term* __restrict terms, const float* __restrict log_factorial, float* __restrict rank, int32_t* __restrict units) noexcept {
+    std::array<float, kBatch> z{}, evidence{}, above{}, under{}, current{}, factorial{}, variance, log_variance{}, below{}, hit{};
+    variance.fill(1.0f);
+    for (size_t k = 0; k < n; ++k) {
+        const Sum& s = sum[k];
+        const LengthTerms::Term& t = terms[length[k]];
+        const float signal = static_cast<float>(s.signal) * static_cast<float>(1.0 / kSignal) - t.background;
+        z[k] = static_cast<float>(target - mass[k]) * per_ppm;
+        evidence[k] = static_cast<float>(s.evidence) * static_cast<float>(1.0 / kNat) - t.missed;
+        above[k] = std::max(signal, 0.0f);
+        under[k] = std::min(signal, 0.0f);
+        current[k] = static_cast<float>(s.current) * static_cast<float>(100.0 / kCurrent);
+        factorial[k] = log_factorial[s.hits & 255U] + log_factorial[(s.hits >> 16) & 255U];
+        variance[k] = t.variance; log_variance[k] = t.log_variance; below[k] = t.below;
+        hit[k] = s.hits != 0 ? 1.0f : 0.0f;
+    }
+    for (size_t k = 0; k < kBatch; ++k) {
+        // Bennett bound of a signal above its expectation, in standard deviations below it.
+        const float all = variance[k] + above[k], surprise = all * (quick_log(all) - log_variance[k]) - above[k] + under[k] * below[k];
+        const float matched = hit[k] * (factorial[k] + quick_log(current[k] + (1.0f - hit[k])));
+        const float score = prior - 2.5f * quick_log(1.0f + 0.25f * z[k] * z[k]) + evidence[k] + 0.35f * surprise + 0.5f * matched;
+        rank[k] = hit[k] * score + (1.0f - hit[k]) * kNever;
+        units[k] = static_cast<int32_t>(score * static_cast<float>(RoughScores::Total::kUnit));
+    }
+}
+
 struct Batch {
-    static constexpr size_t kSize = 64;
-    static constexpr float kNever = -1e30f;
-    std::array<float, kSize> rank{};            // the score, or kNever without a matched b or y ion
+    std::array<float, kBatch> rank{};
     RoughScores::Total total;
 
     void run(const Sum* sum, const uint8_t* length, const double* mass, size_t n, double target, float per_ppm, float prior, const LengthTerms& terms) noexcept {
         static const std::array<float, 256> log_factorial = [] { std::array<float, 256> t{}; for (int k = 1; k < 256; ++k) t[static_cast<size_t>(k)] = static_cast<float>(std::lgamma(k + 1.0)); return t; }();
-        std::array<float, kSize> z{}, evidence{}, above{}, under{}, current{}, factorial{}, variance, log_variance{}, below{}, hit{};
-        std::array<int32_t, kSize> units;
-        variance.fill(1.0f);
-        for (size_t k = 0; k < n; ++k) {
-            const Sum& s = sum[k];
-            const LengthTerms::Term& t = terms.of[length[k]];
-            const float signal = static_cast<float>(s.signal) * static_cast<float>(1.0 / kSignal) - t.background;
-            z[k] = static_cast<float>(target - mass[k]) * per_ppm;
-            evidence[k] = static_cast<float>(s.evidence) * static_cast<float>(1.0 / kNat) - t.missed;
-            above[k] = std::max(signal, 0.0f);
-            under[k] = std::min(signal, 0.0f);
-            current[k] = static_cast<float>(s.current) * static_cast<float>(100.0 / kCurrent);
-            factorial[k] = log_factorial[s.hits & 255U] + log_factorial[(s.hits >> 16) & 255U];
-            variance[k] = t.variance; log_variance[k] = t.log_variance; below[k] = t.below;
-            hit[k] = s.hits != 0 ? 1.0f : 0.0f;
-        }
-        for (size_t k = 0; k < kSize; ++k) {
-            // Bennett bound of a signal above its expectation, in standard deviations below it.
-            const float all = variance[k] + above[k], surprise = all * (quick_log(all) - log_variance[k]) - above[k] + under[k] * below[k];
-            const float matched = hit[k] * (factorial[k] + quick_log(current[k] + (1.0f - hit[k])));
-            const float score = prior - 2.5f * quick_log(1.0f + 0.25f * z[k] * z[k]) + evidence[k] + 0.35f * surprise + 0.5f * matched;
-            rank[k] = hit[k] * score + (1.0f - hit[k]) * kNever;
-            units[k] = static_cast<int32_t>(score * static_cast<float>(RoughScores::Total::kUnit));
-        }
+        std::array<int32_t, kBatch> units;
+        score_batch(sum, length, mass, n, target, per_ppm, prior, terms.of.data(), log_factorial.data(), rank.data(), units.data());
         total.n += static_cast<int64_t>(n);
         for (size_t k = 0; k < n; ++k) { total.sum += units[k]; total.square += static_cast<int64_t>(units[k]) * units[k]; }
     }
@@ -600,10 +613,10 @@ inline RoughScores rough_search(const SpectraRun& run, const DigestDB& db, const
                             const float per_ppm = static_cast<float>(1e6 / (w.mass + w.charge * MASS_PROTON)) * inverse_sigma;
                             Batch batch;
                             best.clear();
-                            float bar = std::max(out.bar(w.query), 0.5f * Batch::kNever);
+                            float bar = std::max(out.bar(w.query), 0.5f * kNever);
                             const int64_t to = std::min<int64_t>(w.last, tile.last);
-                            for (int64_t i = std::max<int64_t>(w.first, tile.first); i < to; i += static_cast<int64_t>(Batch::kSize)) {
-                                const size_t n = std::min(Batch::kSize, static_cast<size_t>(to - i)), at = static_cast<size_t>(i - tile.first);
+                            for (int64_t i = std::max<int64_t>(w.first, tile.first); i < to; i += static_cast<int64_t>(kBatch)) {
+                                const size_t n = std::min(kBatch, static_cast<size_t>(to - i)), at = static_cast<size_t>(i - tile.first);
                                 batch.run(sums.data() + at, tile.length.data() + at, db.sorted_masses.data() + i, n, w.mass, per_ppm, w.prior, terms);
                                 for (size_t k = 0; k < n; ++k) {
                                     if (batch.rank[k] < bar) continue;

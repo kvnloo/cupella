@@ -455,93 +455,18 @@ def build_insilico_library(
     n_shards: int = 1,
 ) -> SpectralLibrary:
     """Build an analytical, zero-pretrained-weights in-silico spectral library from a FASTA."""
+    if n_decoys_per_target < 0:
+        raise ValueError("n_decoys_per_target must be nonnegative")
     names, seqs = read_fasta(fasta_path)
     db = ext.build_digest_db(
         names, seqs, min_len, min(max_len, 25), max_missed, n_decoys_per_target,
         False, False, False, 0, True, enzyme_code == 0, 0, [], [], enzyme_code, 0, max(1, n_shards),
     )
-    all_seqs = db.all_sequences()
-    sidx_a, pid_a, dr_a, op_a, nm_a, _ = db.peptidoform_summary()
-    off_p, ids_p = db.pep_prot_csr()
-    pnames = db.protein_names
-
-    # Group peptidoforms by pair_id -> keep pairs whose m/z falls in [mz_min, mz_max]
-    by_pair: dict[int, list[tuple[int, int, int, float]]] = {}
-    for si, pi, dr, op, nm in zip(sidx_a.tolist(), pid_a.tolist(), dr_a.tolist(), op_a.tolist(), nm_a.tolist()):
-        by_pair.setdefault(pi, []).append((dr, si, op, nm))
-
-    prec_mz_l, z_l, irt_l, pid_l, dr_l = [], [], [], [], []
-    pseq_l, mseq_l, prot_l = [], [], []
-    foff_l = [0]
-    fmz_l: list[float] = []
-    fint_l: list[float] = []
-    pair_out = 0
-    for pi in sorted(by_pair.keys()):
-        items = sorted(by_pair[pi])
-        if len(items) != n_decoys_per_target + 1:
-            continue
-        t_dr, t_si, t_op, t_nm = items[0]
-        t_seq = all_seqs[t_si]
-        irt_v = float(ext.analytical_irt(t_seq))
-        prots = ";".join(pnames[p] for p in ids_p[off_p[t_op]:off_p[t_op + 1]].tolist())
-        for z in charges:
-            pmz = (t_nm + z * MASS_PROTON) / z
-            if pmz < mz_min or pmz > mz_max:
-                continue
-            L = len(t_seq)
-            # Physics-informed analytical HCD intensities: y-ions strongest (y3..y_{min(8,L-1)}), plus b2..b4
-            ion_specs = []
-            for fn in range(3, min(L, 9)):
-                # Mobile-proton preference: N-terminal to Proline strongly enhanced
-                w = 1.0 - 0.08 * abs(fn - 5)
-                if t_seq[L - fn] == "P":
-                    w *= 1.6
-                ion_specs.append(("y", fn, 1, w))
-            for fn in range(2, min(L - 1, 5)):
-                ion_specs.append(("b", fn, 1, 0.55 - 0.06 * fn))
-            t_frags = []
-            for ft, fn, fz, w in ion_specs:
-                fm = theoretical_by_mz(t_seq, z, ft, fn, fz)
-                if 200.0 <= fm <= 1800.0:
-                    t_frags.append((fm, w, ft, fn, fz))
-            if len(t_frags) < 4:
-                continue
-            t_frags.sort(key=lambda x: -x[1])
-            t_frags = t_frags[:8]
-            for dr, si, op, nm in items:
-                s = all_seqs[si]
-                # Keep decoy precursor m/z equal to its mass-identical target shuffle so both stay on the
-                # peptide mass-defect comb and share exact MS1-MS2 window exchangeability.
-                out_pmz = pmz
-                prec_mz_l.append(out_pmz); z_l.append(z); irt_l.append(irt_v)
-                pid_l.append(pair_out); dr_l.append(dr)
-                pseq_l.append(s)
-                mseq_l.append(s if dr == 0 else f"DECOY_{dr}_{s}")
-                prot_l.append(prots if dr == 0 else f"DECOY_{dr}|{prots}")
-                for _, w, ft, fn, fz in t_frags:
-                    fm = theoretical_by_mz(s, z, ft, fn, fz)
-                    fmz_l.append(fm); fint_l.append(float(w))
-                foff_l.append(len(fmz_l))
-            pair_out += 1
-            if max_precursors is not None and pair_out >= max_precursors:
-                break
-        if max_precursors is not None and pair_out >= max_precursors:
-            break
-
+    arrays = db.analytical_library(mz_min, mz_max, charges, max_precursors)
     return SpectralLibrary(
-        n_prec=len(prec_mz_l),
+        n_prec=len(arrays["pep_seq"]),
         n_decoys_per_target=n_decoys_per_target,
-        precursor_mz=np.asarray(prec_mz_l, dtype=np.float64),
-        charge=np.asarray(z_l, dtype=np.int32),
-        irt=np.asarray(irt_l, dtype=np.float64),
-        pair_id=np.asarray(pid_l, dtype=np.int32),
-        decoy_rank=np.asarray(dr_l, dtype=np.int32),
-        pep_seq=pseq_l,
-        mod_seq=mseq_l,
-        proteins=prot_l,
-        frag_offsets=np.asarray(foff_l, dtype=np.int64),
-        frag_mz=np.asarray(fmz_l, dtype=np.float64),
-        frag_int=np.asarray(fint_l, dtype=np.float32),
+        **arrays,
     )
 
 
@@ -571,6 +496,12 @@ def _infer_by_annotation(seq: str, mod_seq: str, frag_mz: float) -> tuple[str, i
                 dm = 42.010564684
             elif tag in ("UniMod:7", "UNIMOD:7", "Deamidated"):
                 dm = 0.984015583
+            elif tag in ("UniMod:27", "UNIMOD:27"):
+                dm = -18.010564684
+            elif tag in ("UniMod:28", "UNIMOD:28"):
+                dm = -17.026549101
+            elif tag in ("UniMod:26", "UNIMOD:26"):
+                dm = 39.99491462
             elif tag and tag[0] in "+-0123456789":
                 try:
                     v = float(tag)
@@ -586,8 +517,8 @@ def _infer_by_annotation(seq: str, mod_seq: str, frag_mz: float) -> tuple[str, i
         if ch in AA_MASS:
             res_i += 1
         pos_i += 1
-    best = ("y", 1, 1)
-    best_err = float("inf")
+    best: tuple[str, int, int] = ("", 0, 0)
+    best_err = max(0.05, abs(frag_mz) * 50e-6)
     L = len(seq)
     for itype in ("b", "y"):
         for inum in range(1, L):

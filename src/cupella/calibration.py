@@ -324,12 +324,12 @@ def _det_matvec(X: np.ndarray, w: np.ndarray, bias: float = 0.0, n_threads: int 
     )
 
 
-def _fit_ridge_gcv(Z: np.ndarray, y: np.ndarray, weights: np.ndarray | None = None) -> np.ndarray:
+def _fit_ridge_gcv(Z: np.ndarray, y: np.ndarray, weights: np.ndarray | None = None, n_threads: int = 1) -> np.ndarray:
     """Closed-form GCV-selected ridge regression in BLAS/LAPACK-free deterministic IEEE-754 C++20."""
     Zc = np.ascontiguousarray(Z, dtype=np.float64)
     yc = np.ascontiguousarray(y, dtype=np.float64)
     wc = np.ascontiguousarray(weights, dtype=np.float64) if weights is not None else None
-    return np.asarray(ext.det_fit_ridge_gcv(Zc, yc, wc), dtype=np.float64)
+    return np.asarray(ext.det_fit_ridge_gcv(Zc, yc, wc, int(max(1, n_threads))), dtype=np.float64)
 
 
 # Columns of the sequence features (chemistry.hpp) that the trees see: residue counts, hydrophobicity along the peptide in
@@ -365,41 +365,54 @@ class RtPart:
     conv: Any | None = None
     conv_alpha: float = 0.0
 
-    def ridge(self, seq_features: np.ndarray, inverse: np.ndarray, others: np.ndarray) -> np.ndarray:
+    def ridge(self, seq_features: np.ndarray, inverse: np.ndarray, others: np.ndarray, n_threads: int = 1) -> np.ndarray:
         assert self.weights is not None
         d = seq_features.shape[1]
-        return _det_matvec(seq_features, self.weights[:d], self.bias)[inverse] + _det_matvec(others, self.weights[d:], 0.0)
+        return _det_matvec(seq_features, self.weights[:d], self.bias, n_threads)[inverse] + _det_matvec(others, self.weights[d:], 0.0, n_threads)
 
     def times(
         self, seq_features: np.ndarray, ends: np.ndarray, inverse: np.ndarray, others: np.ndarray, n_threads: int,
         sequences: list[str] | None = None,
     ) -> np.ndarray:
         """`seq_features`, `ends`, and `sequences` belong to unique sequences, `inverse` and `others` to the rows."""
-        ridge = self.ridge(seq_features, inverse, others)
+        ridge = self.ridge(seq_features, inverse, others, n_threads)
         base = self.curve.predict(ridge) if self.curve.valid else ridge
         use_trees = self.trees is not None and self.trees.n_trees > 0 and self.conv_alpha < 1.0
         use_conv = self.conv is not None and self.conv.valid and self.conv_alpha > 0.0 and sequences is not None
         if not use_trees and not use_conv:
             return base
         out = base.copy()
-        inv_i64 = np.ascontiguousarray(inverse, dtype=np.int64)
+        used, place = np.unique(inverse, return_inverse=True)
+        # Rows of the same sequence go into the same block, where the network reads the sequence once.
+        by_sequence = np.argsort(place, kind="stable")
+        per_sequence = sequence_columns(seq_features, ends, used)
         for a in range(0, ridge.size, _RT_BLOCK):
-            part = slice(a, min(a + _RT_BLOCK, ridge.size))
-            cols = tree_columns(seq_features, ends, inv_i64[part], others[part], ridge[part])
+            part = by_sequence[a : a + _RT_BLOCK]
+            cols = tree_columns(per_sequence, place[part], others[part], ridge[part])
             pt = self.trees.predict(cols, base[part], n_threads) if use_trees else base[part]
             if not use_conv:
                 out[part] = pt
             else:
                 assert sequences is not None
-                u_idx, sub_inv = np.unique(inv_i64[part], return_inverse=True)
-                u_seqs = [sequences[i] for i in u_idx.tolist()]
+                u_idx, sub_inv = np.unique(place[part], return_inverse=True)
+                u_seqs = [sequences[i] for i in used[u_idx].tolist()]
                 pc = self.conv.predict_indexed(u_seqs, np.ascontiguousarray(sub_inv, dtype=np.int64), cols, base[part], n_threads)
                 out[part] = (1.0 - self.conv_alpha) * pt + self.conv_alpha * pc
         return out
 
 
-def tree_columns(seq_features: np.ndarray, ends: np.ndarray, inverse: np.ndarray, others: np.ndarray, ridge: np.ndarray) -> np.ndarray:
-    return np.ascontiguousarray(np.hstack([seq_features[np.ix_(inverse, _TREE_FEATURES)], ends[inverse], others[:, 1:], ridge[:, None]]), dtype=np.float32)
+def sequence_columns(seq_features: np.ndarray, ends: np.ndarray, sequences: np.ndarray) -> np.ndarray:
+    """The part of the tree features that depends on the sequence alone, for the given sequences."""
+    return np.hstack([seq_features[np.ix_(sequences, _TREE_FEATURES)], ends[sequences]]).astype(np.float32)
+
+
+def tree_columns(per_sequence: np.ndarray, inverse: np.ndarray, others: np.ndarray, ridge: np.ndarray) -> np.ndarray:
+    k = per_sequence.shape[1]
+    out = np.empty((inverse.size, k + others.shape[1]), dtype=np.float32)
+    out[:, :k] = per_sequence[inverse]
+    out[:, k:-1] = others[:, 1:]
+    out[:, -1] = ridge
+    return out
 
 
 @dataclass
@@ -475,16 +488,16 @@ def fit_rt_model(
         z = (x[:, active] - mu[active]) / sd[active]
         centre = float(np.median(time))
         # Ridge, once more with the weight of large errors cut (Huber)
-        error = time - centre - _det_matvec(z, _fit_ridge_gcv(z, time - centre), 0.0)
+        error = time - centre - _det_matvec(z, _fit_ridge_gcv(z, time - centre, n_threads=n_threads), 0.0, n_threads)
         delta = 2.5 * robust_mad(error, floor=0.25)
         weight = np.where(np.abs(error) <= delta, 1.0, delta / np.maximum(1e-9, np.abs(error)))
         w = np.zeros(x.shape[1], dtype=np.float64)
-        w[active] = _fit_ridge_gcv(z, time - centre, weights=weight) / sd[active]
+        w[active] = _fit_ridge_gcv(z, time - centre, weights=weight, n_threads=n_threads) / sd[active]
         b0 = centre - float(_det_matvec(mu[None, :], w, 0.0)[0])
-        ridge = _det_matvec(x, w, b0)
+        ridge = _det_matvec(x, w, b0, n_threads)
         part = RtPart(fit_monotone_rt(ridge, time, rt_min, rt_max, weights=weight), w, b0)
         start = part.curve.predict(ridge) if part.curve.valid else ridge
-        cols_tr = tree_columns(features, ends, inverse[rows], others[rows], ridge)
+        cols_tr = tree_columns(sequence_columns(features, ends, inverse[rows]), np.arange(rows.size), others[rows], ridge)
         held_tr = held[inverse[rows]].astype(np.uint8)
         part.trees = ext.boost_regression(cols_tr, time, start, held_tr, delta, n_threads)
         row_seqs = [sequences[i] for i in inverse[rows].tolist()]

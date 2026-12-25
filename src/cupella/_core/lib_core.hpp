@@ -454,9 +454,6 @@ inline std::string project_mod_seq_to_decoy(
         out.append(dseq);
         return out;
     }
-    const bool tgt_explicit_carbam = (tgt_mseq.find("UniMod:4") != std::string_view::npos ||
-                                      tgt_mseq.find("UNIMOD:4") != std::string_view::npos ||
-                                      tgt_mseq.find("Carbamidomethyl") != std::string_view::npos);
     size_t pos = 0;
     size_t res_idx = 0;
     const size_t n = tgt_mseq.size();
@@ -492,7 +489,10 @@ inline std::string project_mod_seq_to_decoy(
                 }
                 pos = end + 1;
             }
-            if (c != 'C' && dc == 'C' && tgt_explicit_carbam && !had_carbam) {
+            // AA20_BY_MASS shifts decoy fragments with carbamidomethyl-C mass (+160.0306 Da),
+            // so any newly created decoy C always carries (UniMod:4) (safe for both explicit-tag
+            // and implicit-carbam libraries because append_theoretical_by_ions tracks tagged_carbam).
+            if (c != 'C' && dc == 'C' && !had_carbam) {
                 out.append("(UniMod:4)");
             }
             ++res_idx;

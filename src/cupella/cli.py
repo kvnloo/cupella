@@ -66,12 +66,13 @@ def main(argv: list[str] | None = None) -> int:
                 flr=args.flr,
                 threads=args.threads,
             )
-            if args.save_library:
-                exported = res.export_own_library(args.save_library)
-                res.diagnostics["saved_library_path"] = str(exported)
             out_dir = Path(args.out)
             res.write(out_dir, write_h5ad=args.h5ad, write_all=args.all_rows)
             _atomic_write_json(out_dir / "diagnostics.json", res.diagnostics)
+            if args.save_library:
+                exported = res.export_own_library(args.save_library)
+                res.diagnostics["saved_library_path"] = str(exported)
+                _atomic_write_json(out_dir / "diagnostics.json", res.diagnostics)
         except (FileNotFoundError, ValueError, RuntimeError, OSError) as exc:
             sys.stderr.write(f"cupella error: {exc}\n")
             return 2

@@ -121,16 +121,17 @@ CUPELLA_SPEC_CLONES inline void conv_fwd_32(
     }
 }
 
-inline void transpose_w_32(const float* __restrict W, float* __restrict WT) noexcept {
-    for (int k = 0; k < kKernel; ++k)
-        for (int i = 0; i < kDim; ++i)
-            for (int j = 0; j < kDim; ++j)
-                WT[(k * kDim + j) * kDim + i] = W[(k * kDim + i) * kDim + j];
+// The layout of the optimiser and of all gradients: in every matrix the weights into one output lie next to each other,
+// everything else is as in the model. The backward pass visits outputs, and leaves out those that are switched off.
+inline void to_columns(const float* __restrict W, float* __restrict T, int inputs, int outputs) noexcept {
+    for (int i0 = 0; i0 < inputs; i0 += 16)
+        for (int j = 0; j < outputs; ++j)
+            for (int i = i0; i < std::min(inputs, i0 + 16); ++i) T[j * inputs + i] = W[i * outputs + j];
 }
 
 CUPELLA_SPEC_CLONES inline void conv_bwd_32(
     const float* __restrict in, const float* __restrict WT, const float* __restrict pre,
-    const float* __restrict dout, float* __restrict din, float* __restrict dW, float* __restrict db,
+    const float* __restrict dout, float* __restrict din, float* __restrict dWT, float* __restrict db,
     float* __restrict dz_buf, int L, int dil = 1
 ) noexcept {
     for (int t = 0; t < L * kDim; ++t) {
@@ -140,27 +141,126 @@ CUPELLA_SPEC_CLONES inline void conv_bwd_32(
     for (int t = 0; t < L; ++t) {
         const float* dz = dz_buf + t * kDim;
         for (int j = 0; j < kDim; ++j) db[j] += dz[j];
-        for (int k = 0; k < kKernel; ++k) {
+    }
+    for (int k = 0; k < kKernel; ++k) {
+        for (int t = 0; t < L; ++t) {
             const int s = t + (k - kHalf) * dil;
             if (s < 0 || s >= L) continue;
             const float* x = in + s * kDim;
-            float* dx = din + s * kDim;
-            float* dwk = dW + k * kDim * kDim;
-            const float* wtk = WT + k * kDim * kDim;
-            for (int i = 0; i < kDim; ++i) {
-                const float xi = x[i];
-                float* dwi = dwk + i * kDim;
-                for (int j = 0; j < kDim; ++j) dwi[j] += xi * dz[j];
-            }
-            for (int j = 0; j < kDim; j += 4) {
-                const float z0 = dz[j], z1 = dz[j + 1], z2 = dz[j + 2], z3 = dz[j + 3];
-                const float* wt0 = wtk + j * kDim;
-                const float* wt1 = wt0 + kDim;
-                const float* wt2 = wt1 + kDim;
-                const float* wt3 = wt2 + kDim;
-                for (int i = 0; i < kDim; ++i) dx[i] += z0 * wt0[i] + z1 * wt1[i] + z2 * wt2[i] + z3 * wt3[i];
+            const float* dz = dz_buf + t * kDim;
+            for (int j = 0; j < kDim; ++j) {
+                const float g = dz[j];
+                if (g == 0.0f) continue;
+                float* row = dWT + (k * kDim + j) * kDim;
+                for (int i = 0; i < kDim; ++i) row[i] += g * x[i];
             }
         }
+    }
+    for (int t = 0; t < L; ++t) {
+        const float* dz = dz_buf + t * kDim;
+        for (int j = 0; j < kDim; j += 4) {
+            int row[4], n = 0;
+            for (int q = j; q < j + 4; ++q) if (dz[q] != 0.0f) row[n++] = q;
+            if (n == 0) continue;
+            const float g0 = dz[row[0]], g1 = n > 1 ? dz[row[1]] : 0.0f, g2 = n > 2 ? dz[row[2]] : 0.0f, g3 = n > 3 ? dz[row[3]] : 0.0f;
+            for (int k = 0; k < kKernel; ++k) {
+                const int s = t + (k - kHalf) * dil;
+                if (s < 0 || s >= L) continue;
+                float* dx = din + s * kDim;
+                const float* w = WT + k * kDim * kDim;
+                const float *r0 = w + row[0] * kDim, *r1 = w + row[n > 1 ? 1 : 0] * kDim, *r2 = w + row[n > 2 ? 2 : 0] * kDim, *r3 = w + row[n > 3 ? 3 : 0] * kDim;
+                if (n == 1) for (int i = 0; i < kDim; ++i) dx[i] += g0 * r0[i];
+                else if (n == 2) for (int i = 0; i < kDim; ++i) dx[i] += g0 * r0[i] + g1 * r1[i];
+                else if (n == 3) for (int i = 0; i < kDim; ++i) dx[i] += g0 * r0[i] + g1 * r1[i] + g2 * r2[i];
+                else for (int i = 0; i < kDim; ++i) dx[i] += g0 * r0[i] + g1 * r1[i] + g2 * r2[i] + g3 * r3[i];
+            }
+        }
+    }
+}
+
+// Hidden layer and outputs of all bonds of a peptide. Every sum runs over the inputs in their order.
+CUPELLA_SPEC_CLONES inline void bonds_fwd(const float* __restrict u, const float* __restrict Wh, const float* __restrict bh, const float* __restrict Wo, const float* __restrict bo,
+                                          int n, float* __restrict hidden, float* __restrict out) noexcept {
+    for (int b = 0; b < n; ++b) {
+        for (int j = 0; j < kBondHid; ++j) hidden[b * kBondHid + j] = bh[j];
+        for (int s = 0; s < kSlots; ++s) out[b * kSlots + s] = bo[s];
+    }
+    for (int i = 0; i < kBondIn; ++i) {
+        const float* wi = Wh + i * kBondHid;
+        for (int b = 0; b < n; ++b) {
+            const float ui = u[b * kBondIn + i];
+            float* h = hidden + b * kBondHid;
+            for (int j = 0; j < kBondHid; ++j) h[j] += ui * wi[j];
+        }
+    }
+    for (int k = 0; k < n * kBondHid; ++k) hidden[k] = hidden[k] < 0.0f ? 0.0f : hidden[k];
+    for (int j = 0; j < kBondHid; ++j) {
+        const float* wj = Wo + j * kSlots;
+        for (int b = 0; b < n; ++b) {
+            const float hj = hidden[b * kBondHid + j];
+            float* o = out + b * kSlots;
+            for (int s = 0; s < kSlots; ++s) o[s] += hj * wj[s];
+        }
+    }
+}
+
+// Backward through the two layers of one bond; all matrices in the layout of the optimiser.
+CUPELLA_SPEC_CLONES inline void bond_bwd(const float* __restrict dout, const float* __restrict hidden, const float* __restrict u, const float* __restrict WhT, const float* __restrict WoT,
+                                         float* __restrict dWhT, float* __restrict dbh, float* __restrict dWoT, float* __restrict du) noexcept {
+    float dhid[kBondHid] = {};
+    for (int s = 0; s < kSlots; ++s) {
+        const float g = dout[s];
+        if (g == 0.0f) continue;
+        const float* w = WoT + s * kBondHid;
+        float* dw = dWoT + s * kBondHid;
+        for (int j = 0; j < kBondHid; ++j) {
+            dw[j] += hidden[j] * g;
+            dhid[j] += w[j] * g;
+        }
+    }
+    for (int j = 0; j < kBondHid; ++j) {
+        dhid[j] = hidden[j] <= 0.0f ? 0.0f : dhid[j];
+        dbh[j] += dhid[j];
+    }
+    for (int i = 0; i < 4 * kDim; ++i) du[i] = 0.0f;
+    for (int j = 0; j < kBondHid; ++j) {
+        const float g = dhid[j];
+        if (g == 0.0f) continue;
+        const float* w = WhT + j * kBondIn;
+        float* dw = dWhT + j * kBondIn;
+        for (int i = 0; i < kBondIn; ++i) dw[i] += u[i] * g;
+        for (int i = 0; i < 4 * kDim; ++i) du[i] += w[i] * g;
+    }
+}
+
+// Mean over the batch of the gradients of all chunks, added in their order; returns the sum of squares.
+CUPELLA_SPEC_CLONES inline double reduce_chunks(const float* __restrict chunks, size_t stride, size_t lo, size_t hi, float scale, float* __restrict grad) noexcept {
+    double squares = 0.0;
+    for (size_t a = lo; a < hi; a += 512) {
+        const size_t n = std::min<size_t>(512, hi - a);
+        float sum[512] = {};
+        for (size_t c = 0; c < static_cast<size_t>(kChunks); ++c) {
+            const float* g = chunks + c * stride + a;
+            for (size_t p = 0; p < n; ++p) sum[p] += g[p];
+        }
+        for (size_t p = 0; p < n; ++p) grad[a + p] = sum[p] * scale;
+        for (size_t p = 0; p < n; ++p) squares += static_cast<double>(grad[a + p]) * static_cast<double>(grad[a + p]);
+    }
+    return squares;
+}
+
+struct AdamStep { float rate, bias_mean, bias_square, decay; };
+
+CUPELLA_SPEC_CLONES inline void adam_update(const AdamStep& a, float clip, bool clipped, const float* __restrict grad, size_t lo, size_t hi,
+                                            float* __restrict mean, float* __restrict square, float* __restrict w) noexcept {
+    constexpr float b1 = 0.9f, b2 = 0.999f, eps = 1e-8f;
+    for (size_t p = lo; p < hi; ++p) {
+        const float g = clipped ? grad[p] * clip : grad[p];
+        mean[p] = b1 * mean[p] + (1.0f - b1) * g;
+        square[p] = b2 * square[p] + (1.0f - b2) * g * g;
+        const float mh = mean[p] / a.bias_mean;
+        const float vh = square[p] / a.bias_square;
+        w[p] = w[p] * a.decay - a.rate * mh / (std::sqrt(vh) + eps);
     }
 }
 
@@ -264,30 +364,25 @@ struct SpecConvModel {
             g[0] = static_cast<float>(bond) * inv_L;
             g[1] = len_f; g[2] = z2; g[3] = z3; g[4] = z4;
             g[5] = mob; g[6] = (bn - bc) * 0.5f; g[7] = ph_f;
-
-            float* hid = sc.bond_h.data() + bi * kBondHid;
-            for (int j = 0; j < kBondHid; ++j) hid[j] = bh[j];
-            for (int i = 0; i < kBondIn; ++i) {
-                const float ui = u[i];
-                const float* wi = Wh + i * kBondHid;
-                for (int j = 0; j < kBondHid; ++j) hid[j] += ui * wi[j];
-            }
-            for (int j = 0; j < kBondHid; ++j) if (hid[j] < 0.0f) hid[j] = 0.0f;
-
-            float* out = sc.bond_out.data() + bi * kSlots;
-            for (int s = 0; s < kSlots; ++s) out[s] = bo[s];
-            for (int j = 0; j < kBondHid; ++j) {
-                const float hj = hid[j];
-                if (hj <= 0.0f) continue;
-                const float* wj = Wo + j * kSlots;
-                for (int s = 0; s < kSlots; ++s) out[s] += hj * wj[s];
-            }
         }
+        bonds_fwd(sc.bond_u.data(), Wh, bh, Wo, bo, L - 1, sc.bond_h.data(), sc.bond_out.data());
     }
 };
 
+// Weights or gradients from the layout of the model to that of the optimiser, and back.
+inline void change_layout(const float* from, float* to, bool to_optimiser) {
+    constexpr Layout lay{};
+    std::memcpy(to, from, static_cast<size_t>(lay.total) * sizeof(float));
+    for (int d = 0; d < kDepth; ++d)
+        for (int k = 0; k < kKernel; ++k) to_columns(from + lay.o_cw[d] + k * kDim * kDim, to + lay.o_cw[d] + k * kDim * kDim, kDim, kDim);
+    const auto turn = [&](int at, int inputs, int outputs) { to_columns(from + at, to + at, to_optimiser ? inputs : outputs, to_optimiser ? outputs : inputs); };
+    turn(lay.o_wh, kBondIn, kBondHid);
+    turn(lay.o_wo, kBondHid, kSlots);
+}
+
+// `columns` holds the weights in the layout of the optimiser, and so does `grad` the gradient.
 inline double backward_sample(
-    const SpecConvModel& mdl, const float WT[kDepth][kKernel * kDim * kDim],
+    const SpecConvModel& mdl, const float* columns,
     const SpecDataset& ds, size_t idx, Scratch& sc, float* __restrict grad
 ) noexcept {
     constexpr Layout kLay{};
@@ -340,12 +435,6 @@ inline double backward_sample(
         sc.bond_out[bi * kSlots + sl] += gf;
     }
 
-    const float* P = mdl.params.data();
-    const float* Wh = P + kLay.o_wh;
-    const float* Wo = P + kLay.o_wo;
-    float* dWh = grad + kLay.o_wh;
-    float* dbh = grad + kLay.o_bh;
-    float* dWo = grad + kLay.o_wo;
     float* dbo = grad + kLay.o_bo;
 
     std::fill(sc.d_act.begin(), sc.d_act.begin() + static_cast<size_t>(L) * kDim, 0.0f);
@@ -360,33 +449,9 @@ inline double backward_sample(
             if (dout[s] != 0.0f) { any = true; dbo[s] += dout[s]; }
         }
         if (!any) continue;
-        const float* hid = sc.bond_h.data() + bi * kBondHid;
-        std::array<float, kBondHid> dhid{};
-        for (int j = 0; j < kBondHid; ++j) {
-            if (hid[j] <= 0.0f) continue;
-            float acc = 0.0f;
-            const float* wj = Wo + j * kSlots;
-            float* dwj = dWo + j * kSlots;
-            for (int s = 0; s < kSlots; ++s) {
-                dwj[s] += hid[j] * dout[s];
-                acc += wj[s] * dout[s];
-            }
-            dhid[static_cast<size_t>(j)] = acc;
-            dbh[j] += acc;
-        }
-        const float* u = sc.bond_u.data() + bi * kBondIn;
-        std::array<float, 4 * kDim> du{};
-        for (int i = 0; i < kBondIn; ++i) {
-            const float ui = u[i];
-            float* dwi = dWh + i * kBondHid;
-            const float* wi = Wh + i * kBondHid;
-            float acc = 0.0f;
-            for (int j = 0; j < kBondHid; ++j) {
-                dwi[j] += ui * dhid[static_cast<size_t>(j)];
-                if (i < 4 * kDim) acc += wi[j] * dhid[static_cast<size_t>(j)];
-            }
-            if (i < 4 * kDim) du[static_cast<size_t>(i)] = acc;
-        }
+        std::array<float, 4 * kDim> du;
+        bond_bwd(dout, sc.bond_h.data() + bi * kBondHid, sc.bond_u.data() + bi * kBondIn, columns + kLay.o_wh, columns + kLay.o_wo,
+                 grad + kLay.o_wh, grad + kLay.o_bh, grad + kLay.o_wo, du.data());
         float* d_hn1 = sc.d_act.data() + (bond - 1) * kDim;
         float* d_hc1 = sc.d_act.data() + bond * kDim;
         float* d_pn = sc.d_pref_n.data() + bi * kDim;
@@ -421,7 +486,7 @@ inline double backward_sample(
     }
 
     for (int d = kDepth - 1; d >= 0; --d) {
-        conv_bwd_32(sc.act.data() + d * L * kDim, WT[d], sc.pre.data() + d * L * kDim,
+        conv_bwd_32(sc.act.data() + d * L * kDim, columns + kLay.o_cw[d], sc.pre.data() + d * L * kDim,
                     sc.d_act.data(), sc.d_nxt.data(), grad + kLay.o_cw[d], grad + kLay.o_cb[d], sc.dz.data(), L, kDilations[d]);
         std::copy(sc.d_nxt.begin(), sc.d_nxt.begin() + static_cast<size_t>(L) * kDim, sc.d_act.begin());
     }
@@ -557,6 +622,13 @@ inline SpecConvModel fit_spec_conv(
     std::vector<float> adam_v(static_cast<size_t>(kLay.total), 0.0f);
     std::vector<float> chunk_grads(static_cast<size_t>(kChunks) * static_cast<size_t>(kLay.total), 0.0f);
     std::vector<float> grad(static_cast<size_t>(kLay.total), 0.0f);
+    std::vector<float> columns(static_cast<size_t>(kLay.total), 0.0f), ordered(static_cast<size_t>(kLay.total), 0.0f);
+    change_layout(m.params.data(), columns.data(), true);
+    std::vector<Scratch> scratch(static_cast<size_t>(kChunks));
+    constexpr size_t n_par = static_cast<size_t>(kLay.total);
+    constexpr int64_t kParts = 64;                  // of the parameters, for the threads; the sums do not depend on it
+    std::array<double, static_cast<size_t>(kParts)> squares{};
+    const auto part = [](int64_t q) { return n_par * static_cast<size_t>(q) / static_cast<size_t>(kParts); };
     std::vector<size_t> shuf(tr_ord.size());
     [[maybe_unused]] const int nt = std::max(1, std::min(n_threads, kChunks));
     int step_t = 0;
@@ -571,52 +643,59 @@ inline SpecConvModel fit_spec_conv(
 
         const double cos_f = 0.5 * (1.0 + std::cos(3.14159265358979323846 * static_cast<double>(ep - 1) / static_cast<double>(max_epochs)));
         const float lr = static_cast<float>(1.6e-3 * (0.12 + 0.88 * cos_f));
-        constexpr float wd = 1e-4f, b1 = 0.9f, b2 = 0.999f, eps = 1e-8f;
+        constexpr float wd = 1e-4f, b1 = 0.9f, b2 = 0.999f;
 
         for (size_t b0 = 0; b0 < shuf.size(); b0 += kBatch) {
             const size_t b_end = std::min(shuf.size(), b0 + static_cast<size_t>(kBatch));
             const size_t b_len = b_end - b0;
-            float WT[kDepth][kKernel * kDim * kDim];
-            for (int d = 0; d < kDepth; ++d) transpose_w_32(m.params.data() + kLay.o_cw[d], WT[d]);
-            std::fill(chunk_grads.begin(), chunk_grads.end(), 0.0f);
-
-#ifdef _OPENMP
-            #pragma omp parallel for num_threads(nt) schedule(static, 1)
-#endif
-            for (int c = 0; c < kChunks; ++c) {
-                const size_t c0 = b0 + (b_len * static_cast<size_t>(c)) / kChunks;
-                const size_t c1 = b0 + (b_len * static_cast<size_t>(c + 1)) / kChunks;
-                if (c0 >= c1) continue;
-                Scratch sc;
-                float* cg = chunk_grads.data() + static_cast<size_t>(c) * static_cast<size_t>(kLay.total);
-                for (size_t q = c0; q < c1; ++q)
-                    backward_sample(m, WT, train, shuf[q], sc, cg);
-            }
-
-            const float inv_b = 1.0f / static_cast<float>(b_len);
-            for (int p = 0; p < kLay.total; ++p) {
-                float s = 0.0f;
-                for (int c = 0; c < kChunks; ++c) s += chunk_grads[static_cast<size_t>(c) * static_cast<size_t>(kLay.total) + static_cast<size_t>(p)];
-                grad[static_cast<size_t>(p)] = s * inv_b;
-            }
-            float gnorm2 = 0.0f;
-            for (float gv : grad) gnorm2 += gv * gv;
-            if (gnorm2 > 4.0f) {
-                const float clip = 2.0f / std::sqrt(gnorm2);
-                for (float& gv : grad) gv *= clip;
-            }
             ++step_t;
             const float bc1 = 1.0f - std::pow(b1, static_cast<float>(step_t));
             const float bc2 = 1.0f - std::pow(b2, static_cast<float>(step_t));
-            for (int p = 0; p < kLay.total; ++p) {
-                const size_t up = static_cast<size_t>(p);
-                const float gp = grad[up];
-                adam_m[up] = b1 * adam_m[up] + (1.0f - b1) * gp;
-                adam_v[up] = b2 * adam_v[up] + (1.0f - b2) * gp * gp;
-                const float mh = adam_m[up] / bc1;
-                const float vh = adam_v[up] / bc2;
-                m.params[up] = m.params[up] * (1.0f - lr * wd) - lr * mh / (std::sqrt(vh) + eps);
+            const AdamStep adam{lr, bc1, bc2, 1.0f - lr * wd};
+            const float inv_b = 1.0f / static_cast<float>(b_len);
+            float clip = 1.0f;
+            bool clipped = false;
+#ifdef _OPENMP
+            #pragma omp parallel num_threads(nt)
+#endif
+            {
+#ifdef _OPENMP
+                #pragma omp for schedule(static, 1)
+#endif
+                for (int c = 0; c < kChunks; ++c) {
+                    const size_t c0 = b0 + (b_len * static_cast<size_t>(c)) / kChunks;
+                    const size_t c1 = b0 + (b_len * static_cast<size_t>(c + 1)) / kChunks;
+                    float* cg = chunk_grads.data() + static_cast<size_t>(c) * n_par;
+                    std::fill(cg, cg + n_par, 0.0f);
+                    for (size_t q = c0; q < c1; ++q)
+                        backward_sample(m, columns.data(), train, shuf[q], scratch[static_cast<size_t>(c)], cg);
+                }
+#ifdef _OPENMP
+                #pragma omp for schedule(static)
+#endif
+                for (int64_t q = 0; q < kParts; ++q) squares[static_cast<size_t>(q)] = reduce_chunks(chunk_grads.data(), n_par, part(q), part(q + 1), inv_b, grad.data());
+#ifdef _OPENMP
+                #pragma omp single
+#endif
+                {
+                    // The norm is a single-precision sum in the order of the model's parameters. Its rounding is below 1% of
+                    // it, so that order matters only for a norm this close to the limit or above.
+                    double about = 0.0;
+                    for (double v : squares) about += v;
+                    if (!(about < 4.0 * 0.98)) {
+                        change_layout(grad.data(), ordered.data(), false);
+                        float gnorm2 = 0.0f;
+                        for (float gv : ordered) gnorm2 += gv * gv;
+                        clipped = gnorm2 > 4.0f;
+                        if (clipped) clip = 2.0f / std::sqrt(gnorm2);
+                    }
+                }
+#ifdef _OPENMP
+                #pragma omp for schedule(static)
+#endif
+                for (int64_t q = 0; q < kParts; ++q) adam_update(adam, clip, clipped, grad.data(), part(q), part(q + 1), adam_m.data(), adam_v.data(), columns.data());
             }
+            change_layout(columns.data(), m.params.data(), false);
         }
 
         auto [vl, va] = eval_dataset(m, val, true, n_threads);

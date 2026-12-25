@@ -159,7 +159,7 @@ def test_terminal_residue_specific_var_mods_exact_allocation_and_td_symmetry() -
 
 def test_tmt10_plus_phospho_site_localization_and_sulfation_exclusion() -> None:
     """Regression test: (1) TMT10 + Phospho@STY folds static N-term & K (+229.162932) shifts into
-    ptm_core.hpp localization; (2) Sulfo@Y (+79.956815, 0.0095 Da away) is NOT misclassified as phospho."""
+    site localization; (2) Sulfo@Y (+79.956815, 0.0095 Da away) is NOT misclassified as phospho."""
     assert engine._phospho_mod_codes([(0, "Y", 79.956815)]).tolist() == [2, 3]
     assert engine._phospho_mod_codes([(0, "STY", 79.966331)]).tolist() == [2, 3, 4]
 
@@ -176,19 +176,11 @@ def test_tmt10_plus_phospho_site_localization_and_sulfation_exclusion() -> None:
         np.array([(nm + 2 * 1.007276466621) / 2.0], dtype=np.float64),
         np.array([0.0]), np.array([0.0]), np.array([2], dtype=np.int32),
     )
-    from cupella.ptm import score_phospho_psms_raw
-    fpos = [0, len(seq) - 1]
-    fmass = [tmt_m, tmt_m]
-    reqs = [{
-        "run_id": "tmt_ph", "spec_idx": 0, "scan_num": 1, "sequence": seq, "proteins": "P1",
-        "is_target": True, "pair_id": 0, "decoy_rank": 0, "charge": 2, "k_phospho": 1,
-        "fixed_var_pos": fpos, "fixed_var_mass": fmass, "base_score": 50.0,
-    }]
-    raw_tmt = score_phospho_psms_raw(ext, run, reqs, 20.0, 0.0, 0.0, 0.0, include_pala_decoy=False, static_carbam_c=True)
-    ll = np.asarray(raw_tmt[0]["ll"], dtype=np.float64)
-    best_i = int(np.argmax(ll))
-    assert list(raw_tmt[0]["isomer_sites"][best_i]) == [1]
-    assert float(ll[best_i]) - float(np.sort(ll)[-2]) > 20.0
+    from test_sites import best, place
+    at, prob = best(place(run, 0, seq, 2, tol=ext.FragmentTolerance(20.0, 0.0, 0.0, 0.0), fixed=((0, tmt_m), (len(seq) - 1, tmt_m))))
+    assert at == [1] and prob > 0.999
+    # Without the tag in the fixed masses none of these fragments is where it is looked for.
+    assert best(place(run, 0, seq, 2, tol=ext.FragmentTolerance(20.0, 0.0, 0.0, 0.0)))[1] < 0.9
 
 
 def test_chymotrypsin_gluc_decoy_cterm_symmetry_and_dia_fail_closed(tmp_path) -> None:

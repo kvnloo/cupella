@@ -2,9 +2,12 @@
 #include "chemistry.hpp"
 #include "mzml_reader.hpp"
 #include "dda_core.hpp"
+#include "hgb_core.hpp"
 #include "ptm_core.hpp"
 #include <array>
+#include <bit>
 #include <string>
+#include <string_view>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -15,6 +18,12 @@
 #include <unordered_map>
 #ifdef _OPENMP
 #include <omp.h>
+#endif
+
+#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__) && !defined(__SANITIZE_ADDRESS__)
+#define CUPELLA_IRLS_CLONES __attribute__((target_clones("default", "avx2", "avx512f"), noinline))
+#else
+#define CUPELLA_IRLS_CLONES
 #endif
 
 namespace cupella {
@@ -2738,6 +2747,65 @@ struct IrlsResult {
     int n_iter = 0;
 };
 
+namespace irls_detail {
+
+// out[k] = bias + the products of row k with th, added in the order of the columns; four rows side by side.
+CUPELLA_IRLS_CLONES inline void linear_scores(const double* __restrict Z, int64_t da, const double* __restrict th, double bias, int64_t first, int64_t last, double* __restrict out) noexcept {
+    int64_t k = first;
+    for (; k + 4 <= last; k += 4) {
+        const double *a = Z + k * da, *b = a + da, *c = b + da, *d = c + da;
+        double za = bias, zb = bias, zc = bias, zd = bias;
+        for (int64_t j = 0; j < da; ++j) { za += a[j] * th[j]; zb += b[j] * th[j]; zc += c[j] * th[j]; zd += d[j] * th[j]; }
+        out[k] = za; out[k + 1] = zb; out[k + 2] = zc; out[k + 3] = zd;
+    }
+    for (; k < last; ++k) {
+        const double* a = Z + k * da;
+        double za = bias;
+        for (int64_t j = 0; j < da; ++j) za += a[j] * th[j];
+        out[k] = za;
+    }
+}
+
+// g += sum of e[k] z_k over the given rows, in their order; the last entry takes the sum of e.
+CUPELLA_IRLS_CLONES inline void add_gradient(const double* __restrict Z, int64_t da, int64_t first, int64_t n, const double* __restrict e, double* __restrict g) noexcept {
+    int64_t k = 0;
+    for (; k + 4 <= n; k += 4) {
+        const double *a = Z + (first + k) * da, *b = a + da, *c = b + da, *d = c + da;
+        const double ea = e[k], eb = e[k + 1], ec = e[k + 2], ed = e[k + 3];
+        for (int64_t i = 0; i < da; ++i) g[i] = g[i] + ea * a[i] + eb * b[i] + ec * c[i] + ed * d[i];
+    }
+    for (; k < n; ++k) {
+        const double* a = Z + (first + k) * da;
+        for (int64_t i = 0; i < da; ++i) g[i] += e[k] * a[i];
+    }
+    for (k = 0; k < n; ++k) g[da] += e[k];
+}
+
+// Upper triangle of H += sum of w[k] z_k z_k' over the rows of the list, in their order; the last column belongs to the
+// intercept. Row by row of H, so that a few rows of data and one of H are in use at a time.
+CUPELLA_IRLS_CLONES inline void add_curvature(const double* __restrict Z, int64_t da, const int64_t* __restrict row, const double* __restrict w, int n, double* __restrict H) noexcept {
+    const int64_t pu = da + 1;
+    for (int64_t i = 0; i < da; ++i) {
+        double* __restrict h = H + i * pu;
+        int k = 0;
+        for (; k + 4 <= n; k += 4) {
+            const double *a = Z + row[k] * da, *b = Z + row[k + 1] * da, *c = Z + row[k + 2] * da, *d = Z + row[k + 3] * da;
+            const double wa = w[k] * a[i], wb = w[k + 1] * b[i], wc = w[k + 2] * c[i], wd = w[k + 3] * d[i];
+            for (int64_t j = i; j < da; ++j) h[j] = h[j] + wa * a[j] + wb * b[j] + wc * c[j] + wd * d[j];
+            h[da] = h[da] + wa + wb + wc + wd;
+        }
+        for (; k < n; ++k) {
+            const double* a = Z + row[k] * da;
+            const double wa = w[k] * a[i];
+            for (int64_t j = i; j < da; ++j) h[j] += wa * a[j];
+            h[da] += wa;
+        }
+    }
+    for (int k = 0; k < n; ++k) H[da * pu + da] += w[k];
+}
+
+} // namespace irls_detail
+
 inline IrlsResult fit_l2_logistic_irls_indexed(
     const float* X_base, int64_t d_b,
     const float* X_dyn, int64_t d_d,
@@ -2760,7 +2828,7 @@ inline IrlsResult fit_l2_logistic_irls_indexed(
     }
     if (n_fit <= 0 || d <= 0) { res.converged = true; return res; }
 
-    // Collect strictly active columns (inv_sd != 0) once and pre-pack standardized Z once in parallel.
+    // Collect strictly active columns (inv_sd != 0) in their original order.
     std::vector<int32_t> act_b, act_d, act_full;
     act_b.reserve(static_cast<size_t>(d_b));
     act_d.reserve(static_cast<size_t>(d_d));
@@ -2774,8 +2842,6 @@ inline IrlsResult fit_l2_logistic_irls_indexed(
     const int64_t da = static_cast<int64_t>(act_full.size());
     if (da == 0) { res.converged = true; return res; }
     const int64_t pu = da + 1;
-    const int64_t nb = static_cast<int64_t>(act_b.size());
-    const int64_t nd = static_cast<int64_t>(act_d.size());
 
     int nt = n_threads;
 #ifdef _OPENMP
@@ -2789,32 +2855,43 @@ inline IrlsResult fit_l2_logistic_irls_indexed(
     const double inv_n = 1.0 / std::max(1e-12, tot_w);
     const double reg_w = lam * inv_n;
 
-    // Pre-pack standardized Z (n_fit x da) in double (matches baseline clamp & arithmetic exactly)
-    std::vector<double> Z(static_cast<size_t>(n_fit) * static_cast<size_t>(da));
+    // Stream active feature spans in their original order. One tile of rows per
+    // reduction block replaces a full n_fit-by-da copy of the design matrix.
+    struct Span { const float* data; int64_t stride, first, next, mu_offset; };
+    std::vector<Span> spans;
+    auto add_spans = [&](const float* data, int64_t stride, int64_t m_off, const std::vector<int32_t>& active) {
+        for (size_t i = 0; i < active.size();) {
+            const int64_t first = active[i++];
+            int64_t end = first + 1;
+            while (i < active.size() && active[i] == end) { ++end; ++i; }
+            spans.push_back({data, stride, first, end, m_off});
+        }
+    };
+    add_spans(X_base, d_b, 0, act_b);
+    add_spans(X_dyn, d_d, d_b, act_d);
+    auto standardize = [&](int64_t k, double* __restrict__ dst) {
+        const int64_t r = idx[k];
+        for (const auto& s : spans) {
+            const float* src = s.data + r * s.stride;
+            for (int64_t j = s.first; j < s.next; ++j) {
+                const int64_t jj = j + s.mu_offset;
+                dst[j - s.first] = std::clamp((static_cast<double>(src[j]) - mu[jj]) * inv_sd[jj], -10.0, 10.0);
+            }
+            dst += s.next - s.first;
+        }
+    };
     std::vector<double> th_a(static_cast<size_t>(pu), 0.0);
     for (int64_t i = 0; i < da; ++i) th_a[static_cast<size_t>(i)] = res.theta[static_cast<size_t>(act_full[static_cast<size_t>(i)])];
     th_a[static_cast<size_t>(da)] = res.theta[static_cast<size_t>(d)];
 
-#ifdef _OPENMP
-    #pragma omp parallel for num_threads(nt) schedule(static) if(nt > 1 && n_fit >= 4096)
-#endif
-    for (int64_t k = 0; k < n_fit; ++k) {
-        int64_t r = idx[k];
-        const float* xb = X_base + r * d_b;
-        const float* xd = (d_d > 0) ? (X_dyn + r * d_d) : nullptr;
-        double* zr = Z.data() + static_cast<size_t>(k) * static_cast<size_t>(da);
-        for (int64_t i = 0; i < nb; ++i) {
-            int64_t j = act_b[static_cast<size_t>(i)];
-            zr[i] = std::clamp((static_cast<double>(xb[j]) - mu[j]) * inv_sd[j], -10.0, 10.0);
-        }
-        for (int64_t i = 0; i < nd; ++i) {
-            int64_t j = act_d[static_cast<size_t>(i)];
-            int64_t jj = d_b + j;
-            zr[nb + i] = std::clamp((static_cast<double>(xd[j]) - mu[jj]) * inv_sd[jj], -10.0, 10.0);
-        }
-    }
-
     constexpr int N_BLK = 64;
+    constexpr int64_t kRows = 32;
+    std::vector<double> scratch(static_cast<size_t>(N_BLK) * static_cast<size_t>(kRows) * static_cast<size_t>(da));
+    auto load_block = [&](int blk, int64_t first, int64_t rows) {
+        double* tile = scratch.data() + static_cast<size_t>(blk) * static_cast<size_t>(kRows) * static_cast<size_t>(da);
+        for (int64_t r = 0; r < rows; ++r) standardize(first + r, tile + r * da);
+        return tile;
+    };
     const size_t h_sz = static_cast<size_t>(pu * pu);
     std::vector<double> blk_loss(N_BLK, 0.0);
     std::vector<double> blk_g(static_cast<size_t>(N_BLK) * static_cast<size_t>(pu), 0.0);
@@ -2824,6 +2901,7 @@ inline IrlsResult fit_l2_logistic_irls_indexed(
     std::vector<double> step(static_cast<size_t>(pu), 0.0);
     std::vector<double> cand(static_cast<size_t>(pu), 0.0);
     std::vector<double> aug(static_cast<size_t>(pu * (pu + 1)), 0.0);
+    std::vector<double> z_now(static_cast<size_t>(n_fit)), z_cand(static_cast<size_t>(n_fit));     // scores at th_a and at the last candidate
 
     auto eval_loss = [&](const std::vector<double>& th) -> double {
         double reg_term = 0.0;
@@ -2831,7 +2909,6 @@ inline IrlsResult fit_l2_logistic_irls_indexed(
         reg_term *= 0.5 * reg_w;
         const double bias = th[static_cast<size_t>(da)];
         const double* __restrict__ thp = th.data();
-        const double* __restrict__ zp = Z.data();
 #ifdef _OPENMP
         #pragma omp parallel for num_threads(nt) schedule(static) if(nt > 1 && n_fit >= 4096)
 #endif
@@ -2839,10 +2916,12 @@ inline IrlsResult fit_l2_logistic_irls_indexed(
             int64_t s0 = (n_fit * blk) / N_BLK;
             int64_t s1 = (n_fit * (blk + 1)) / N_BLK;
             double acc = 0.0;
+            for (int64_t k = s0; k < s1; k += kRows) {
+                const int64_t m = std::min(kRows, s1 - k);
+                irls_detail::linear_scores(load_block(blk, k, m), da, thp, bias, 0, m, z_cand.data() + k);
+            }
             for (int64_t k = s0; k < s1; ++k) {
-                const double* __restrict__ zr = zp + static_cast<size_t>(k) * static_cast<size_t>(da);
-                double z = bias;
-                for (int64_t j = 0; j < da; ++j) z += zr[j] * thp[j];
+                const double z = z_cand[static_cast<size_t>(k)];
                 double sp = (z > 0.0) ? (z + std::log1p(std::exp(-z))) : std::log1p(std::exp(z));
                 double sw = (y[k] > 0.5f) ? 1.0 : nw;
                 acc += sw * (sp - static_cast<double>(y[k]) * z);
@@ -2855,12 +2934,10 @@ inline IrlsResult fit_l2_logistic_irls_indexed(
     };
 
     double loss = eval_loss(th_a);
+    z_now.swap(z_cand);
 
     for (int it = 0; it < max_iter; ++it) {
         res.n_iter = it + 1;
-        const double bias = th_a[static_cast<size_t>(da)];
-        const double* __restrict__ thp = th_a.data();
-        const double* __restrict__ zp = Z.data();
 #ifdef _OPENMP
         #pragma omp parallel for num_threads(nt) schedule(static) if(nt > 1 && n_fit >= 4096)
 #endif
@@ -2871,37 +2948,41 @@ inline IrlsResult fit_l2_logistic_irls_indexed(
             double* __restrict__ lH = blk_H.data() + static_cast<size_t>(blk) * h_sz;
             std::fill(lg, lg + pu, 0.0);
             std::fill(lH, lH + h_sz, 0.0);
-            for (int64_t k = s0; k < s1; ++k) {
-                const double* __restrict__ zr = zp + static_cast<size_t>(k) * static_cast<size_t>(da);
-                double z = bias;
-                for (int64_t j = 0; j < da; ++j) z += zr[j] * thp[j];
-                double pr;
-                if (z >= 0.0) { double e = std::exp(-z); pr = 1.0 / (1.0 + e); }
-                else { double e = std::exp(z); pr = e / (1.0 + e); }
-                double sw = (y[k] > 0.5f) ? 1.0 : nw;
-                double diff = sw * (pr - static_cast<double>(y[k]));
-                double w = sw * pr * (1.0 - pr);
-                for (int64_t i = 0; i < da; ++i) lg[i] += diff * zr[i];
-                lg[da] += diff;
-                if (w > 1e-5) {
-                    for (int64_t i = 0; i < da; ++i) {
-                        double wi = w * zr[i];
-                        if (wi == 0.0) continue;
-                        double* __restrict__ hrow = lH + static_cast<size_t>(i * pu);
-                        for (int64_t j = i; j < da; ++j) hrow[j] += wi * zr[j];
-                        hrow[da] += wi;
-                    }
-                    lH[static_cast<size_t>(da * pu + da)] += w;
+            for (int64_t k0 = s0; k0 < s1; k0 += kRows) {
+                const int64_t m = std::min(kRows, s1 - k0);
+                std::array<double, kRows> diff, weight;
+                std::array<int64_t, kRows> row;
+                int n_curved = 0;
+                for (int64_t k = k0; k < k0 + m; ++k) {
+                    const double z = z_now[static_cast<size_t>(k)];
+                    double pr;
+                    if (z >= 0.0) { double e = std::exp(-z); pr = 1.0 / (1.0 + e); }
+                    else { double e = std::exp(z); pr = e / (1.0 + e); }
+                    const double sw = (y[k] > 0.5f) ? 1.0 : nw;
+                    diff[static_cast<size_t>(k - k0)] = sw * (pr - static_cast<double>(y[k]));
+                    const double w = sw * pr * (1.0 - pr);
+                    if (w > 1e-5) { row[static_cast<size_t>(n_curved)] = k - k0; weight[static_cast<size_t>(n_curved++)] = w; }
                 }
+                const double* zp = load_block(blk, k0, m);
+                irls_detail::add_gradient(zp, da, 0, m, diff.data(), lg);
+                irls_detail::add_curvature(zp, da, row.data(), weight.data(), n_curved, lH);
             }
         }
         std::fill(g.begin(), g.end(), 0.0);
-        std::fill(H.begin(), H.end(), 0.0);
         for (int blk = 0; blk < N_BLK; ++blk) {
             const double* lg = blk_g.data() + static_cast<size_t>(blk) * static_cast<size_t>(pu);
-            const double* lH = blk_H.data() + static_cast<size_t>(blk) * h_sz;
             for (int64_t i = 0; i < pu; ++i) g[static_cast<size_t>(i)] += lg[i];
-            for (size_t q = 0; q < h_sz; ++q) H[q] += lH[q];
+        }
+#ifdef _OPENMP
+        #pragma omp parallel for num_threads(nt) schedule(static) if(nt > 1 && n_fit >= 4096)
+#endif
+        for (int64_t i = 0; i < pu; ++i) {
+            double* const h = H.data() + static_cast<size_t>(i * pu);
+            std::fill(h, h + pu, 0.0);
+            for (int blk = 0; blk < N_BLK; ++blk) {
+                const double* lH = blk_H.data() + static_cast<size_t>(blk) * h_sz + static_cast<size_t>(i * pu);
+                for (int64_t q = i; q < pu; ++q) h[q] += lH[q];
+            }
         }
         double gmax = 0.0;
         for (int64_t i = 0; i < da; ++i) {
@@ -2971,6 +3052,7 @@ inline IrlsResult fit_l2_logistic_irls_indexed(
             double cl = eval_loss(cand);
             if (cl <= loss + 1e-4 * alpha * slope) {
                 th_a = cand;
+                z_now.swap(z_cand);
                 new_loss = cl;
                 accepted = true;
                 break;
@@ -3027,11 +3109,8 @@ inline std::vector<double> score_linear_indexed(
 
 // Strictly interior-permutation-invariant RT features per target precursor:
 // [20 AA counts, length, log(length), cterm_is_R, charge, irt, irt^2] (26 columns).
-inline std::vector<double> compute_pair_rt_features(
-    const std::vector<std::string>& seqs,
-    const int32_t* charge,
-    const double* irt
-) {
+inline constexpr size_t kRtColumns = 26;
+inline void write_rt_features(std::string_view s, int32_t charge, double irt, double* row) noexcept {
     static constexpr int8_t AA_LUT[128] = {
         -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
         -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
@@ -3042,27 +3121,52 @@ inline std::vector<double> compute_pair_rt_features(
         -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
         -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
     };
-    constexpr int D = 26;
-    const size_t n = seqs.size();
-    std::vector<double> out(n * D, 0.0);
-    for (size_t i = 0; i < n; ++i) {
-        double* row = out.data() + i * D;
-        const std::string& s = seqs[i];
-        const size_t L = s.size();
-        for (size_t j = 0; j < L; ++j) {
-            unsigned char c = static_cast<unsigned char>(s[j]);
-            if (c < 128 && AA_LUT[c] >= 0) row[AA_LUT[c]] += 1.0;
-        }
-        row[20] = static_cast<double>(L);
-        row[21] = std::log(static_cast<double>(std::max<size_t>(1, L)));
-        row[22] = (L > 0 && s[L - 1] == 'R') ? 1.0 : 0.0;
-        row[23] = static_cast<double>(charge[i]);
-        double iv = irt[i];
-        row[24] = iv;
-        row[25] = iv * iv;
+    std::fill_n(row, 20, 0.0);
+    const size_t L = s.size();
+    for (size_t j = 0; j < L; ++j) {
+        unsigned char c = static_cast<unsigned char>(s[j]);
+        if (c < 128 && AA_LUT[c] >= 0) row[AA_LUT[c]] += 1.0;
     }
-    return out;
+    row[20] = static_cast<double>(L);
+    row[21] = std::log(static_cast<double>(std::max<size_t>(1, L)));
+    row[22] = (L > 0 && s[L - 1] == 'R') ? 1.0 : 0.0;
+    row[23] = static_cast<double>(charge);
+    double iv = irt;
+    row[24] = iv;
+    row[25] = iv * iv;
 }
+
+// Sequence arena for on-demand retention rows. Charge and sequence bytes are exact,
+// including peptides longer than a byte counter could represent. Only training subsets
+// need a matrix. Prediction consumes one row at a time, in the original column order.
+struct DiaRtRows {
+    std::string letters;
+    std::vector<size_t> offset;
+    std::vector<int32_t> charge;
+    std::vector<double> irt;
+
+    DiaRtRows(const std::vector<std::string>& seq, const int32_t* z, const double* time)
+        : offset(seq.size() + 1), charge(z, z + seq.size()), irt(time, time + seq.size()) {
+        for (size_t i = 0; i < seq.size(); ++i) offset[i + 1] = offset[i] + seq[i].size();
+        letters.reserve(offset.back());
+        for (const auto& s : seq) letters += s;
+    }
+
+    void check(const int64_t* ids, size_t n) const {
+        if (!ids) {
+            if (n != charge.size()) throw std::invalid_argument("retention row count mismatch");
+            return;
+        }
+        for (size_t i = 0; i < n; ++i)
+            if (ids[i] < 0 || static_cast<size_t>(ids[i]) >= charge.size())
+                throw std::out_of_range("retention row outside library");
+    }
+
+    void row(size_t i, double* out) const noexcept {
+        const std::string_view sequence(letters.data() + offset[i], offset[i + 1] - offset[i]);
+        write_rt_features(sequence, charge[i], irt[i], out);
+    }
+};
 
 // Strictly T/D-blind greedy fragment-level peak competition per (run, isolation strip).
 // Each (run, strip) bucket is completely independent, so parallelizing across buckets is
@@ -3209,7 +3313,7 @@ inline std::vector<double> compete_dia_fragments_cpp(
     const double* fint_lib = nullptr,
     const std::vector<std::string>* mod_seqs = nullptr,
     const int32_t* lib_charge = nullptr,
-    bool default_carbam_c = false
+    bool default_carbam_c = false, const float* fint32 = nullptr
 ) {
     std::vector<double> sc_out(scores, scores + n);
     if (n < 2 || n_runs <= 0) return sc_out;
@@ -3305,8 +3409,8 @@ inline std::vector<double> compete_dia_fragments_cpp(
                 if (fm <= 0.0 || !(fm * MZ_BUCKET_SCALE <= MAX_BUCKET_KEY)) continue;
                 const double a_k = static_cast<double>(fa_row[k]);
                 const double amp_k = std::sqrt(a_k);
-                const double p_k = (fint_lib != nullptr && std::isfinite(fint_lib[fo + k]) && fint_lib[fo + k] > 0.0)
-                    ? fint_lib[fo + k] : 0.0;
+                const double intensity = fint32 ? static_cast<double>(fint32[fo + k]) : (fint_lib ? fint_lib[fo + k] : 0.0);
+                const double p_k = (std::isfinite(intensity) && intensity > 0.0) ? intensity : 0.0;
                 const double cos_k = amp_k * std::sqrt(p_k);
                 tot_amp += amp_k;
                 tot_cos += cos_k;
@@ -3387,6 +3491,52 @@ inline std::vector<double> compete_dia_fragments_cpp(
     return sc_out;
 }
 
+
+// A tree of depth five as a complete binary heap. Unused splits send every row to the left.
+struct HeapTree5 {
+    uint8_t col[31]{};
+    uint8_t cut[31]{};
+    uint8_t hi[31]{};
+    double leaf[32]{};
+};
+constexpr int kHeapRows = 64;
+
+// Adds the leaf values of all trees, in their order, to kHeapRows rows. rank[u * kHeapRows + i]: rank of column u in row i.
+// Every split is a comparison of whole columns; the five decisions on the way of a row are the number of its leaf.
+CUPELLA_HGB_CLONES inline void add_heap_trees(const HeapTree5* __restrict tree, int64_t n_trees, const uint8_t* __restrict rank, double* __restrict sum) noexcept {
+    alignas(64) uint8_t own[31][kHeapRows];
+    alignas(64) uint8_t leaf[kHeapRows];
+    std::memset(own[0], 0xFF, kHeapRows);
+    for (int64_t t = 0; t < n_trees; ++t) {
+        const HeapTree5& h = tree[t];
+        std::memset(leaf, 0, kHeapRows);
+        int node = 0;
+        for (int level = 0; level < 5; ++level) {
+            const uint8_t bit = static_cast<uint8_t>(16 >> level);
+            for (const int end = 2 * node + 1; node < end; ++node) {
+                const uint8_t* __restrict r = rank + static_cast<size_t>(h.col[node]) * kHeapRows;
+                const uint8_t* __restrict o = own[node];
+                const uint8_t cut = h.cut[node], highest = h.hi[node];
+                if (level < 4) {
+                    uint8_t* __restrict left = own[2 * node + 1];
+                    uint8_t* __restrict right = own[2 * node + 2];
+                    for (int i = 0; i < kHeapRows; ++i) {
+                        const uint8_t above = static_cast<uint8_t>(((r[i] > cut) & (r[i] <= highest)) ? 0xFF : 0);
+                        right[i] = static_cast<uint8_t>(o[i] & above);
+                        left[i] = static_cast<uint8_t>(o[i] & static_cast<uint8_t>(~above));
+                        leaf[i] = static_cast<uint8_t>(leaf[i] | (o[i] & above & bit));
+                    }
+                } else {
+                    for (int i = 0; i < kHeapRows; ++i) {
+                        const uint8_t above = static_cast<uint8_t>(((r[i] > cut) & (r[i] <= highest)) ? 0xFF : 0);
+                        leaf[i] = static_cast<uint8_t>(leaf[i] | (o[i] & above & bit));
+                    }
+                }
+            }
+        }
+        for (int i = 0; i < kHeapRows; ++i) sum[i] += h.leaf[leaf[i]];
+    }
+}
 
 // Zero-copy OpenMP evaluator for flattened numerical flat HistGBDT trees (hgb_core.hpp).
 // Evaluates static_cast<double>(x) <= thresh (matches hgb_core.hpp routing); 1t == Nt bit-identical.
@@ -3469,12 +3619,6 @@ inline std::vector<double> score_hgb_trees_indexed(
         }
         const int n_used = static_cast<int>(used_cols.size());
         // Check if every tree fits in depth <= 5 (all trained CUPELLA HGB trees have max_depth == 5!)
-        struct HeapTree5 {
-            uint8_t col[31]{};
-            uint8_t cut[31]{};
-            uint8_t hi[31]{};
-            double leaf[32]{};
-        };
         bool can_heap5 = (n_used > 0 && n_used <= 255);
         std::vector<HeapTree5> htrees;
         if (can_heap5) {
@@ -3506,21 +3650,23 @@ inline std::vector<double> score_hgb_trees_indexed(
             }
         }
         if (can_heap5) {
-            // Pad threshold tables to 256 with +inf for branchless CMOV ranking on hot row-sequential 64-row tiles!
+            // Threshold tables padded with +inf to a power of two, for ranking without branches.
             std::vector<double> th_pad(static_cast<size_t>(n_used) * 256, std::numeric_limits<double>::infinity());
+            std::vector<int> first_step(static_cast<size_t>(n_used));
             for (int u = 0; u < n_used; ++u) {
                 const auto& tv = thresholds[static_cast<size_t>(used_cols[static_cast<size_t>(u)])];
-                double* tp = th_pad.data() + static_cast<size_t>(u) * 256;
-                for (size_t k = 0; k < tv.size(); ++k) tp[k] = tv[k];
+                std::copy(tv.begin(), tv.end(), th_pad.begin() + static_cast<std::ptrdiff_t>(u) * 256);
+                first_step[static_cast<size_t>(u)] = static_cast<int>(std::bit_ceil(tv.size() + 1) / 2);
             }
-            constexpr int kTileS = 64;
+            constexpr int kTileS = kHeapRows;
             const int64_t n_tiles = (n_eval + kTileS - 1) / kTileS;
 #ifdef _OPENMP
             #pragma omp parallel num_threads(nt) if(nt > 1 && n_eval >= 4096)
 #endif
             {
                 std::vector<float> ftile(static_cast<size_t>(n_used) * kTileS);
-                std::vector<uint8_t> rrow(static_cast<size_t>(kTileS) * static_cast<size_t>(n_used));
+                std::vector<uint8_t> rank(static_cast<size_t>(n_used) * kTileS);
+                std::array<double, kTileS> sum;
 #ifdef _OPENMP
                 #pragma omp for schedule(static)
 #endif
@@ -3528,7 +3674,7 @@ inline std::vector<double> score_hgb_trees_indexed(
                     const int64_t a = ti * kTileS;
                     const int m = static_cast<int>(std::min<int64_t>(kTileS, n_eval - a));
                     const int32_t* rptr = idx + a;
-                    // Row-sequential gather from X_base/X_dyn (zero strided cache misses!)
+                    // Gathered row by row from X_base/X_dyn, so that memory is read in order.
                     for (int i = 0; i < m; ++i) {
                         const int64_t r = rptr[i];
                         const float* __restrict__ xb = (d_b > 0) ? (X_base + r * d_b) : nullptr;
@@ -3538,49 +3684,19 @@ inline std::vector<double> score_hgb_trees_indexed(
                             ftile[static_cast<size_t>(u) * kTileS + static_cast<size_t>(i)] = (c < d_b) ? xb[c] : xd[c - d_b];
                         }
                     }
-                    // Column-outer branchless CMOV rank into row-major rrow[i * n_used + u] (2 KB th_pad[u] 100% L1D-hot!)
+                    // Rank of every value: the number of thresholds below it.
                     for (int u = 0; u < n_used; ++u) {
                         const float* fv = ftile.data() + static_cast<size_t>(u) * kTileS;
                         const double* tp = th_pad.data() + static_cast<size_t>(u) * 256;
-                        for (int i = 0; i < m; ++i) {
-                            const float v = fv[i];
-                            uint8_t rk_v;
-                            if (!std::isfinite(v)) {
-                                rk_v = kMissing;
-                            } else {
-                                const double dv = static_cast<double>(v);
-                                int lo = 0;
-                                lo += (dv > tp[lo + 128]) ? 128 : 0;
-                                lo += (dv > tp[lo +  64]) ?  64 : 0;
-                                lo += (dv > tp[lo +  32]) ?  32 : 0;
-                                lo += (dv > tp[lo +  16]) ?  16 : 0;
-                                lo += (dv > tp[lo +   8]) ?   8 : 0;
-                                lo += (dv > tp[lo +   4]) ?   4 : 0;
-                                lo += (dv > tp[lo +   2]) ?   2 : 0;
-                                lo += (dv > tp[lo +   1]) ?   1 : 0;
-                                lo += (dv > tp[lo]) ? 1 : 0;
-                                rk_v = static_cast<uint8_t>(lo);
-                            }
-                            rrow[static_cast<size_t>(i) * static_cast<size_t>(n_used) + static_cast<size_t>(u)] = rk_v;
-                        }
+                        std::array<int, kTileS> lo{};
+                        for (int step = first_step[static_cast<size_t>(u)]; step > 0; step /= 2)
+                            for (int i = 0; i < m; ++i) lo[static_cast<size_t>(i)] += (static_cast<double>(fv[i]) > tp[lo[static_cast<size_t>(i)] + step - 1]) ? step : 0;
+                        uint8_t* rk = rank.data() + static_cast<size_t>(u) * kTileS;
+                        for (int i = 0; i < m; ++i) rk[i] = std::isfinite(fv[i]) ? static_cast<uint8_t>(lo[static_cast<size_t>(i)]) : kMissing;
                     }
-                    // Branchless 5-step heap evaluation: 100.000% bit-identical float64 tree sum!
-                    double* out_blk = out.data() + a;
-                    for (int i = 0; i < m; ++i) {
-                        const uint8_t* __restrict__ rk = rrow.data() + static_cast<size_t>(i) * static_cast<size_t>(n_used);
-                        double acc = baseline;
-                        for (int64_t t = 0; t < n_trees; ++t) {
-                            const HeapTree5& ht = htrees[static_cast<size_t>(t)];
-                            int p = 0;
-                            uint8_t rv = rk[ht.col[p]]; p = (p << 1) + 1 + ((rv > ht.cut[p]) & (rv <= ht.hi[p]));
-                            rv = rk[ht.col[p]]; p = (p << 1) + 1 + ((rv > ht.cut[p]) & (rv <= ht.hi[p]));
-                            rv = rk[ht.col[p]]; p = (p << 1) + 1 + ((rv > ht.cut[p]) & (rv <= ht.hi[p]));
-                            rv = rk[ht.col[p]]; p = (p << 1) + 1 + ((rv > ht.cut[p]) & (rv <= ht.hi[p]));
-                            rv = rk[ht.col[p]]; p = (p << 1) + 1 + ((rv > ht.cut[p]) & (rv <= ht.hi[p]));
-                            acc += ht.leaf[p - 31];
-                        }
-                        out_blk[i] = acc;
-                    }
+                    sum.fill(baseline);
+                    add_heap_trees(htrees.data(), n_trees, rank.data(), sum.data());
+                    std::copy_n(sum.begin(), m, out.begin() + static_cast<std::ptrdiff_t>(a));
                 }
             }
             return out;
@@ -3619,11 +3735,11 @@ inline std::vector<double> predict_dia_rt_cpp(
     const double* feats, int64_t d_f,
     const double* mu, const double* inv_sd, const double* beta, double bias,
     double rt_min, double rt_max,
-    int n_threads = 0
+    int n_threads = 0, const DiaRtRows* rows = nullptr, const int64_t* indices = nullptr
 ) {
     std::vector<double> out(static_cast<size_t>(n), rt_min);
     if (n <= 0 || nk <= 0) return out;
-    const bool use_ridge = (feats != nullptr && d_f > 0 && mu != nullptr && inv_sd != nullptr && beta != nullptr);
+    const bool use_ridge = ((feats || rows) && d_f > 0 && mu != nullptr && inv_sd != nullptr && beta != nullptr);
     int nt = n_threads;
 #ifdef _OPENMP
     if (nt <= 0) nt = omp_get_max_threads();
@@ -3649,7 +3765,10 @@ inline std::vector<double> predict_dia_rt_cpp(
             p = yk[lo] + t * (yk[hi] - yk[lo]);
         }
         if (use_ridge) {
-            const double* __restrict__ fr = feats + i * d_f;
+            double local[kRtColumns];
+            const double* fr = local;
+            if (rows) rows->row(static_cast<size_t>(indices ? indices[i] : i), local);
+            else fr = feats + i * d_f;
             double acc = bias;
             for (int64_t j = 0; j < d_f; ++j) {
                 double z = (fr[j] - mu[j]) * inv_sd[j];

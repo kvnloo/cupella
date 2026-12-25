@@ -11,7 +11,7 @@ from cupella import engine, library
 
 
 def test_version_and_search_signature() -> None:
-    assert cupella.__version__ == "0.8.1"
+    assert cupella.__version__ == "0.9.0"
     params = list(inspect.signature(cupella.search).parameters.keys())
     assert len(params) == 9, f"Expected 9-arg cupella.search API, got {params}"
 
@@ -108,30 +108,6 @@ def test_inner_oof_gid_disjointness_guard(monkeypatch) -> None:
             assert g0.isdisjoint(by_rs[rs0 + 10]), f"Inner OOF gid leak for rs={rs0}"
             checked += 1
     assert checked >= 1
-
-
-def test_godambe_unconditional_sandwich_and_extract() -> None:
-    """Verify Godambe prior is unbiased on independent channels and 0.5 on identical pairs."""
-    from cupella import ptm
-    rng = np.random.default_rng(123)
-    # Perfectly duplicated 2-channel cuts -> theoretical beta_0 = 0.5
-    dup_recs = []
-    for _ in range(40):
-        cuts = []
-        for _ in range(8):
-            v = float(rng.random() < 0.3)
-            cuts.append([(0, v), (1, v)])
-        dup_recs.append({"_godambe_cuts": cuts, "_godambe_pbg": 0.01})
-    b0_dup, _ = ptm.estimate_godambe_beta_prior(dup_recs)
-    assert abs(b0_dup - 0.5) < 1e-6, f"Expected 0.5, got {b0_dup}"
-    # _extract_non_site_det_cuts must keep all-zero in-range cuts (no any_hit truncation bias)
-    empty_mz = np.array([101.001, 102.001, 103.001, 104.001, 105.001, 106.001, 107.001, 108.001, 109.001, 110.001, 111.001, 1599.0], dtype=np.float64)
-    class _Run:
-        def spectrum_peaks(self, _i): return empty_mz, empty_mz
-    row = {"spec_idx": 0, "sequence": "ACDEFGHSPK", "charge": 2, "k_phospho": 1, "fixed_var_pos": [], "fixed_var_mass": []}
-    res = ptm._extract_non_site_det_cuts(_Run(), row, 5.0, 0.0, 0.0, 0.0, True)
-    assert res is not None and len(res[0]) >= 3
-    assert all(v == 0.0 for cut in res[0] for _, v in cut)
 
 
 def test_uniform_subsample_zero_duplicates_close_to_cap() -> None:

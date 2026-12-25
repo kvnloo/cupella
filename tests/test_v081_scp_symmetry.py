@@ -98,6 +98,8 @@ def test_build_anndata_tmt_multi_run_write_h5ad_and_missing_bool_rows(tmp_path: 
     adata_u.write_h5ad(h5_u)
     back_u = ad.read_h5ad(h5_u)
     assert back_u.shape == (2, 1)
+    assert "tmt_channel" not in back_u.obs.columns
+    assert pd.isna(back_u.obs.loc["runMissing", "n_ms2"])
 
 
 def test_tmt18_and_sps_ms3_parent_scan_reporter_quant_and_order_invariance(tmp_path: Path) -> None:
@@ -290,6 +292,6 @@ def test_export_own_library_td103_continuous_roundtrip_and_cli(tmp_path: Path) -
 def test_simulated_darwin_setup_and_import_safety(monkeypatch) -> None:
     """Simulated-Darwin check: platform.system()=='Darwin' keeps cupella import & public API functional."""
     monkeypatch.setattr(platform, "system", lambda: "Darwin")
-    assert cupella.__version__ == "0.8.1"
+    assert cupella.__version__ == "0.9.0"
     assert callable(cupella.export_own_library)
     assert callable(cupella.search)

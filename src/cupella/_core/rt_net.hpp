@@ -132,20 +132,19 @@ CUPELLA_RT_CLONES inline void conv_fwd(const float* __restrict in, const float* 
     }
 }
 
-inline void transpose_conv_w(const float* __restrict W, float* __restrict WT) noexcept {
-    for (int k = 0; k < kKernel; ++k) {
-        const float* wk = W + k * kDim * kDim;
-        float* wtk = WT + k * kDim * kDim;
-        for (int i = 0; i < kDim; ++i)
-            for (int j = 0; j < kDim; ++j)
-                wtk[j * kDim + i] = wk[i * kDim + j];
-    }
+// The layout of the optimiser and of all gradients: in the convolutions and in the hidden layer, all weights into one
+// output lie next to each other (`to_columns`), everything else is as in the model. The backward pass visits outputs, and
+// about half of them are switched off, so that whole rows can be left out.
+inline void to_columns(const float* __restrict W, float* __restrict T, int inputs, int outputs) noexcept {
+    for (int i0 = 0; i0 < inputs; i0 += 16)
+        for (int j = 0; j < outputs; ++j)
+            for (int i = i0; i < std::min(inputs, i0 + 16); ++i) T[j * inputs + i] = W[i * outputs + j];
 }
 
-// Backward through residual conv + ReLU: given d_out[L][D] and WT[k][j][i] = W[k][i][j], accumulates dW, db and writes d_in[L][D].
+// Backward through residual conv + ReLU: given d_out[L][D] and WT[k][j][i] = W[k][i][j], accumulates dWT, db and writes d_in[L][D].
 CUPELLA_RT_CLONES inline void conv_bwd(const float* __restrict in, const float* __restrict pre, const float* __restrict WT,
                                        const float* __restrict d_out, float* __restrict d_in,
-                                       float* __restrict dW, float* __restrict db, float* __restrict dz_buf, int L) noexcept {
+                                       float* __restrict dWT, float* __restrict db, float* __restrict dz_buf, int L) noexcept {
     for (int t = 0; t < L; ++t) {
         const float* z = pre + t * kDim;
         const float* go = d_out + t * kDim;
@@ -160,42 +159,102 @@ CUPELLA_RT_CLONES inline void conv_bwd(const float* __restrict in, const float* 
     }
     // dW[k][i][j] += sum_t in[t+k-2][i] * dz[t][j]
     for (int k = 0; k < kKernel; ++k) {
-        float* dwk = dW + k * kDim * kDim;
-        for (int t = 0; t < L; ++t) {
-            const int s = t + k - kHalf;
-            if (s < 0 || s >= L) continue;
-            const float* x = in + s * kDim;
+        for (int t = std::max(0, kHalf - k); t < std::min(L, L + kHalf - k); ++t) {
+            const float* x = in + (t + k - kHalf) * kDim;
             const float* dz = dz_buf + t * kDim;
-            for (int i = 0; i < kDim; i += 4) {
-                const float x0 = x[i], x1 = x[i + 1], x2 = x[i + 2], x3 = x[i + 3];
-                float* r0 = dwk + i * kDim;
-                float* r1 = r0 + kDim;
-                float* r2 = r1 + kDim;
-                float* r3 = r2 + kDim;
-                for (int j = 0; j < kDim; ++j) {
-                    const float g = dz[j];
-                    r0[j] += x0 * g; r1[j] += x1 * g; r2[j] += x2 * g; r3[j] += x3 * g;
-                }
+            for (int j = 0; j < kDim; ++j) {
+                const float g = dz[j];
+                if (g == 0.0f) continue;
+                float* row = dWT + (k * kDim + j) * kDim;
+                for (int i = 0; i < kDim; ++i) row[i] += g * x[i];
             }
         }
     }
-    // d_in[s][i] += sum_{k, j} WT[k][j][i] * dz[s-k+2][j]
-    for (int s = 0; s < L; ++s) {
-        float* gi = d_in + s * kDim;
-        for (int k = 0; k < kKernel; ++k) {
-            const int t = s - k + kHalf;
-            if (t < 0 || t >= L) continue;
-            const float* dz = dz_buf + t * kDim;
-            const float* wtk = WT + k * kDim * kDim;
-            for (int j = 0; j < kDim; j += 4) {
-                const float g0 = dz[j], g1 = dz[j + 1], g2 = dz[j + 2], g3 = dz[j + 3];
-                const float* r0 = wtk + j * kDim;
-                const float* r1 = r0 + kDim;
-                const float* r2 = r1 + kDim;
-                const float* r3 = r2 + kDim;
-                for (int i = 0; i < kDim; ++i) gi[i] += g0 * r0[i] + g1 * r1[i] + g2 * r2[i] + g3 * r3[i];
+    // d_in[t+k-2][i] += sum_{k, j} WT[k][j][i] * dz[t][j], for every place in the order of k, four outputs at a time
+    for (int t = L - 1; t >= 0; --t) {
+        const float* dz = dz_buf + t * kDim;
+        const int k0 = std::max(0, kHalf - t), k1 = std::min(kKernel, L - t + kHalf);
+        for (int j = 0; j < kDim; j += 4) {
+            int row[4], n = 0;
+            for (int q = j; q < j + 4; ++q) if (dz[q] != 0.0f) row[n++] = q;
+            if (n == 0) continue;
+            const float g0 = dz[row[0]], g1 = n > 1 ? dz[row[1]] : 0.0f, g2 = n > 2 ? dz[row[2]] : 0.0f, g3 = n > 3 ? dz[row[3]] : 0.0f;
+            for (int k = k0; k < k1; ++k) {
+                float* gi = d_in + (t + k - kHalf) * kDim;
+                const float* w = WT + k * kDim * kDim;
+                const float *r0 = w + row[0] * kDim, *r1 = w + row[n > 1 ? 1 : 0] * kDim, *r2 = w + row[n > 2 ? 2 : 0] * kDim, *r3 = w + row[n > 3 ? 3 : 0] * kDim;
+                if (n == 1) for (int i = 0; i < kDim; ++i) gi[i] += g0 * r0[i];
+                else if (n == 2) for (int i = 0; i < kDim; ++i) gi[i] += g0 * r0[i] + g1 * r1[i];
+                else if (n == 3) for (int i = 0; i < kDim; ++i) gi[i] += g0 * r0[i] + g1 * r1[i] + g2 * r2[i];
+                else for (int i = 0; i < kDim; ++i) gi[i] += g0 * r0[i] + g1 * r1[i] + g2 * r2[i] + g3 * r3[i];
             }
         }
+    }
+}
+
+// Sum and maximum over the residues, and where the maximum lies.
+CUPELLA_RT_CLONES inline void pool(const float* __restrict h, int L, float* __restrict sum, float* __restrict top, int* __restrict at) noexcept {
+    for (int j = 0; j < kDim; ++j) { sum[j] = 0.0f; top[j] = -std::numeric_limits<float>::infinity(); at[j] = 0; }
+    for (int t = 0; t < L; ++t) {
+        const float* v = h + t * kDim;
+        for (int j = 0; j < kDim; ++j) {
+            sum[j] += v[j];
+            at[j] = v[j] > top[j] ? t : at[j];
+            top[j] = v[j] > top[j] ? v[j] : top[j];
+        }
+    }
+    for (int j = 0; j < kDim; ++j) { sum[j] *= 0.1f; top[j] = L > 0 ? top[j] : 0.0f; }
+}
+
+// q[k] += sum_m u[m] * W[m][k], in the order of m
+CUPELLA_RT_CLONES inline void add_hidden(const float* __restrict u, const float* __restrict W, int n, float* __restrict q) noexcept {
+    for (int m = 0; m < n; ++m) {
+        const float um = u[m];
+        const float* row = W + static_cast<size_t>(m) * kHid;
+        for (int k = 0; k < kHid; ++k) q[k] += um * row[k];
+    }
+}
+
+// Backward through the hidden layer: gradient of its weights and of the pooled inputs.
+CUPELLA_RT_CLONES inline void hidden_bwd(const float* __restrict dq, const float* __restrict u, const float* __restrict WT, int n,
+                                         float* __restrict dWT, float* __restrict du) noexcept {
+    for (int k = 0; k < kHid; ++k) {
+        const float g = dq[k];
+        if (g == 0.0f) continue;
+        const float* row = WT + static_cast<size_t>(k) * static_cast<size_t>(n);
+        float* grow = dWT + static_cast<size_t>(k) * static_cast<size_t>(n);
+        for (int m = 0; m < n; ++m) grow[m] += u[m] * g;
+        for (int m = 0; m < 2 * kDim; ++m) du[m] += row[m] * g;
+    }
+}
+
+// Sums the gradients of all chunks in their order; returns the sum of squares.
+CUPELLA_RT_CLONES inline double reduce_chunks(const float* const* __restrict chunk, size_t lo, size_t hi, double* __restrict out) noexcept {
+    double squares = 0.0;
+    for (size_t a = lo; a < hi; a += 512) {
+        const size_t n = std::min<size_t>(512, hi - a);
+        double* o = out + a;
+        for (size_t p = 0; p < n; ++p) o[p] = 0.0 + static_cast<double>(chunk[0][a + p]);
+        for (int c = 1; c < kChunks; ++c) {
+            const float* g = chunk[c] + a;
+            for (size_t p = 0; p < n; ++p) o[p] += static_cast<double>(g[p]);
+        }
+        for (size_t p = 0; p < n; ++p) squares += o[p] * o[p];
+    }
+    return squares;
+}
+
+struct AdamStep { float rate, unbias, decay, keep_mean, new_mean, keep_square, new_square, eps; };
+
+CUPELLA_RT_CLONES inline void adam_update(const AdamStep& a, float clip, const double* __restrict grad, size_t lo, size_t hi,
+                                          float* __restrict mean, float* __restrict square, float* __restrict w) noexcept {
+    for (size_t p = lo; p < hi; ++p) {
+        const float g = static_cast<float>(grad[p]) * clip;
+        const float mp = a.keep_mean * mean[p] + a.new_mean * g;
+        const float vp = a.keep_square * square[p] + a.new_square * g * g;
+        mean[p] = mp;
+        square[p] = vp;
+        w[p] = w[p] * a.decay - a.rate * mp / (std::sqrt(vp * a.unbias) + a.eps);
     }
 }
 
@@ -253,7 +312,8 @@ struct RtConvModel {
     double loss_start = 0.0;
     double loss_best = 0.0;
 
-    float forward_one(const uint8_t* tok, int L, const float* g_raw, Scratch& sc) const noexcept {
+    // Embeddings and convolutions.
+    void forward_conv(const uint8_t* tok, int L, Scratch& sc) const noexcept {
         sc.ensure(L, lay.head_in);
         const float* E_aa = w.data() + lay.off_aa;
         const float* E_fr = w.data() + lay.off_front;
@@ -277,33 +337,19 @@ struct RtConvModel {
             conv_fwd(sc.h[l].data(), w.data() + lay.off_w[static_cast<size_t>(l)],
                      w.data() + lay.off_b[static_cast<size_t>(l)], sc.pre[l].data(), sc.h[l + 1].data(), L);
         }
-        const float* hl = sc.h[kDepth].data();
+    }
+
+    float forward_one(const uint8_t* tok, int L, const float* g_raw, Scratch& sc) const noexcept {
+        forward_conv(tok, L, sc);
         float* u = sc.u.data();
-        for (int j = 0; j < kDim; ++j) {
-            float sum = 0.0f;
-            float mx = -std::numeric_limits<float>::infinity();
-            int am = 0;
-            for (int t = 0; t < L; ++t) {
-                const float v = hl[t * kDim + j];
-                sum += v;
-                if (v > mx) { mx = v; am = t; }
-            }
-            u[j] = sum * 0.1f;
-            u[kDim + j] = L > 0 ? mx : 0.0f;
-            sc.argmax[static_cast<size_t>(j)] = am;
-        }
+        pool(sc.h[kDepth].data(), L, u, u + kDim, sc.argmax.data());
         for (int g = 0; g < lay.n_global; ++g) {
             const float v = (g_raw[g] - g_mu[static_cast<size_t>(g)]) * g_inv_sd[static_cast<size_t>(g)];
             u[2 * kDim + g] = std::clamp(std::isfinite(v) ? v : 0.0f, -6.0f, 6.0f);
         }
-        const float* H1 = w.data() + lay.off_h1;
         const float* hb1 = w.data() + lay.off_hb1;
         for (int k = 0; k < kHid; ++k) sc.q_pre[static_cast<size_t>(k)] = hb1[k];
-        for (int m = 0; m < lay.head_in; ++m) {
-            const float um = u[m];
-            const float* row = H1 + static_cast<size_t>(m) * kHid;
-            for (int k = 0; k < kHid; ++k) sc.q_pre[static_cast<size_t>(k)] += um * row[k];
-        }
+        add_hidden(u, w.data() + lay.off_h1, lay.head_in, sc.q_pre.data());
         const float* h2 = w.data() + lay.off_h2;
         float out = w[lay.off_hb2];
         for (int k = 0; k < kHid; ++k) {
@@ -314,15 +360,38 @@ struct RtConvModel {
         return out;
     }
 
-    // Adds gradient of dL/dout (scalar `g_out`) for this peptide into `grad` (size lay.total).
-    void backward_one(const uint8_t* tok, int L, float g_out, Scratch& sc, float* grad, const float* wt_all = nullptr) const noexcept {
-        std::array<float, kDepth * kKernel * kDim * kDim> local_wt;
-        const float* wt_ptr = wt_all;
-        if (wt_ptr == nullptr) {
-            for (int l = 0; l < kDepth; ++l)
-                transpose_conv_w(w.data() + lay.off_w[static_cast<size_t>(l)], local_wt.data() + l * kKernel * kDim * kDim);
-            wt_ptr = local_wt.data();
+    // Weights or gradients from the layout of the model to that of the optimiser, and back.
+    void change_layout(const float* from, float* to, bool to_optimiser) const {
+        std::memcpy(to, from, lay.total * sizeof(float));
+        for (int l = 0; l < kDepth; ++l)
+            for (int k = 0; k < kKernel; ++k) {
+                const size_t at = lay.off_w[static_cast<size_t>(l)] + static_cast<size_t>(k * kDim * kDim);
+                to_columns(from + at, to + at, kDim, kDim);
+            }
+        if (to_optimiser) to_columns(from + lay.off_h1, to + lay.off_h1, lay.head_in, kHid);
+        else to_columns(from + lay.off_h1, to + lay.off_h1, kHid, lay.head_in);
+    }
+
+    // Sum of squares of a gradient in the layout of the optimiser, added in the order of the model's parameters.
+    double squared_norm(const double* g) const noexcept {
+        double sum = 0.0;
+        const auto plain = [&](size_t from, size_t to) { for (size_t p = from; p < to; ++p) sum += g[p] * g[p]; };
+        const auto turned = [&](size_t at, size_t inputs, size_t outputs) {
+            for (size_t i = 0; i < inputs; ++i) for (size_t j = 0; j < outputs; ++j) { const double v = g[at + j * inputs + i]; sum += v * v; }
+        };
+        plain(0, lay.off_w[0]);
+        for (size_t l = 0; l < kDepth; ++l) {
+            for (size_t k = 0; k < kKernel; ++k) turned(lay.off_w[l] + k * kDim * kDim, kDim, kDim);
+            plain(lay.off_b[l], lay.off_b[l] + kDim);
         }
+        turned(lay.off_h1, static_cast<size_t>(lay.head_in), kHid);
+        plain(lay.off_hb1, lay.total);
+        return sum;
+    }
+
+    // Adds gradient of dL/dout (scalar `g_out`) for this peptide into `grad` (size lay.total). `columns` holds the weights in
+    // the layout of the optimiser, and so does `grad` the gradient.
+    void backward_one(const uint8_t* tok, int L, float g_out, Scratch& sc, float* grad, const float* columns) const noexcept {
         grad[lay.off_hb2] += g_out;
         const float* h2 = w.data() + lay.off_h2;
         float* gh2 = grad + lay.off_h2;
@@ -334,21 +403,8 @@ struct RtConvModel {
             dq[static_cast<size_t>(k)] = g;
             ghb1[k] += g;
         }
-        const float* H1 = w.data() + lay.off_h1;
-        float* gH1 = grad + lay.off_h1;
-        const float* u = sc.u.data();
         std::array<float, 2 * kDim> du{};
-        for (int m = 0; m < lay.head_in; ++m) {
-            const float um = u[m];
-            float* grow = gH1 + static_cast<size_t>(m) * kHid;
-            for (int k = 0; k < kHid; ++k) grow[k] += um * dq[static_cast<size_t>(k)];
-            if (m < 2 * kDim) {
-                const float* row = H1 + static_cast<size_t>(m) * kHid;
-                float acc = 0.0f;
-                for (int k = 0; k < kHid; ++k) acc += row[k] * dq[static_cast<size_t>(k)];
-                du[static_cast<size_t>(m)] = acc;
-            }
-        }
+        hidden_bwd(dq.data(), sc.u.data(), columns + lay.off_h1, lay.head_in, grad + lay.off_h1, du.data());
         float* d_cur = sc.d_cur.data();
         for (int t = 0; t < L; ++t) {
             float* dst = d_cur + t * kDim;
@@ -358,7 +414,7 @@ struct RtConvModel {
             if (L > 0) d_cur[sc.argmax[static_cast<size_t>(j)] * kDim + j] += du[static_cast<size_t>(kDim + j)];
         }
         for (int l = kDepth - 1; l >= 0; --l) {
-            conv_bwd(sc.h[l].data(), sc.pre[l].data(), wt_ptr + l * kKernel * kDim * kDim,
+            conv_bwd(sc.h[l].data(), sc.pre[l].data(), columns + lay.off_w[static_cast<size_t>(l)],
                      sc.d_cur.data(), sc.d_next.data(),
                      grad + lay.off_w[static_cast<size_t>(l)], grad + lay.off_b[static_cast<size_t>(l)],
                      sc.dz.data(), L);
@@ -385,59 +441,22 @@ struct RtConvModel {
 
     // Computes the 2*kDim (128-float) pooled conv trunk for one sequence into `trunk_out` (size 2*kDim).
     void forward_trunk(const uint8_t* tok, int L, Scratch& sc, float* trunk_out) const noexcept {
-        sc.ensure(L, lay.head_in);
-        const float* E_aa = w.data() + lay.off_aa;
-        const float* E_fr = w.data() + lay.off_front;
-        const float* E_bk = w.data() + lay.off_back;
-        float* h0 = sc.h[0].data();
-        for (int t = 0; t < L; ++t) {
-            const uint8_t tk = tok[t] < kTokens ? tok[t] : 0;
-            const int pf = std::min(t, kPos - 1);
-            const int pb = std::min(L - 1 - t, kPos - 1);
-            const float* ea = E_aa + tk * kDim;
-            const float* ef = E_fr + pf * kDim;
-            const float* eb = E_bk + pb * kDim;
-            float* dst = h0 + t * kDim;
-            if (tk == 0) {
-                for (int j = 0; j < kDim; ++j) dst[j] = ef[j] + eb[j];
-            } else {
-                for (int j = 0; j < kDim; ++j) dst[j] = ea[j] + ef[j] + eb[j];
-            }
-        }
-        for (int l = 0; l < kDepth; ++l) {
-            conv_fwd(sc.h[l].data(), w.data() + lay.off_w[static_cast<size_t>(l)],
-                     w.data() + lay.off_b[static_cast<size_t>(l)], sc.pre[l].data(), sc.h[l + 1].data(), L);
-        }
-        const float* hl = sc.h[kDepth].data();
-        for (int j = 0; j < kDim; ++j) {
-            float sum = 0.0f;
-            float mx = -std::numeric_limits<float>::infinity();
-            for (int t = 0; t < L; ++t) {
-                const float v = hl[t * kDim + j];
-                sum += v;
-                if (v > mx) mx = v;
-            }
-            trunk_out[j] = sum * 0.1f;
-            trunk_out[kDim + j] = L > 0 ? mx : 0.0f;
-        }
+        forward_conv(tok, L, sc);
+        pool(sc.h[kDepth].data(), L, trunk_out, trunk_out + kDim, sc.argmax.data());
     }
 
-    float forward_head(const float* trunk_u, const float* g_raw) const noexcept {
+    float forward_head(const float* trunk_u, const float* g_raw, Scratch& sc) const noexcept {
         std::array<float, kHid> qp{};
         const float* H1 = w.data() + lay.off_h1;
         const float* hb1 = w.data() + lay.off_hb1;
         for (int k = 0; k < kHid; ++k) qp[static_cast<size_t>(k)] = hb1[k];
-        for (int m = 0; m < 2 * kDim; ++m) {
-            const float um = trunk_u[m];
-            const float* row = H1 + static_cast<size_t>(m) * kHid;
-            for (int k = 0; k < kHid; ++k) qp[static_cast<size_t>(k)] += um * row[k];
-        }
+        add_hidden(trunk_u, H1, 2 * kDim, qp.data());
+        sc.ensure(1, lay.head_in);
         for (int g = 0; g < lay.n_global; ++g) {
             const float v = (g_raw[g] - g_mu[static_cast<size_t>(g)]) * g_inv_sd[static_cast<size_t>(g)];
-            const float um = std::clamp(std::isfinite(v) ? v : 0.0f, -6.0f, 6.0f);
-            const float* row = H1 + static_cast<size_t>(2 * kDim + g) * kHid;
-            for (int k = 0; k < kHid; ++k) qp[static_cast<size_t>(k)] += um * row[k];
+            sc.u[static_cast<size_t>(g)] = std::clamp(std::isfinite(v) ? v : 0.0f, -6.0f, 6.0f);
         }
+        add_hidden(sc.u.data(), H1 + static_cast<size_t>(2 * kDim) * kHid, lay.n_global, qp.data());
         const float* h2 = w.data() + lay.off_h2;
         float out = w[lay.off_hb2];
         for (int k = 0; k < kHid; ++k) {
@@ -475,7 +494,7 @@ struct RtConvModel {
 #endif
             for (int64_t i = 0; i < static_cast<int64_t>(n_rows); ++i) {
                 const size_t u = static_cast<size_t>(inverse[i]);
-                const float r = forward_head(trunks.data() + u * (2 * kDim), global_feats + static_cast<size_t>(i) * lay.n_global);
+                const float r = forward_head(trunks.data() + u * (2 * kDim), global_feats + static_cast<size_t>(i) * lay.n_global, sc);
                 out[static_cast<size_t>(i)] = start[i] + static_cast<double>(r) * y_scale;
             }
         }
@@ -636,9 +655,16 @@ inline RtConvModel fit_rt_conv(const TokenBank& bank, const float* global_feats,
     init_weights(m, 0xC0FFEE123456789BULL);
     const size_t P = m.lay.total;
     std::vector<float> best_w;
-    std::vector<float> adam_m(P, 0.0f), adam_v(P, 0.0f), grad(P, 0.0f);
+    std::vector<float> adam_m(P, 0.0f), adam_v(P, 0.0f), columns(P, 0.0f);   // in the layout of the optimiser
+    std::vector<double> grad(P, 0.0);
+    m.change_layout(m.w.data(), columns.data(), true);
     std::vector<std::vector<float>> chunk_grad(kChunks, std::vector<float>(P, 0.0f));
     std::vector<Scratch> chunk_sc(kChunks);
+    std::array<const float*, kChunks> chunk_at{};
+    for (size_t c = 0; c < chunk_at.size(); ++c) chunk_at[c] = chunk_grad[c].data();
+    constexpr int64_t kParts = 64;                  // of the parameters, for the threads; the sums do not depend on it
+    std::array<double, kParts> squares{};
+    const auto part = [&](int64_t q) { return P * static_cast<size_t>(q) / static_cast<size_t>(kParts); };
 
     // Weight-decay mask: decay conv/linear weights, not biases or embeddings? AdamW decays all (same as PyTorch AdamW).
     [[maybe_unused]] const int nt = std::max(1, n_threads);
@@ -681,55 +707,63 @@ inline RtConvModel fit_rt_conv(const TokenBank& bank, const float* global_feats,
             return ha != hb ? ha < hb : a < b;
         });
         const size_t n_batches = tr.size() / kBatch;
-        std::vector<float> wt_batch(kDepth * kKernel * kDim * kDim, 0.0f);
         for (size_t b_i = 0; b_i < n_batches; ++b_i) {
-            for (int l = 0; l < kDepth; ++l)
-                transpose_conv_w(m.w.data() + m.lay.off_w[static_cast<size_t>(l)], wt_batch.data() + l * kKernel * kDim * kDim);
             const size_t base = b_i * kBatch;
             const double cur_lr = (ep == 0 && n_batches > 1) ? lr * (0.25 + 0.75 * static_cast<double>(b_i + 1) / static_cast<double>(n_batches)) : lr;
-#ifdef _OPENMP
-            #pragma omp parallel for schedule(static) num_threads(nt)
-#endif
-            for (int c = 0; c < kChunks; ++c) {
-                float* cg = chunk_grad[static_cast<size_t>(c)].data();
-                std::memset(cg, 0, P * sizeof(float));
-                Scratch& sc = chunk_sc[static_cast<size_t>(c)];
-                const size_t lo = base + static_cast<size_t>(c) * (kBatch / kChunks);
-                const size_t hi = base + static_cast<size_t>(c + 1) * (kBatch / kChunks);
-                for (size_t u = lo; u < hi; ++u) {
-                    const int32_t i = tr[order[u]];
-                    const int32_t a = bank.off[static_cast<size_t>(i)];
-                    const int L = bank.off[static_cast<size_t>(i) + 1] - a;
-                    const float pr = m.forward_one(bank.tok.data() + a, L, global_feats + static_cast<size_t>(i) * n_global, sc);
-                    const float g = smooth_l1_grad(static_cast<double>(pr) - y_norm[static_cast<size_t>(i)], kBeta) * (1.0f / static_cast<float>(kBatch));
-                    m.backward_one(bank.tok.data() + a, L, g, sc, cg, wt_batch.data());
-                }
-            }
-            // Deterministic fixed-order reduction across the 16 chunks -> bit-identical 1t == Nt.
-            double gnorm2 = 0.0;
-            for (size_t p = 0; p < P; ++p) {
-                double acc = 0.0;
-                for (int c = 0; c < kChunks; ++c) acc += static_cast<double>(chunk_grad[static_cast<size_t>(c)][p]);
-                grad[p] = static_cast<float>(acc);
-                gnorm2 += acc * acc;
-            }
-            const float clip = gnorm2 > 1.0 ? static_cast<float>(1.0 / std::sqrt(gnorm2)) : 1.0f;
             ++step;
             const double bc1 = 1.0 - std::pow(kB1, step);
             const double bc2 = 1.0 - std::pow(kB2, step);
-            const float step_size = static_cast<float>(cur_lr / bc1);
-            const float inv_bc2 = static_cast<float>(1.0 / bc2);
-            const float decay = static_cast<float>(1.0 - cur_lr * kWd);
-            for (size_t p = 0; p < P; ++p) {
-                const float g = grad[p] * clip;
-                const float mp = static_cast<float>(kB1) * adam_m[p] + static_cast<float>(1.0 - kB1) * g;
-                const float vp = static_cast<float>(kB2) * adam_v[p] + static_cast<float>(1.0 - kB2) * g * g;
-                adam_m[p] = mp;
-                adam_v[p] = vp;
-                m.w[p] = m.w[p] * decay - step_size * mp / (std::sqrt(vp * inv_bc2) + static_cast<float>(kEps));
+            const AdamStep adam{static_cast<float>(cur_lr / bc1), static_cast<float>(1.0 / bc2), static_cast<float>(1.0 - cur_lr * kWd),
+                                static_cast<float>(kB1), static_cast<float>(1.0 - kB1), static_cast<float>(kB2), static_cast<float>(1.0 - kB2), static_cast<float>(kEps)};
+            float clip = 1.0f;
+#ifdef _OPENMP
+            #pragma omp parallel num_threads(nt)
+#endif
+            {
+#ifdef _OPENMP
+                #pragma omp for schedule(static)
+#endif
+                for (int c = 0; c < kChunks; ++c) {
+                    float* cg = chunk_grad[static_cast<size_t>(c)].data();
+                    std::memset(cg, 0, P * sizeof(float));
+                    Scratch& sc = chunk_sc[static_cast<size_t>(c)];
+                    const size_t lo = base + static_cast<size_t>(c) * (kBatch / kChunks);
+                    const size_t hi = base + static_cast<size_t>(c + 1) * (kBatch / kChunks);
+                    for (size_t u = lo; u < hi; ++u) {
+                        const int32_t i = tr[order[u]];
+                        const int32_t a = bank.off[static_cast<size_t>(i)];
+                        const int L = bank.off[static_cast<size_t>(i) + 1] - a;
+                        const float pr = m.forward_one(bank.tok.data() + a, L, global_feats + static_cast<size_t>(i) * n_global, sc);
+                        const float g = smooth_l1_grad(static_cast<double>(pr) - y_norm[static_cast<size_t>(i)], kBeta) * (1.0f / static_cast<float>(kBatch));
+                        m.backward_one(bank.tok.data() + a, L, g, sc, cg, columns.data());
+                    }
+                }
+                // Deterministic fixed-order reduction across the 16 chunks -> bit-identical 1t == Nt.
+#ifdef _OPENMP
+                #pragma omp for schedule(static)
+#endif
+                for (int64_t q = 0; q < kParts; ++q) squares[static_cast<size_t>(q)] = reduce_chunks(chunk_at.data(), part(q), part(q + 1), grad.data());
+#ifdef _OPENMP
+                #pragma omp single
+#endif
+                {
+                    // The norm is a sum in the order of the model's parameters. Its rounding is below 1e-10 of it, so
+                    // that order matters only for a norm this close to the limit or above.
+                    double about = 0.0;
+                    for (double v : squares) about += v;
+                    if (!(about < 1.0 - 1e-6)) {
+                        const double gnorm2 = m.squared_norm(grad.data());
+                        clip = gnorm2 > 1.0 ? static_cast<float>(1.0 / std::sqrt(gnorm2)) : 1.0f;
+                    }
+                }
+#ifdef _OPENMP
+                #pragma omp for schedule(static)
+#endif
+                for (int64_t q = 0; q < kParts; ++q) adam_update(adam, clip, grad.data(), part(q), part(q + 1), adam_m.data(), adam_v.data(), columns.data());
             }
             // Keep pad token embedding strictly zero.
-            std::memset(m.w.data() + m.lay.off_aa, 0, kDim * sizeof(float));
+            std::memset(columns.data() + m.lay.off_aa, 0, kDim * sizeof(float));
+            m.change_layout(columns.data(), m.w.data(), false);
         }
         const double vl = eval_val();
         m.epochs_trained = ep + 1;
@@ -777,12 +811,26 @@ inline void matvec_f64(const double* X, size_t n, size_t p, const double* w, dou
     }
 }
 
+// x <- cs x - sn y and y <- sn x + cs y.
+CUPELLA_RT_CLONES inline void rotate_rows(double* __restrict x, double* __restrict y, double cs, double sn, size_t n) noexcept {
+    for (size_t k = 0; k < n; ++k) {
+        const double a = x[k], b = y[k];
+        x[k] = cs * a - sn * b;
+        y[k] = sn * a + cs * b;
+    }
+}
+
 // Deterministic cyclic Jacobi eigensolver for real symmetric p x p matrix A (row-major).
+//
+// A rotation (r, c) changes the rows and the columns r and c. Only the rows are rotated; the columns follow by copying,
+// eight at a time, before anything reads them. These are the operations of the element-wise method on the same numbers.
 inline void sym_eigh_jacobi(std::vector<double>& A, size_t p, std::vector<double>& evals, std::vector<double>& V) noexcept {
+    constexpr size_t kBlock = 8;
     V.assign(p * p, 0.0);
     evals.resize(p, 0.0);
-    for (size_t i = 0; i < p; ++i) V[i * p + i] = 1.0;
     if (p == 0) return;
+    std::vector<double> rows(p * p, 0.0);       // eigenvectors in rows
+    for (size_t i = 0; i < p; ++i) rows[i * p + i] = 1.0;
     double norm2 = 0.0;
     for (double v : A) norm2 += v * v;
     const double tol = 1e-15 * std::sqrt(std::max(1e-300, norm2));
@@ -793,43 +841,85 @@ inline void sym_eigh_jacobi(std::vector<double>& A, size_t p, std::vector<double
                 max_off = std::max(max_off, std::abs(A[r * p + c]));
         if (max_off <= tol) break;
         for (size_t r = 0; r < p; ++r) {
-            for (size_t c = r + 1; c < p; ++c) {
-                const double apq = A[r * p + c];
-                if (std::abs(apq) <= tol) continue;
-                const double app = A[r * p + r];
-                const double aqq = A[c * p + c];
-                const double tau = (aqq - app) / (2.0 * apq);
-                const double t = (tau >= 0.0)
-                    ? (1.0 / (tau + std::sqrt(1.0 + tau * tau)))
-                    : (-1.0 / (-tau + std::sqrt(1.0 + tau * tau)));
-                const double cs = 1.0 / std::sqrt(1.0 + t * t);
-                const double sn = t * cs;
-                A[r * p + r] = app - t * apq;
-                A[c * p + c] = aqq + t * apq;
-                A[r * p + c] = 0.0;
-                A[c * p + r] = 0.0;
-                for (size_t k = 0; k < p; ++k) {
-                    if (k == r || k == c) continue;
-                    const double air = A[k * p + r];
-                    const double aic = A[k * p + c];
-                    const double nr = cs * air - sn * aic;
-                    const double nc = sn * air + cs * aic;
-                    A[k * p + r] = nr; A[r * p + k] = nr;
-                    A[k * p + c] = nc; A[c * p + k] = nc;
+            double* const ar = A.data() + r * p;
+            for (size_t c0 = r + 1; c0 < p; c0 += kBlock) {
+                const size_t c1 = std::min(p, c0 + kBlock);
+                std::array<bool, kBlock> turned{};
+                size_t n_turned = 0;
+                for (size_t c = c0; c < c1; ++c) {
+                    const double apq = ar[c];
+                    if (std::abs(apq) <= tol) continue;
+                    double* const ac = A.data() + c * p;
+                    for (size_t k = c0; k < c; ++k) if (turned[k - c0]) ac[k] = A[k * p + c];
+                    const double app = ar[r], aqq = ac[c];
+                    const double tau = (aqq - app) / (2.0 * apq);
+                    const double t = (tau >= 0.0)
+                        ? (1.0 / (tau + std::sqrt(1.0 + tau * tau)))
+                        : (-1.0 / (-tau + std::sqrt(1.0 + tau * tau)));
+                    const double cs = 1.0 / std::sqrt(1.0 + t * t);
+                    const double sn = t * cs;
+                    rotate_rows(ar, ac, cs, sn, p);
+                    ar[r] = app - t * apq;
+                    ac[c] = aqq + t * apq;
+                    ar[c] = 0.0;
+                    ac[r] = 0.0;
+                    rotate_rows(rows.data() + r * p, rows.data() + c * p, cs, sn, p);
+                    turned[c - c0] = true;
+                    ++n_turned;
                 }
-                for (size_t k = 0; k < p; ++k) {
-                    const double vir = V[k * p + r];
-                    const double vic = V[k * p + c];
-                    V[k * p + r] = cs * vir - sn * vic;
-                    V[k * p + c] = sn * vir + cs * vic;
+                if (n_turned == 0) continue;
+                for (size_t k0 = 0; k0 < p; k0 += kBlock) {
+                    const size_t k1 = std::min(p, k0 + kBlock);
+                    if (n_turned == kBlock && (k1 <= c0 || k0 >= c1) && (r < k0 || r >= k1)) {
+                        for (size_t k = k0; k < k1; ++k)
+                            for (size_t c = c0; c < c1; ++c) A[k * p + c] = A[c * p + k];
+                        continue;
+                    }
+                    for (size_t k = k0; k < k1; ++k) {
+                        if (k == r) continue;
+                        // Of two turned rows of the block the later one holds the number.
+                        const bool own = k >= c0 && k < c1 && turned[k - c0];
+                        for (size_t c = c0; c < c1; ++c) if (turned[c - c0] && c != k && !(own && c < k)) A[k * p + c] = A[c * p + k];
+                    }
                 }
             }
+            for (size_t k = 0; k < p; ++k) if (k != r) A[k * p + r] = ar[k];
         }
     }
     for (size_t i = 0; i < p; ++i) evals[i] = A[i * p + i];
+    for (size_t i = 0; i < p; ++i) for (size_t j = 0; j < p; ++j) V[j * p + i] = rows[i * p + j];
 }
 
-inline std::vector<double> fit_ridge_gcv(const double* Z, size_t n, size_t p, const double* y, const double* weights) {
+// Rows j0 to j1 of the upper triangle of the sum over i of w[i] z_i z_i', and of the sum of w[i] y[i] z_i, for i0 <= i < i1.
+CUPELLA_RT_CLONES inline void add_gram_block(const double* __restrict Z, size_t p, const double* __restrict w, const double* __restrict y, size_t i0, size_t i1,
+                                             size_t j0, size_t j1, double* __restrict G, double* __restrict Zty) noexcept {
+    for (size_t j = j0; j < j1; ++j) {
+        double* const gr = G + j * p;
+        for (size_t i = i0; i < i1; ++i) {
+            if (!(w[i] > 0.0)) continue;
+            const double* const zr = Z + i * p;
+            Zty[j] += w[i] * y[i] * zr[j];
+            const double wzj = w[i] * zr[j];
+            for (size_t k = j; k < p; ++k) gr[k] += wzj * zr[k];
+        }
+    }
+}
+
+// Every entry is a sum of its own, added in the order of i, so entries may be split among threads and visited in blocks
+// that fit the cache.
+inline void weighted_gram(const double* Z, size_t n, size_t p, const double* w, const double* y, std::vector<double>& G, std::vector<double>& Zty, [[maybe_unused]] int n_threads) {
+    constexpr size_t kRows = 64, kColumns = 8;
+    const int64_t n_blocks = static_cast<int64_t>((p + kColumns - 1) / kColumns);
+#ifdef _OPENMP
+    #pragma omp parallel for num_threads(std::max(1, n_threads)) schedule(dynamic, 1) if (n * p > 65536)
+#endif
+    for (int64_t b = 0; b < n_blocks; ++b) {
+        const size_t j0 = static_cast<size_t>(b) * kColumns, j1 = std::min(p, j0 + kColumns);
+        for (size_t i0 = 0; i0 < n; i0 += kRows) add_gram_block(Z, p, w, y, i0, std::min(n, i0 + kRows), j0, j1, G.data(), Zty.data());
+    }
+}
+
+inline std::vector<double> fit_ridge_gcv(const double* Z, size_t n, size_t p, const double* y, const double* weights, int n_threads = 1) {
     std::vector<double> out(p, 0.0);
     if (n == 0 || p == 0) return out;
     for (size_t i = 0; i < n; ++i) {
@@ -839,22 +929,14 @@ inline std::vector<double> fit_ridge_gcv(const double* Z, size_t n, size_t p, co
             if (!std::isfinite(Z[i * p + j]))
                 throw std::invalid_argument("fit_ridge_gcv: Z must be finite");
     }
-    std::vector<double> G(p * p, 0.0), Zty(p, 0.0);
+    std::vector<double> G(p * p, 0.0), Zty(p, 0.0), use(n, 1.0);
     double y_norm2 = 0.0, n_eff = 0.0;
     for (size_t i = 0; i < n; ++i) {
-        const double w = weights ? std::max(0.0, weights[i]) : 1.0;
-        n_eff += w;
-        if (w <= 0.0) continue;
-        const double* zr = Z + i * p;
-        const double wy = w * y[i];
-        y_norm2 += w * y[i] * y[i];
-        for (size_t j = 0; j < p; ++j) {
-            const double wzj = w * zr[j];
-            Zty[j] += wy * zr[j];
-            double* gr = G.data() + j * p;
-            for (size_t k = j; k < p; ++k) gr[k] += wzj * zr[k];
-        }
+        if (weights) use[i] = std::max(0.0, weights[i]);
+        n_eff += use[i];
+        if (use[i] > 0.0) y_norm2 += use[i] * y[i] * y[i];
     }
+    weighted_gram(Z, n, p, use.data(), y, G, Zty, n_threads);
     for (size_t j = 0; j < p; ++j)
         for (size_t k = 0; k < j; ++k) G[j * p + k] = G[k * p + j];
 
