@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cupella"
-version = "0.10.0"
+version = "0.11.0"
 description = "Open-source, zero-tuning, entrapment-audited DIA/DDA mass-spectrometry proteomics engine"
 readme = "README.md"
 license = "Apache-2.0"
@@ -44,8 +44,13 @@ Homepage = "https://github.com/openevidence/cupella"
 Repository = "https://github.com/openevidence/cupella"
 Issues = "https://github.com/openevidence/cupella/issues"
 
-[tool.setuptools.package-data]
-cupella = ["_core/*.hpp", "_core/*.cpp"]
+[tool.setuptools]
+include-package-data = false
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["cupella"]
+namespaces = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

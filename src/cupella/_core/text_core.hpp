@@ -20,7 +20,8 @@ namespace cupella {
 namespace text_detail {
 
 // Shortest decimal digits that read back as the same value, as "d.ddde+XX". Returns the position of the 'e'.
-inline int shortest_scientific(double v, char (&out)[64]) noexcept {
+template <typename Real>
+inline int shortest_scientific(Real v, char (&out)[64]) noexcept {
 #if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
     *std::to_chars(out, out + 63, v, std::chars_format::scientific).ptr = '\0';
 #else
@@ -35,7 +36,8 @@ inline int shortest_scientific(double v, char (&out)[64]) noexcept {
 } // namespace text_detail
 
 // Appends a number the way Python prints it; NaN is an empty field.
-inline void append_real(std::string& s, double v) {
+template <typename Real>
+inline void append_real(std::string& s, Real v, double upper = 0.) {
     if (std::isnan(v)) return;
     if (std::isinf(v)) { s += v > 0 ? "inf" : "-inf"; return; }
     if (std::signbit(v)) { s += '-'; v = -v; }
@@ -46,7 +48,12 @@ inline void append_real(std::string& s, double v) {
     int nd = 0;
     for (int i = 0; i < e; ++i) if (raw[i] >= '0' && raw[i] <= '9') digits[nd++] = raw[i];
     while (nd > 1 && digits[nd - 1] == '0') --nd;
-    if (exponent < -4 || exponent >= 16) {
+    // Single precision follows the array printer: compare the actual
+    // magnitude (even if the shortest decimal rounds onto the boundary).
+    const bool scientific = sizeof(Real) == sizeof(float)
+        ? static_cast<double>(v) < 1.e-4 || static_cast<double>(v) >= upper
+        : exponent < -4 || exponent >= 16;
+    if (scientific) {
         s += digits[0];
         if (nd > 1) { s += '.'; s.append(digits + 1, static_cast<size_t>(nd - 1)); }
         const int a = std::abs(exponent);
@@ -68,7 +75,8 @@ inline void append_real(std::string& s, double v) {
 }
 
 struct TextColumn {
-    enum class Kind { f64, i64, boolean, text } kind = Kind::i64;
+    enum class Kind { f64, f32, i64, boolean, text } kind = Kind::i64;
+    double upper = 0.;        // float32 scientific switch in the active array printer
     const void* data = nullptr;
     std::vector<int64_t> integers;              // owned copy for every integer type
     std::vector<std::string_view> texts;        // views into Python strings that outlive the call
@@ -82,7 +90,18 @@ inline void append_rows(std::string& s, const std::vector<TextColumn>& columns, 
             const TextColumn& k = columns[c];
             const size_t u = static_cast<size_t>(i);
             switch (k.kind) {
-                case TextColumn::Kind::f64: append_real(s, static_cast<const double*>(k.data)[u]); break;
+                case TextColumn::Kind::f32: {
+                    float x;
+                    std::memcpy(&x, static_cast<const char*>(k.data) + u * sizeof(x), sizeof(x));
+                    append_real(s, x, k.upper);
+                    break;
+                }
+                case TextColumn::Kind::f64: {
+                    double x;
+                    std::memcpy(&x, static_cast<const char*>(k.data) + u * sizeof(x), sizeof(x));
+                    append_real(s, x);
+                    break;
+                }
                 case TextColumn::Kind::boolean: s += static_cast<const uint8_t*>(k.data)[u] != 0 ? "True" : "False"; break;
                 case TextColumn::Kind::text: s += k.texts[u]; break;
                 case TextColumn::Kind::i64: {
@@ -96,16 +115,19 @@ inline void append_rows(std::string& s, const std::vector<TextColumn>& columns, 
     }
 }
 
+inline constexpr int64_t kTsvBlock = 2048;
+
 // Calls sink(text) with consecutive pieces of the table, formatted in parallel.
 template <class Sink>
 inline void format_table(const std::vector<TextColumn>& columns, int64_t n_rows, int n_threads, Sink&& sink) {
-    constexpr int64_t block = 2048;
-    const int64_t at_once = std::max<int64_t>(1, 4 * static_cast<int64_t>(std::max(1, n_threads)));
+    constexpr int64_t block = kTsvBlock;
+    if (n_rows <= 0) return;
+    const int64_t at_once = std::min<int64_t>(1 + (n_rows - 1) / block, std::max(1, n_threads));
     std::vector<std::string> pieces(static_cast<size_t>(at_once));
     for (int64_t start = 0; start < n_rows; start += at_once * block) {
         const int64_t n = std::min(at_once, (n_rows - start + block - 1) / block);
 #ifdef _OPENMP
-        #pragma omp parallel for num_threads(std::max(1, n_threads)) schedule(dynamic, 1)
+        #pragma omp parallel for num_threads(static_cast<int>(n)) schedule(dynamic, 1) if(n > 1)
 #endif
         for (int64_t k = 0; k < n; ++k) {
             std::string& s = pieces[static_cast<size_t>(k)];

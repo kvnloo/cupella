@@ -20,6 +20,7 @@ from .calibration import MassCalibration, OofRtModel, calibrate_dda_mass, estima
 from .fdr import _decoy_share, assign_group_folds, sequence_cv_group_ids
 from .library import MASS_PROTON, SpectralLibrary
 from .mixture import mod_kind, model_folds
+from .mobility import mobility_index
 
 N_IONS = 12                     # per library entry (matches 12-ion DIA SIMD layout)
 _MIN_LIBRARY_IONS = 4           # minimum in-range predicted ions required for every member of a target-decoy group
@@ -77,7 +78,11 @@ def calibrate_direct(run: Any, database: Any, high_resolution: bool, spacing: fl
     wide_precursor, wide_ppm, wide_da = 20.0, (40.0 if high_resolution else 0.0), (0.002 if high_resolution else 0.55)
     tol = ext.FragmentTolerance(wide_ppm, wide_da, 0.0, 0.0)
     spec, charge, mz = ext.unmix_spectra(run, no_matches(), database.residue_masses, tol, 0.0, wide_precursor, database.phospho, n_threads).queries()
-    pick = np.isin(spec, fragment_spectra[np.unique(np.linspace(0, fragment_spectra.size - 1, _CALIBRATION_SPECTRA).astype(np.int64))])
+    whole, of_spec = fragment_spectra, spec
+    if run.has_mobility:                    # all slices of evenly spaced fragment spectra
+        parent = np.asarray(run.metadata()["scan_num"])
+        whole, of_spec = np.unique(parent[fragment_spectra]), parent[spec]
+    pick = np.isin(of_spec, whole[np.unique(np.linspace(0, whole.size - 1, _CALIBRATION_SPECTRA).astype(np.int64))])
     queries = ext.Unmixed(run, spec[pick].tolist(), charge[pick].tolist(), mz[pick].tolist())
     settings = ext.SearchSettings(wide_precursor, 0.0, wide_ppm, wide_da, 0.0, 0.0, -1, 2, 2, 4, database.phospho)
     hits = database._on_every_part(
@@ -289,6 +294,16 @@ class DirectEvidence:
             best[rows] = np.maximum.reduceat(score[np.repeat(lo[rows] - start, n) + np.arange(int(n.sum()))], start)
         return best, lo, hi
 
+    def pair_rank(self, pair: np.ndarray, n_pairs: int) -> np.ndarray:
+        """Place of every pair in the order of the best envelope that its target or one of its decoys won."""
+        code, score = self.won
+        of_form, of_pair = np.full(int(self.form.max()) + 1 if self.form.size else 0, -np.inf), np.full(n_pairs, -np.inf)
+        np.maximum.at(of_form, code >> 26, score)
+        np.maximum.at(of_pair, pair, of_form[self.form])
+        rank = np.empty(n_pairs, dtype=np.int64)
+        rank[np.argsort(-of_pair, kind="stable")] = np.arange(n_pairs)
+        return rank
+
     def columns(self, entry: np.ndarray, minute: np.ndarray, width: np.ndarray) -> np.ndarray:
         out = np.empty((entry.size, 3), dtype=np.float32)
         form, (code, score) = self.form[entry].astype(np.int64), self.won
@@ -389,7 +404,7 @@ def other_windows(mz: np.ndarray, charge: np.ndarray, windows: np.ndarray, m: in
 
 def predicted_library(
     db: Any, m: int, groups: np.ndarray, charge_allowed: np.ndarray, models: Any, masses: Any, mod_masses: np.ndarray, retention: OofRtModel, precursor_range: tuple[float, float],
-    fragment_range: tuple[float, float], n_threads: int, pairs: np.ndarray, phos_codes: Any = (2, 3), windows: np.ndarray | None = None,
+    fragment_range: tuple[float, float], n_threads: int, pairs: np.ndarray, phos_codes: Any = (2, 3), windows: np.ndarray | None = None, mobility: OofRtModel | None = None,
 ) -> SpectralLibrary:
     """The given groups of peptidoforms (`complete_groups`) as the run would show them. `charge_allowed[i, z]`: group i enters
     with charge z, if that precursor lies inside the isolation windows. `pairs`: number of every pair in the whole database.
@@ -435,6 +450,7 @@ def predicted_library(
 
     folds_e = np.repeat(assign_group_folds(family), size)
     times = np.zeros(entry.size, dtype=np.float64)
+    mobilities = None if mobility is None else np.full(entry.size, np.nan)
     ox_e = (mod_kind(kind[entry]) == 1).sum(axis=1).astype(np.int32)
     ph_e = np.isin(mod_kind(kind[entry]), phos_codes).sum(axis=1).astype(np.int32)
     sidx_e = seq_idx[entry]
@@ -448,6 +464,11 @@ def predicted_library(
             ext.featurize_peptides_rt(u_seqs, n_threads), ext.terminal_hydrophobicity(u_seqs), inv_si, idx_part,
             ox_e[part], ph_e[part], all_charge[part], folds_e[part], n_threads, sequences=u_seqs,
         ) if retention.valid else idx_part
+        if mobility is not None and mobilities is not None:
+            mobilities[part] = 1e-3 * mobility.predict(
+                ext.featurize_peptides_rt(u_seqs, n_threads), ext.terminal_hydrophobicity(u_seqs), inv_si, mobility_index(mass[entry[part]], all_charge[part]),
+                ox_e[part], ph_e[part], all_charge[part], folds_e[part], n_threads, sequences=u_seqs,
+            )
 
     offset, protein = db.pep_prot_csr()
     protein_names = db.protein_names
@@ -463,7 +484,7 @@ def predicted_library(
         mod_seq=[s if k == 0 else f"DECOY_{k}_{s}" for s, k in zip(named, ranks.tolist())],
         proteins=[label[p] if k == 0 else f"DECOY_{k}|{label[p]}" for p, k in zip(np.repeat(peptide[target], size).tolist(), ranks.tolist())],
         frag_offsets=np.concatenate(([0], np.cumsum(seen.sum(axis=1)))).astype(np.int64), frag_mz=ion_mz[seen].astype(np.float64), frag_int=shares[seen].astype(np.float32),
-        stratum=np.repeat(t_strat, size), frag_code=codes[seen].astype(np.int32), displaced=(kind[entry] > 63).any(axis=1) | np.tile(np.arange(size) >= size - (0 if windows is None else m), n), frag_own=own[seen],
+        stratum=np.repeat(t_strat, size), frag_code=codes[seen].astype(np.int32), displaced=(kind[entry] > 63).any(axis=1) | np.tile(np.arange(size) >= size - (0 if windows is None else m), n), frag_own=own[seen], mobility=mobilities, mobility_sigma=None if mobility is None else 1e-3 * mobility.sigma,
     )
     whole = pairs[pair[entry]].astype(np.int64)
     meta = np.column_stack([missed[target], (kind[target] > 0).sum(axis=1), semi[target], np.full(n, windows is not None)]).astype(np.float32)
@@ -502,6 +523,7 @@ def join_libraries(parts: list[SpectralLibrary], n_decoys: int, won: dict[Any, t
         frag_code=np.concatenate([p.frag_code for p in parts]) if all(p.frag_code is not None for p in parts) else None,
         displaced=np.concatenate([p.displaced for p in parts]) if all(p.displaced is not None for p in parts) else None,
         frag_own=np.concatenate([p.frag_own for p in parts]) if all(p.frag_own is not None for p in parts) else None,
+        mobility=np.concatenate([p.mobility for p in parts]) if all(p.mobility is not None for p in parts) else None, mobility_sigma=parts[0].mobility_sigma,
     )
     if won is not None:
         keys, meta = (np.concatenate([p.forms[j] for p in parts]) for j in (0, 1))

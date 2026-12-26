@@ -5,6 +5,8 @@
 #include <cmath>
 #include <cstdint>
 #include <numeric>
+#include <limits>
+#include <stdexcept>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -526,6 +528,9 @@ inline BuiltDecoyLib expand_library_with_decoys(
     uint64_t decoy_seed = 0ULL
 ) {
     using namespace detail_lib;
+    if (n_decoys_per_target < 0) throw std::invalid_argument("Negative number of decoys");
+    if (tgt_seq.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max()))
+        throw std::length_error("Spectral library indices exceed the supported range");
     const int64_t n_tgt = static_cast<int64_t>(tgt_seq.size());
     const auto& aa = aa_mass_table(true);
 
@@ -674,14 +679,36 @@ inline BuiltDecoyLib expand_library_with_decoys(
         }
     }
 
-    struct OneSlot {
-        bool valid = false;
-        std::vector<std::string> seqs; // 1 + m
-        std::vector<double> pmz;       // 1 + m (exact precursor m/z matching each mutated decoy)
-        std::vector<double> irt;       // 1 + m (probit-shifted iRT matching each mutated decoy)
-        std::vector<double> fmz;       // (1 + m) * nf
-    };
-    std::vector<OneSlot> slots(static_cast<size_t>(n_tgt));
+    // Final dimensions are known before any decoys are generated. Index the
+    // complete families once; their disjoint CSR spans are the only output.
+    const size_t width = static_cast<size_t>(n_decoys_per_target) + 1;
+    std::vector<int32_t> sources;
+    std::vector<int64_t> first{0};
+    sources.reserve(tgt_seq.size());
+    first.reserve(tgt_seq.size() + 1);
+    for (int64_t i = 0; i < n_tgt; ++i) {
+        const int64_t nf = tgt_foff[i + 1] - tgt_foff[i];
+        if (tgt_seq[static_cast<size_t>(i)].size() < 5 || nf < 3) continue;
+        if (nf > (std::numeric_limits<int64_t>::max() - first.back()) / static_cast<int64_t>(width))
+            throw std::overflow_error("Too many fragments in spectral library");
+        sources.push_back(static_cast<int32_t>(i));
+        first.push_back(first.back() + nf * static_cast<int64_t>(width));
+    }
+    BuiltDecoyLib out;
+    if (sources.size() > out.pep_seq.max_size() / width || static_cast<uint64_t>(first.back()) > out.frag_mz.max_size())
+        throw std::length_error("Spectral library does not fit in address space");
+    const size_t n_out = sources.size() * width;
+    out.prec_mz.resize(n_out);
+    out.charge.resize(n_out);
+    out.irt.resize(n_out);
+    out.pair_id.resize(n_out);
+    out.decoy_rank.resize(n_out);
+    out.orig_tgt_idx.resize(n_out);
+    out.pep_seq.resize(n_out);
+    out.frag_offsets.resize(n_out + 1);
+    out.frag_offsets.back() = first.back();
+    out.frag_mz.resize(static_cast<size_t>(first.back()));
+    out.frag_int.resize(static_cast<size_t>(first.back()));
 
 #ifdef _OPENMP
     int nt = n_threads > 0 ? n_threads : omp_get_max_threads();
@@ -689,12 +716,11 @@ inline BuiltDecoyLib expand_library_with_decoys(
 #else
     (void)n_threads;
 #endif
-    for (int64_t i = 0; i < n_tgt; ++i) {
+    for (int64_t p = 0; p < static_cast<int64_t>(sources.size()); ++p) {
+        const int64_t i = sources[static_cast<size_t>(p)];
         const std::string& seq = tgt_seq[static_cast<size_t>(i)];
-        int64_t fo = tgt_foff[i], fe = tgt_foff[i + 1];
-        int64_t nf = fe - fo;
+        const int64_t fo = tgt_foff[i], fe = tgt_foff[i + 1], nf = fe - fo;
         const size_t L = seq.size();
-        if (L < 5 || nf < 3) continue;
 
         const int i0 = aa_to_idx20(seq[0]);
         const int i1 = aa_to_idx20(seq[1]);
@@ -731,16 +757,21 @@ inline BuiltDecoyLib expand_library_with_decoys(
         const double u1 = static_cast<double>(splitmix64(rng) >> 11) * INV_2_53;
         const double u2 = static_cast<double>(splitmix64(rng) >> 11) * INV_2_53;
 
-        OneSlot& sl = slots[static_cast<size_t>(i)];
-        sl.valid = true;
-        sl.seqs.reserve(static_cast<size_t>(1 + n_decoys_per_target));
-        sl.seqs.push_back(seq);
-        sl.pmz.reserve(static_cast<size_t>(1 + n_decoys_per_target));
-        sl.pmz.push_back(tgt_pmz[i]);
-        sl.irt.reserve(static_cast<size_t>(1 + n_decoys_per_target));
-        sl.irt.push_back(tgt_irt[i]);
-        sl.fmz.resize(static_cast<size_t>(1 + n_decoys_per_target) * static_cast<size_t>(nf));
-        for (int64_t f = 0; f < nf; ++f) sl.fmz[static_cast<size_t>(f)] = tgt_fmz[fo + f];
+        const size_t begin = static_cast<size_t>(p) * width;
+        const size_t start = static_cast<size_t>(first[static_cast<size_t>(p)]);
+        for (size_t rank = 0; rank < width; ++rank) {
+            const size_t row = begin + rank, dest = start + rank * static_cast<size_t>(nf);
+            out.charge[row] = tgt_charge[i];
+            out.orig_tgt_idx[row] = static_cast<int32_t>(i);
+            out.pair_id[row] = static_cast<int32_t>(p);
+            out.decoy_rank[row] = static_cast<int32_t>(rank);
+            out.frag_offsets[row] = static_cast<int64_t>(dest);
+            std::copy_n(tgt_fint + fo, nf, out.frag_int.data() + dest);
+        }
+        out.pep_seq[begin] = seq;
+        out.prec_mz[begin] = tgt_pmz[i];
+        out.irt[begin] = tgt_irt[i];
+        std::copy_n(tgt_fmz + fo, nf, out.frag_mz.data() + start);
 
         std::vector<std::string> used_il;
         used_il.reserve(static_cast<size_t>(n_decoys_per_target));
@@ -755,7 +786,8 @@ inline BuiltDecoyLib expand_library_with_decoys(
             std::string best_dseq;
             double best_dpmz = tgt_pmz[i];
             double best_dirt = tgt_irt[i];
-            std::vector<double> best_row(static_cast<size_t>(nf), 0.0);
+            const size_t row = begin + static_cast<size_t>(k) + 1;
+            double* best_row = out.frag_mz.data() + out.frag_offsets[row];
             bool placed = false;
 
             if (term_ok) {
@@ -846,56 +878,10 @@ inline BuiltDecoyLib expand_library_with_decoys(
                 }
             }
 
-            sl.seqs.push_back(std::move(best_dseq));
-            sl.pmz.push_back(best_dpmz);
-            sl.irt.push_back(best_dirt);
-            size_t base = static_cast<size_t>(1 + k) * static_cast<size_t>(nf);
-            for (int64_t f = 0; f < nf; ++f) sl.fmz[base + static_cast<size_t>(f)] = best_row[static_cast<size_t>(f)];
+            out.pep_seq[row] = std::move(best_dseq);
+            out.prec_mz[row] = best_dpmz;
+            out.irt[row] = best_dirt;
         }
-    }
-
-    BuiltDecoyLib out;
-    int64_t n_valid = 0, n_frag_tot = 0;
-    for (int64_t i = 0; i < n_tgt; ++i) {
-        if (slots[static_cast<size_t>(i)].valid) {
-            ++n_valid;
-            n_frag_tot += (tgt_foff[i + 1] - tgt_foff[i]) * (1 + n_decoys_per_target);
-        }
-    }
-    int64_t n_out = n_valid * (1 + n_decoys_per_target);
-    out.prec_mz.reserve(static_cast<size_t>(n_out));
-    out.charge.reserve(static_cast<size_t>(n_out));
-    out.irt.reserve(static_cast<size_t>(n_out));
-    out.pair_id.reserve(static_cast<size_t>(n_out));
-    out.decoy_rank.reserve(static_cast<size_t>(n_out));
-    out.orig_tgt_idx.reserve(static_cast<size_t>(n_out));
-    out.pep_seq.reserve(static_cast<size_t>(n_out));
-    out.frag_offsets.reserve(static_cast<size_t>(n_out + 1));
-    out.frag_offsets.push_back(0);
-    out.frag_mz.reserve(static_cast<size_t>(n_frag_tot));
-    out.frag_int.reserve(static_cast<size_t>(n_frag_tot));
-
-    int32_t pid = 0;
-    for (int64_t i = 0; i < n_tgt; ++i) {
-        auto& sl = slots[static_cast<size_t>(i)];
-        if (!sl.valid) continue;
-        int64_t fo = tgt_foff[i], nf = tgt_foff[i + 1] - fo;
-        for (int dr = 0; dr <= n_decoys_per_target; ++dr) {
-            out.prec_mz.push_back(sl.pmz[static_cast<size_t>(dr)]);
-            out.charge.push_back(tgt_charge[i]);
-            out.irt.push_back(sl.irt[static_cast<size_t>(dr)]);
-            out.pair_id.push_back(pid);
-            out.decoy_rank.push_back(dr);
-            out.orig_tgt_idx.push_back(static_cast<int32_t>(i));
-            out.pep_seq.push_back(std::move(sl.seqs[static_cast<size_t>(dr)]));
-            size_t base = static_cast<size_t>(dr) * static_cast<size_t>(nf);
-            for (int64_t f = 0; f < nf; ++f) {
-                out.frag_mz.push_back(sl.fmz[base + static_cast<size_t>(f)]);
-                out.frag_int.push_back(tgt_fint[fo + f]);
-            }
-            out.frag_offsets.push_back(static_cast<int64_t>(out.frag_mz.size()));
-        }
-        ++pid;
     }
     return out;
 }

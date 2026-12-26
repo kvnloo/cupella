@@ -45,6 +45,7 @@ from .fdr import (
     sequence_cv_group_ids,
     spectrum_level_mk_qvalues as _spectrum_level_mk_qvalues,
 )
+from .prior import MatchOdds, SearchSpace
 from .mixture import (
     AGREEMENT_COLUMNS,
     confident_matches,
@@ -58,6 +59,8 @@ from .mixture import (
 )
 from .library import SpectralLibrary, build_insilico_library, load_tsv_library, read_fasta, write_tsv_library
 from .isobaric import neighbour_matrices, quantify_labels, read_impurities, read_signals
+from .mobility import Cells, MobilityModel, at_home, mobility_index, one_list_per_entry, sliced, whole_pairs
+from .tims import is_tims, read_tims
 from .own_library import already_met, calibrate_direct, complete_groups, elution_width, form_keys, form_signatures, join_libraries, look_again_at_modified, mixture_calibration, no_matches, own_ion_columns, peptidoform_strata, predicted_library, signature_strata
 from .ptm import (
     PHOSPHATE,
@@ -182,12 +185,28 @@ def _atomic_write_h5ad(path: Path, adata: Any) -> None:
         raise
 
 
-def _tsv_columns(df: pd.DataFrame) -> list[Any] | None:
+def _single_print_boundary() -> float:
+    """Read the float32 scientific-notation switch from the installed NumPy.
+
+    Legacy printers can change the digits too. In those modes let NumPy
+    render each page exactly as it would render the complete column.
+    """
+    if not ext.tsv_single or np.get_printoptions().get("legacy"):
+        return 0.
+    single = np.finfo(np.float32)
+    edge = np.array([1.e-4, 1.e-3], dtype=np.float32).astype(str)
+    if edge.tolist() != ["1e-04", "0.001"]:
+        return 0.
+    powers = 10. ** np.arange(int(np.log10(float(single.max))) + 1)
+    printed = powers.astype(np.float32).astype(str)
+    return next((float(x) for x, text in zip(powers, printed) if "e" in text), 0.)
+
+
+def _tsv_columns(df: pd.DataFrame, *, single: bool = False) -> list[Any] | None:
     """Columns of `df` as the compiled writer takes them, or None if a column needs the general writer."""
     out: list[Any] = []
-    for k in range(df.shape[1]):
-        c = df.iloc[:, k]
-        if isinstance(c.dtype, np.dtype) and (c.dtype.kind in "iub" or c.dtype == np.float64):
+    for _, c in df.items():
+        if isinstance(c.dtype, np.dtype) and (c.dtype.kind in "iub" or c.dtype == np.float64 or (single and c.dtype == np.float32)):
             out.append(c.to_numpy())
         elif isinstance(c.dtype, np.dtype) and c.dtype.kind == "f":
             v = c.to_numpy()
@@ -208,9 +227,24 @@ def _atomic_write_tsv(path: Path, df: pd.DataFrame, n_threads: int = 0) -> None:
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
-            columns = _tsv_columns(df) if len(df) > 0 else None
-            # The compiled writer equals the general one byte for byte; it declines text that needs quoting.
-            if columns is None or not ext.write_tsv(f.fileno(), [str(c) for c in df.columns], columns, len(df), n_threads):
+            names = [str(c) for c in df.columns]
+            page = ext.tsv_page_rows(n_threads)
+            upper = _single_print_boundary() if any(isinstance(t, np.dtype) and t == np.float32 for t in df.dtypes) else 0.
+            # Limit both the Python conversions and the native scratch to
+            # one page. No header or raw pointer is retained between pages.
+            formatted = len(df) > 0
+            for first in range(0, len(df), page):
+                block = df if len(df) <= page else df.iloc[first:first + page]
+                columns = _tsv_columns(block, single=bool(upper))
+                if columns is None or not ext.write_tsv(f.fileno(), names, columns, len(block), n_threads, first == 0, upper):
+                    formatted = False
+                    break
+                del columns
+            if not formatted:
+                # A late page can need CSV quoting. Restart on the same
+                # private file; never publish a prefix of a mixed format.
+                f.seek(0)
+                f.truncate()
                 df.to_csv(f, sep="\t", index=False, lineterminator="\n")
         os.replace(tmp_name, path)
     except Exception:
@@ -222,6 +256,8 @@ def _atomic_write_tsv(path: Path, df: pd.DataFrame, n_threads: int = 0) -> None:
 
 
 def _load_run(path: Path, n_threads: int) -> Any:
+    if is_tims(path):
+        return read_tims(ext, path, n_threads)
     if not path.is_file():
         raise FileNotFoundError(f"Spectra file not found: {path}")
     low = path.name.lower()
@@ -229,7 +265,7 @@ def _load_run(path: Path, n_threads: int) -> Any:
         return ext.read_mzml(str(path), n_threads)
     if low.endswith(".mgf"):
         return ext.read_mgf(str(path))
-    raise ValueError(f"Unsupported spectra format (expected .mzML or .mgf): {path.name}")
+    raise ValueError(f"Unsupported spectra format (expected .mzML, .mgf or a timsTOF .d folder): {path.name}")
 
 
 def _run_content_fingerprint(run: Any, meta: dict[str, Any]) -> tuple[tuple[Any, ...], int]:
@@ -352,6 +388,9 @@ def _compete_dia_fragments(
     run_rt_tol_min: list[float],
     run_strip_lo: list[np.ndarray],
     n_threads: int = 1,
+    strip: np.ndarray | None = None,
+    mobility: np.ndarray | None = None,
+    run_mobility_tol: list[float] | None = None,
 ) -> np.ndarray:
     """Strictly T/D-blind greedy fragment-level peak competition per (run, isolation strip).
 
@@ -386,6 +425,8 @@ def _compete_dia_fragments(
         p_sub = prec_idx[mr]
         if p_sub.size > 0:
             strip_of[mr] = (np.searchsorted(s_lo, pmz_lib[p_sub], side="right") - 1).astype(np.int32)
+    if strip is not None:
+        strip_of = np.where(strip >= 0, strip, strip_of).astype(np.int32)
     # Infer whether bare 'C' in library.mod_seq carries implicit fixed Carbamidomethyl (+57.0215 Da) directly
     # from the first unmodified C-containing entry's precursor m/z (zero hardcoded library assumptions).
     _default_carbam_c = False
@@ -434,6 +475,7 @@ def _compete_dia_fragments(
             library.mod_seq,
             np.ascontiguousarray(library.charge, dtype=np.int32),
             bool(_default_carbam_c),
+            *((None, None) if mobility is None or run_mobility_tol is None else (np.ascontiguousarray(mobility, dtype=np.float32), np.asarray(run_mobility_tol, dtype=np.float64))),
         ),
         dtype=np.float64,
     )
@@ -861,9 +903,11 @@ class _DdaDatabase:
     def __init__(
         self, names: list[str], seqs: list[str], enzyme: tuple[str, int, int, int, int], ox_m: bool, phos: bool, pala: bool,
         carbam: bool, cvar: list[tuple[int, str, float]], cstat: list[tuple[str, float]], n_threads: int, displaced_decoys: bool = False,
+        decoy_seed: int = 0,
     ) -> None:
         _, enz_code, min_len, max_len, max_missed = enzyme
         self.displaced_decoys = displaced_decoys
+        self.decoy_seed = int(decoy_seed) & 0xFFFFFFFFFFFFFFFF
         max_var = 2 if (ox_m or phos or pala or cvar) else 0
         self._args = (
             names, seqs, min_len, max_len, max_missed, _N_DECOYS_PER_TARGET,
@@ -903,6 +947,8 @@ class _DdaDatabase:
         self.protein_names = list(names)
         self.pep_offsets = np.zeros(1, dtype=np.int64)
         self.pep_proteins = np.zeros(0, dtype=np.int32)
+        self._searched = np.zeros(len(names), dtype=np.int64)       # peptides of every protein
+        self._n_searched = 0
         self.n_pairs = 0
         self.n_peptidoforms = 0
         self.residue_masses: Any = None
@@ -914,7 +960,7 @@ class _DdaDatabase:
         self._op_sizes: list[np.ndarray] = []
         self._op_proteins: list[np.ndarray] = []
         if self.n_shards == 1:
-            self.db = ext.build_digest_db(*self._args, 0, 1, displaced_decoys=displaced_decoys)
+            self.db = ext.build_digest_db(*self._args, 0, 1, displaced_decoys=displaced_decoys, decoy_seed=self.decoy_seed)
             self.pep_offsets, self.pep_proteins = self.db.pep_prot_csr()
             self._count(self.db, 0)
 
@@ -925,10 +971,13 @@ class _DdaDatabase:
             return dict(zip(ids, self.db.get_target_peps_il(ids)))
         return self._target_text
 
+    def search_space(self) -> SearchSpace:
+        return SearchSpace(self.pep_offsets, self.pep_proteins, self._searched, self._n_searched)
+
     def open_shard(self, shard: int) -> Any:
         if self.db is not None:
             return self.db
-        db = ext.build_digest_db(*self._args, shard, self.n_shards, displaced_decoys=self.displaced_decoys, _partitions=self._partitions)
+        db = ext.build_digest_db(*self._args, shard, self.n_shards, displaced_decoys=self.displaced_decoys, _partitions=self._partitions, decoy_seed=self.decoy_seed)
         self._count(db, shard)
         return db
 
@@ -936,6 +985,9 @@ class _DdaDatabase:
         if shard in self._counted:
             return
         self._counted.add(shard)
+        offset, protein = (self.pep_offsets, self.pep_proteins) if self.db is not None else db.pep_prot_csr()
+        self._searched += np.bincount(protein, minlength=self._searched.size)
+        self._n_searched += offset.size - 1
         self.n_pairs += int(db.n_pairs)
         self.n_peptidoforms += int(db.n_peptidoforms())
         if shard == 0:
@@ -1084,6 +1136,13 @@ def _dda_match_frame(
     _ph_rt_codes = _phospho_mod_codes(cvar)
     n_phos_m = np.isin(_kind0, _ph_rt_codes).astype(np.int32) + np.isin(_kind1, _ph_rt_codes).astype(np.int32)
     charge = hits["charge"].astype(np.int32)
+    if run.has_mobility:
+        # The mobility of a precursor as the survey scan shows it, else that of the middle of its fragment spectrum.
+        meta_mob, spec = run.metadata(), hits["spec_idx"]
+        mono = (hits["calc_mass"].astype(np.float64) / charge + _MASS_PROTON) * (1.0 + 1e-6 * cal.pre_shift_ppm)
+        seen_mob = np.asarray(ext.survey_mobility(run, spec, mono, cal.pre_tol_ppm), dtype=np.float64)
+        seen_mob = np.where(np.isfinite(seen_mob), seen_mob, 0.5 * (np.asarray(meta_mob["mobility_lo"])[spec] + np.asarray(meta_mob["mobility_hi"])[spec]))
+        surface = mobility_index(hits["calc_mass"], charge)
     # Where decoys test the modification, every kind of form has its own error rate.
     form_group = peptidoform_strata(np.zeros(n_h, dtype=np.uint8), np.column_stack([_kind0, _kind1])) if database.displaced_decoys else np.zeros(n_h, dtype=np.int32)
     if isinstance(rt, tuple):
@@ -1105,24 +1164,36 @@ def _dda_match_frame(
                 am_f[sel] = True
             per_fold_anch.append(am_f)
         rt_pred, rt_model = fit_rt_model(uniq_seqs, sid_inv, rts, irts, n_ox_m, n_phos_m, charge, rt_folds, per_fold_anch, rt[0], rt[1], n_threads)
+        if run.has_mobility:
+            ends = 1e3 * float(np.min(meta_mob["mobility_lo"])), 1e3 * float(np.max(meta_mob["mobility_hi"]))
+            mob_pred, rt_model.mobility = fit_rt_model(uniq_seqs, sid_inv, 1e3 * seen_mob, surface, n_ox_m, n_phos_m, charge, rt_folds, per_fold_anch, *ends, n_threads)
     else:
         rt_model = rt
         rt_pred = rt_model.predict(
             ext.featurize_peptides_rt(uniq_seqs, n_threads), ext.terminal_hydrophobicity(uniq_seqs), sid_inv, irts, n_ox_m, n_phos_m, charge, rt_folds, n_threads,
             sequences=uniq_seqs,
         )
+        if rt_model.mobility is not None:
+            mob_pred = rt_model.mobility.predict(
+                ext.featurize_peptides_rt(uniq_seqs, n_threads), ext.terminal_hydrophobicity(uniq_seqs), sid_inv, surface, n_ox_m, n_phos_m, charge, rt_folds, n_threads,
+                sequences=uniq_seqs,
+            )
     if rt_model.valid:
-        rt_z_all = np.abs(rts - rt_pred) / max(0.1, rt_model.sigma)
+        rt_z_all = np.abs(rts - rt_pred) / rt_model.sigma
         if database.displaced_decoys and isinstance(rt, tuple):
             # No match shows where a modification moves a peptide: it may elute at any time, and that is what `z` says then.
             unknown = ~np.isin(form_group, np.unique(form_group[np.any(per_fold_anch, axis=0)]))
-            anywhere = (rt[1] - rt[0]) / (math.sqrt(2.0 * math.pi) * max(0.1, rt_model.sigma))
+            anywhere = (rt[1] - rt[0]) / (math.sqrt(2.0 * math.pi) * rt_model.sigma)
             rt_z_all[unknown] = 2.0 * math.sqrt(max(0.0, math.sqrt(max(1.0, anywhere)) - 1.0))
         # Smooth heavy-tailed RT log-likelihood penalty (-2.0 * log(1 + (z/2)^2)) for top-1 selection among top-5 candidates
         ll_rt = -2.0 * np.log1p(0.25 * rt_z_all * rt_z_all)
     else:
         rt_z_all = np.zeros(n_h, dtype=np.float64)
         ll_rt = np.zeros(n_h, dtype=np.float64)
+    mob_z = np.zeros(n_h, dtype=np.float64)
+    if rt_model.mobility is not None and rt_model.mobility.valid:
+        mob_z = np.abs(1e3 * seen_mob - mob_pred) / rt_model.mobility.sigma
+        ll_rt = ll_rt - 2.0 * np.log1p(0.25 * mob_z * mob_z)
 
     # Select single best candidate per query using comb + ll_rt and recompute delta_next within kept top-5
     sc_rk = comb_all + ll_rt
@@ -1224,6 +1295,8 @@ def _dda_match_frame(
         "base_score": base_s,
         "score": base_s,
     })
+    if run.has_mobility:
+        frame["ion_mobility"], frame["mobility_z"] = seen_mob[pick], mob_z[pick]
     return frame, cv_gid_all[pick], rt_model
 
 
@@ -1346,6 +1419,59 @@ def _phospho_requests(
     return reqs
 
 
+def _dda_spectrum_and_peptide_q(psms: pd.DataFrame, n_decoys: int = _N_DECOYS_PER_TARGET) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Compute DDA spectrum-level and peptide-level Multi-Knockoff+ q-values with marginal semi and co_isolated stratification."""
+    _dda_semi = psms["semi"].to_numpy(dtype=np.uint8) if "semi" in psms.columns else np.zeros(len(psms), dtype=np.uint8)
+    _sc_dda = psms["score"].to_numpy(dtype=np.float64)
+    _it_dda = psms["is_target"].to_numpy(dtype=bool)
+    _sq_dda = _spectrum_level_mk_qvalues(_sc_dda, _it_dda, n_decoys)
+    if np.unique(_dda_semi).size > 1:
+        for _sv in np.unique(_dda_semi).tolist():
+            _ms = _dda_semi == _sv
+            _sq_dda[_ms] = np.maximum(_sq_dda[_ms], _spectrum_level_mk_qvalues(_sc_dda[_ms], _it_dda[_ms], n_decoys))
+    if "co_isolated" in psms.columns:
+        _dda_coiso = psms["co_isolated"].to_numpy(dtype=bool)
+        if bool(_dda_coiso.any()) and not bool(_dda_coiso.all()):
+            for _cv in (False, True):
+                _mc = _dda_coiso == _cv
+                _sq_dda[_mc] = np.maximum(_sq_dda[_mc], _spectrum_level_mk_qvalues(_sc_dda[_mc], _it_dda[_mc], n_decoys))
+
+    pep_entity = psms["pair_id"].to_numpy(dtype=np.int64) * (n_decoys + 1) + psms["decoy_rank"].to_numpy(dtype=np.int64)
+    pep_q, pep_best_m = collapse_and_fdr(
+        _sc_dda,
+        _it_dda,
+        psms["pair_id"].to_numpy(dtype=np.int64),
+        pep_entity,
+        n_decoys,
+    )
+    if np.unique(_dda_semi).size > 1:
+        _pq_semi, _ = stratified_collapse_and_fdr(
+            _sc_dda, _it_dda, psms["pair_id"].to_numpy(dtype=np.int64), pep_entity, n_decoys, _dda_semi
+        )
+        pep_q = np.maximum(pep_q, _pq_semi)
+    if "co_isolated" in psms.columns and pep_best_m.any():
+        _b_idx = np.flatnonzero(pep_best_m)
+        _b_co = psms["co_isolated"].to_numpy(dtype=bool)[_b_idx]
+        if bool(_b_co.any()) and not bool(_b_co.all()):
+            _b_pid = psms["pair_id"].to_numpy(dtype=np.int64)[_b_idx]
+            _b_sc = _sc_dda[_b_idx]
+            _b_ist = _it_dda[_b_idx]
+            _ord_p = np.lexsort((-_b_sc, _b_pid))
+            _p_s = _b_pid[_ord_p]
+            _first_p = np.concatenate(([True], _p_s[1:] != _p_s[:-1]))
+            _u_pid = _p_s[_first_p]
+            _u_co = _b_co[_ord_p[_first_p]].astype(np.int8)
+            _pair_co = _u_co[np.searchsorted(_u_pid, _b_pid)]
+            if np.unique(_pair_co).size > 1:
+                _pq_co_b, _ = stratified_mk_qvalues(_b_sc, _b_ist, _b_pid, n_decoys, _pair_co)
+                _b_ent = pep_entity[_b_idx]
+                _e_ord = np.argsort(_b_ent)
+                _e_s = _b_ent[_e_ord]
+                _pq_co_all = _pq_co_b[_e_ord][np.searchsorted(_e_s, pep_entity)]
+                pep_q = np.maximum(pep_q, _pq_co_all)
+    return _sq_dda, pep_q, pep_best_m, pep_entity
+
+
 def _search_dda_pipeline(
     paths: list[Path],
     fasta_path: Path,
@@ -1363,6 +1489,7 @@ def _search_dda_pipeline(
     tmt_kit: str | None = None,
     enzyme: str = "trypsin",
     impurities: dict[str, dict[tuple[int, int], float]] | None = None,
+    decoy_seed: int = 0,
 ) -> CupellaResult:
     t0 = time.perf_counter()
     names, seqs = read_fasta(fasta_path)
@@ -1372,7 +1499,7 @@ def _search_dda_pipeline(
     cstat = list(custom_static_mods or ())
     enz = _parse_enzyme(enzyme)
     enz_name, enz_code = enz[0], enz[1]
-    database = _DdaDatabase(names, seqs, enz, ox_m, phos, pala, carbam, cvar, cstat, n_threads)
+    database = _DdaDatabase(names, seqs, enz, ox_m, phos, pala, carbam, cvar, cstat, n_threads, decoy_seed=decoy_seed)
     t_db = time.perf_counter() - t0
 
     dda_runs: list[dict[str, Any]] = []
@@ -1390,6 +1517,9 @@ def _search_dda_pipeline(
         meta = run.metadata()
         run_fp, _ = _run_content_fingerprint(run, meta)
         is_hr, p5_sp = detect_ms2_resolution(run, meta)
+        if run.has_mobility:
+            run = sliced(ext, run, False, n_threads)
+            meta = run.metadata()
         # Wide exploratory calibration on up to 2500 evenly spaced MS2 spectra, then the calibrated narrow search
         # with full isotope error [-1, 2] and the top five distinct sequences for out-of-fold RT re-ranking.
         p2, cal = database.search(run, is_hr, p5_sp)
@@ -1511,45 +1641,24 @@ def _search_dda_pipeline(
         cv_group_ids=cv_gid_cat,
         n_threads=n_threads,
     )
-    psms["score"] = rescored
+    own_score, _pep_of_row = np.asarray(rescored, dtype=np.float64), psms["orig_pep_id"].to_numpy(dtype=np.int64)
+    odds = MatchOdds(own_score, psms["is_target"].to_numpy(dtype=bool), _pep_of_row, database.search_space(), _N_DECOYS_PER_TARGET, False, n_threads)
+    res_diag["protein_prior"] = {"experiment": odds.info}
+    psms["own_score"], psms["score"] = own_score, odds(own_score, _pep_of_row)
 
-    # PSM-level Multi-Knockoff+ q-values (competing spectra directly: each spectrum already selected its single best rank-0 candidate!)
-    # At spectrum level, each spectrum has 1 winner (target with prob 1/(m+1), decoy with prob m/(m+1) under null).
-    _dda_semi = psms["semi"].to_numpy(dtype=np.uint8) if "semi" in psms.columns else np.zeros(len(psms), dtype=np.uint8)
-    _sc_dda = psms["score"].to_numpy(dtype=np.float64)
     _it_dda = psms["is_target"].to_numpy(dtype=bool)
-    _sq_dda = _spectrum_level_mk_qvalues(_sc_dda, _it_dda, _N_DECOYS_PER_TARGET)
-    if np.unique(_dda_semi).size > 1:
-        for _sv in np.unique(_dda_semi).tolist():
-            _ms = _dda_semi == _sv
-            _sq_dda[_ms] = np.maximum(_sq_dda[_ms], _spectrum_level_mk_qvalues(_sc_dda[_ms], _it_dda[_ms], _N_DECOYS_PER_TARGET))
+    _sq_dda, pep_q, pep_best_m, pep_entity = _dda_spectrum_and_peptide_q(psms, _N_DECOYS_PER_TARGET)
     psms["spectrum_q"] = _sq_dda
-
-    # Peptide-level paired Multi-Knockoff+ q-values (collapse to best score per (pair_id, decoy_rank), then compete!)
-    pep_entity = psms["pair_id"].to_numpy(dtype=np.int64) * (_N_DECOYS_PER_TARGET + 1) + psms["decoy_rank"].to_numpy(dtype=np.int64)
-    pep_q, pep_best_m = collapse_and_fdr(
-        _sc_dda,
-        _it_dda,
-        psms["pair_id"].to_numpy(dtype=np.int64),
-        pep_entity,
-        _N_DECOYS_PER_TARGET,
-    )
-    if np.unique(_dda_semi).size > 1:
-        _pq_semi, _ = stratified_collapse_and_fdr(
-            _sc_dda, _it_dda, psms["pair_id"].to_numpy(dtype=np.int64), pep_entity, _N_DECOYS_PER_TARGET, _dda_semi
-        )
-        pep_q = np.maximum(pep_q, _pq_semi)
     psms["peptide_q"] = pep_q
     peptides = psms[pep_best_m].sort_values(["peptide_q", "score"], ascending=[True, False])
     best_match = peptides.index.to_numpy()
     peptides = peptides.reset_index(drop=True)
 
-    # Protein-group level picked Multi-Knockoff+ FDR
+    # Protein-group level picked Multi-Knockoff+ FDR, on what the peptides show by themselves: their prior came from the proteins.
+    alone = np.flatnonzero(collapse_and_fdr(own_score, _it_dda, psms["pair_id"].to_numpy(dtype=np.int64), pep_entity, _N_DECOYS_PER_TARGET)[1])
     groups = infer_protein_groups(
-        peptides["score"].to_numpy(dtype=np.float64),
-        peptides["decoy_rank"].to_numpy(dtype=np.int32),
-        peptides["orig_pep_id"].to_numpy(dtype=np.int32),
-        database.pep_offsets, database.pep_proteins, database.protein_names, _N_DECOYS_PER_TARGET, n_threads, pep_il_seqs=database.target_il_map(peptides["orig_pep_id"].to_numpy()),
+        own_score[alone], psms["decoy_rank"].to_numpy(dtype=np.int32)[alone], _pep_of_row[alone].astype(np.int32),
+        database.pep_offsets, database.pep_proteins, database.protein_names, _N_DECOYS_PER_TARGET, n_threads, pep_il_seqs=database.target_il_map(_pep_of_row[alone]),
     )
     proteins = groups.table
     member = psms["orig_pep_id"].to_numpy(dtype=np.int64), psms["decoy_rank"].to_numpy(dtype=np.int64)
@@ -1644,7 +1753,7 @@ def _dda_run_protein_q(
     """Protein-group q-value of every match from the evidence of its own run alone (one competition per run)."""
     m = _N_DECOYS_PER_TARGET
     run = psms["run_idx"].to_numpy(dtype=np.int64)
-    score, is_t = psms["score"].to_numpy(dtype=np.float64), psms["is_target"].to_numpy(dtype=bool)
+    score, is_t = psms["own_score"].to_numpy(dtype=np.float64), psms["is_target"].to_numpy(dtype=bool)
     pair, rank = psms["pair_id"].to_numpy(dtype=np.int64), psms["decoy_rank"].to_numpy(dtype=np.int32)
     peptide = psms["orig_pep_id"].to_numpy(dtype=np.int32)
     out = np.ones(len(psms), dtype=np.float64)
@@ -1795,6 +1904,19 @@ def _fit_smooth_monotone_curve(xa: np.ndarray, ya: np.ndarray, rt_min: float, rt
     return xk, yk
 
 
+def _mobility_arguments(model: MobilityModel | None, window: tuple[np.ndarray, np.ndarray] | None, n: int) -> tuple[Any, Any, float, float]:
+    """Mobility windows of all library entries for the C++ core; everything, as long as the model knows nothing."""
+    if model is None:
+        return None, None, 0.0, 0.0
+    lo, hi = window if window is not None else (np.zeros(n, dtype=np.float32), np.full(n, np.inf, dtype=np.float32))
+    return lo, hi, model.scatter, model.slice
+
+
+def _side_by_side(*parts: np.ndarray | None) -> np.ndarray | None:
+    there = [p for p in parts if p is not None]
+    return None if not there else np.hstack(there)
+
+
 @dataclass
 class _DiaRTModel:
     """Monotone iRT alignment plus optional permutation-invariant Huber-Ridge AA-composition residual."""
@@ -1829,14 +1951,15 @@ class _DiaRTModel:
             pred = pred + np.asarray(ext.det_matvec_f64(np.ascontiguousarray(z, dtype=np.float64), np.ascontiguousarray(self.beta, dtype=np.float64), float(self.bias), int(max(1, n_threads))), dtype=np.float64)
         return np.clip(pred, self.base.rt_min, self.base.rt_max)
 
-    def window_pairs(self, pair_irt: np.ndarray, pair_feats: np.ndarray | ext.DiaRtRows | None = None, n_sigma: float = 5.0, n_threads: int = 1) -> tuple[np.ndarray, np.ndarray]:
+    def window_pairs(self, pair_irt: np.ndarray, pair_feats: np.ndarray | ext.DiaRtRows | None = None, n_sigma: float = 5.0, n_threads: int = 1, peak: float = 0.0) -> tuple[np.ndarray, np.ndarray]:
+        """Where to look for peaks: `n_sigma` standard deviations of the predicted time around it, or of an elution peak (`peak`, minutes) where that is wider."""
         if not self.valid:
             return (
                 np.full(pair_irt.shape, self.base.rt_min, dtype=np.float32),
                 np.full(pair_irt.shape, self.base.rt_max, dtype=np.float32),
             )
         pred = self.predict_pairs(pair_irt, pair_feats, n_threads=n_threads)
-        half = max(0.75, n_sigma * self.sigma_rt, self.tail_half_min)
+        half = max(n_sigma * peak, n_sigma * self.sigma_rt, self.tail_half_min)
         lo = np.clip(pred - half, self.base.rt_min, self.base.rt_max).astype(np.float32)
         hi = np.clip(pred + half, self.base.rt_min, self.base.rt_max).astype(np.float32)
         return lo, hi
@@ -1858,8 +1981,10 @@ def _fit_dia_rt_model(
     rt_min: float,
     rt_max: float,
     seq_feats: np.ndarray | None = None,
+    finest: float = 1e-3,
 ) -> _DiaRTModel:
-    """Fit smooth monotone RT + inner-CV permutation-invariant Huber-Ridge residual (OOF MAD scale)."""
+    """Fit smooth monotone RT + inner-CV permutation-invariant Huber-Ridge residual (OOF MAD scale). No time is known better than `finest`, the time from
+    one spectrum of an isolation window to the next."""
     irt = np.asarray(irt, dtype=np.float64)
     rt_obs = np.asarray(rt_obs, dtype=np.float64)
     ok = np.isfinite(irt) & np.isfinite(rt_obs)
@@ -1885,10 +2010,10 @@ def _fit_dia_rt_model(
             vm = fid == k
             fx, fy = _fit_smooth_monotone_curve(x[~vm], y[~vm], rt_min, rt_max)
             oof_base[vm] = np.interp(x[vm], fx, fy)
-        sig_base = max(0.1, 1.4826 * float(np.median(np.abs(y - oof_base))))
+        sig_base = max(finest, 1.4826 * float(np.median(np.abs(y - oof_base))))
     else:
         oof_base = np.interp(x, xk, yk)
-        sig_base = max(0.1, 1.4826 * float(np.median(np.abs(y - oof_base))))
+        sig_base = max(finest, 1.4826 * float(np.median(np.abs(y - oof_base))))
 
     span = max(1e-6, rt_max - rt_min)
     valid_base = bool(sig_base < 0.45 * span)
@@ -1913,7 +2038,7 @@ def _fit_dia_rt_model(
             vm = fid3 == k
             bk, b0 = _fit_huber_ridge(Z_all[~vm], r_oof[~vm], lam, sig_base)
             pred_r[vm] = np.asarray(ext.det_matvec_f64(np.ascontiguousarray(Z_all[vm], dtype=np.float64), bk, float(b0), 1), dtype=np.float64)
-        sig_c = max(0.1, 1.4826 * float(np.median(np.abs(r_oof - pred_r))))
+        sig_c = max(finest, 1.4826 * float(np.median(np.abs(r_oof - pred_r))))
         if sig_c < best_sig * 0.99:
             best_sig = sig_c
             best_lam = lam
@@ -2336,7 +2461,7 @@ def _dia_group_cv_rescore_and_pick(
                 m_r = (run_idx[b_idx] == ri) if len(init_rt_mods) > 1 else slice(None)
                 pp = rt_idx_src[b_idx[m_r]]
                 if pp.size > 0:
-                    rt_z[m_r] = np.abs(rt_apex[b_idx[m_r]] - rm.predict_pairs(pair_irt[pp], pair_rt_feats, indices=pp)) / max(0.1, rm.sigma_rt)
+                    rt_z[m_r] = np.abs(rt_apex[b_idx[m_r]] - rm.predict_pairs(pair_irt[pp], pair_rt_feats, indices=pp)) / rm.sigma_rt
         return b_idx, base_score[b_idx].astype(np.float64), rt_z, diag
 
     if n_rows < 50 or d_base == 0:
@@ -2403,7 +2528,7 @@ def _dia_group_cv_rescore_and_pick(
             rm = rt_mods[ri]
             if rm.valid:
                 pred_full_buf[obs_pairs] = rm.predict_pairs(obs_p_irt, pair_rt_feats, indices=obs_pairs)
-                rt_z[m_r] = np.abs(rt_apex_f64[m_r] - pred_full_buf[rt_idx_i64[m_r]]) / max(0.1, rm.sigma_rt)
+                rt_z[m_r] = np.abs(rt_apex_f64[m_r] - pred_full_buf[rt_idx_i64[m_r]]) / rm.sigma_rt
             mf = max(1.0, fwhm_meds[ri])
             lr = np.log(np.maximum(0.5, fwhm_f64[m_r]) / mf)
             X_dyn[m_r, 0] = (rt_z[m_r] / (1.0 + rt_z[m_r])).astype(np.float32)
@@ -2510,7 +2635,7 @@ def _dia_group_cv_rescore_and_pick(
                         rr = pos_idx[pr_pos == ri] if pr_pos is not None else pos_idx
                         if rr.size >= 30:
                             pp = rt_idx_src[rr]
-                            rm = _fit_dia_rt_model(pair_irt[pp], rt_apex[rr], rt_bounds[ri][0], rt_bounds[ri][1], pair_rt_feats[pp])
+                            rm = _fit_dia_rt_model(pair_irt[pp], rt_apex[rr], *rt_bounds[ri][:2], pair_rt_feats[pp], *rt_bounds[ri][2:])
                             new_mods.append(rm if rm.valid else cur_rt_mods[ri])
                             new_fw.append(max(1.0, float(np.median(fwhm_scans[rr]))))
                         else:
@@ -2641,7 +2766,7 @@ def _dia_group_cv_rescore_and_pick(
                 _pos_cur = pos_idx
                 _tb_cur = tr_best
                 _prev_pos_set = None
-                _salt_f = np.uint64(0x9E3779B97F4A7C15 ^ (0x517CC1B727220A95 + np.uint64(f)))
+                _salt_f = np.uint64(0x9E3779B97F4A7C15 ^ (0x517CC1B727220A95 + int(f)))
                 _tr_h_map = ((gid_src[tr_idx].astype(np.uint64) * _salt_f) >> np.uint64(33)) & np.uint64(1)
                 _tr_oof_sc = np.full(tr_idx.size, -1e9, dtype=np.float64)
                 _in_iters = 600 // 4
@@ -2691,7 +2816,7 @@ def _dia_group_cv_rescore_and_pick(
                     _pos_cur = _pos_new
                     if n_runs == 1 and _pos_cur.size >= 40:
                         _pp2 = rt_idx_src[_pos_cur]
-                        _rm2 = _fit_dia_rt_model(pair_irt[_pp2], rt_apex[_pos_cur], rt_bounds[0][0], rt_bounds[0][1], pair_rt_feats[_pp2])
+                        _rm2 = _fit_dia_rt_model(pair_irt[_pp2], rt_apex[_pos_cur], *rt_bounds[0][:2], pair_rt_feats[_pp2], *rt_bounds[0][2:])
                         if _rm2.valid:
                             cur_rt_mods = [_rm2]
                             cur_fwhm_meds = [max(1.0, float(np.median(fwhm_scans[_pos_cur])))]
@@ -2994,21 +3119,27 @@ def _run_dia_symmetric_mbr(
             ctr_buf[p_sm] = rt_c[sm0, r]
             sigu_buf[p_sm] = 0.25
 
-        s_lo_a = np.array([s[0] for s in strips_r], dtype=np.float64)
-        s_hi_a = np.array([s[1] for s in strips_r], dtype=np.float64)
-        sp_c = np.searchsorted(s_lo_a, pmz_cand, side="right") - 1
-        vm = (sp_c >= 0) & (pmz_cand < s_hi_a[np.maximum(0, sp_c)]) & (dm | sm0)
-        if not vm.any():
+        mob_r, window = rec["mobility"], None
+        if mob_r is not None:
+            window, wanted = mob_r.window(), cand_p[dm | sm0]
+            sp_off, at_w = rec["cells"].assign(lib_pmz_c[wanted], mob_r.window(wanted))
+            vp = wanted[at_w]
+        else:
+            s_lo_a = np.array([s[0] for s in strips_r], dtype=np.float64)
+            s_hi_a = np.array([s[1] for s in strips_r], dtype=np.float64)
+            sp_c = np.searchsorted(s_lo_a, pmz_cand, side="right") - 1
+            vm = (sp_c >= 0) & (pmz_cand < s_hi_a[np.maximum(0, sp_c)]) & (dm | sm0)
+            vp = cand_p[vm]
+            sv = sp_c[vm]
+            ov = np.lexsort((vp, sv))
+            sv = sv[ov]
+            vp = vp[ov]
+            cnt_s = np.bincount(sv, minlength=len(strips_r)).astype(np.int64)
+            sp_off = np.empty(len(strips_r) + 1, dtype=np.int64)
+            sp_off[0] = 0
+            np.cumsum(cnt_s, out=sp_off[1:])
+        if vp.size == 0:
             continue
-        vp = cand_p[vm]
-        sv = sp_c[vm]
-        ov = np.lexsort((vp, sv))
-        sv = sv[ov]
-        vp = vp[ov]
-        cnt_s = np.bincount(sv, minlength=len(strips_r)).astype(np.int64)
-        sp_off = np.empty(len(strips_r) + 1, dtype=np.int64)
-        sp_off[0] = 0
-        np.cumsum(cnt_s, out=sp_off[1:])
 
         run_obj = _load_run(rec["path"], n_threads)
         ridx_cpp = ext.build_dia_run_index(
@@ -3021,9 +3152,11 @@ def _run_dia_symmetric_mbr(
             lib_foff_c, lib_fmz_c, lib_fint_c,
             ms2_tol, ms2_sh, ms1_tol, ms1_sh, sig_sc, 3, n_threads, 0.25,
             lib_pid_c, seq_buf_all, seq_off_all, use_xby_all, True,
-            ctr_buf, med_sig, 2, ms1_sig, ms2_sig,
+            ctr_buf, med_sig, 2, ms1_sig, ms2_sig, *_mobility_arguments(mob_r, window, n_prec),
         )
         del ridx_cpp
+        if mob_r is not None and window is None and h3["prec_idx"].size > 0:
+            h3 = one_list_per_entry(h3, 3)
         if h3["prec_idx"].size > 0:
             hp = h3["prec_idx"]
             dz = np.abs(h3["rt_apex"] - ctr_buf[hp]) / sigu_buf[hp]
@@ -3164,10 +3297,8 @@ def _run_dia_symmetric_mbr(
             250, 0.05, 20.0, 5, 31, 40, int(42 + f), int(n_threads),
         )
         rv = _score_hgb_indexed(None, trees, X_joint, empty_dyn, vi, n_threads)
-        rd = _score_hgb_indexed(None, trees, X_joint, empty_dyn, neg, n_threads)
-        dm_v = float(np.median(rd))
-        dd_v = max(1e-3, 1.4826 * float(np.median(np.abs(rd - dm_v))))
-        oof[vi] = (rv - dm_v) / dd_v
+        hgb_prior_m = math.log(max(1, pos.size) / max(1, neg.size))
+        oof[vi] = np.asarray(rv, dtype=np.float64) - hgb_prior_m
 
     if not ok_cv or not np.all(np.isfinite(oof)):
         diag["reason"] = "insufficient_fold_anchors"
@@ -3248,6 +3379,11 @@ def _search_directly(run: Any, database: _DdaDatabase, cvar: list[tuple[int, str
 
     m, meta = _N_DECOYS_PER_TARGET, run.metadata()
     is_hr, spacing = detect_ms2_resolution(run, meta)
+    fingerprint = _run_content_fingerprint(run, meta)[0]
+    if run.has_mobility:
+        run = sliced(ext, run, True, n_threads)
+        meta = run.metadata()
+        lap("mobility slices")
     fragment_spectra = np.flatnonzero(meta["ms_level"] == 2)
     windows = np.column_stack([meta["iso_lower"][fragment_spectra], meta["iso_upper"][fragment_spectra]]).astype(np.float64)
     windows = np.unique(np.round(windows[(windows[:, 0] > 0) & (windows[:, 1] > windows[:, 0])], 1), axis=0)
@@ -3259,6 +3395,9 @@ def _search_directly(run: Any, database: _DdaDatabase, cvar: list[tuple[int, str
     masses, mod_mass = database.residue_masses, database.mod_masses
     tol = ext.FragmentTolerance(cal.frag_tol_ppm, cal.frag_tol_da, cal.frag_shift_ppm, cal.frag_shift_da)
     envelopes = ext.unmix_spectra(run, no_matches(), masses, tol, cal.pre_shift_ppm, cal.pre_tol_ppm, database.phospho, n_threads)
+    if run.has_mobility:
+        envelopes = at_home(ext, run, envelopes, cal.pre_tol_ppm)
+    lap("envelopes")
     blocks = [h for h in database.search_further(run, cal, envelopes) if len(h["spec_idx"]) > 0]
     lap("search")
     info: dict[str, Any] = {
@@ -3266,7 +3405,7 @@ def _search_directly(run: Any, database: _DdaDatabase, cvar: list[tuple[int, str
         "mass_errors_ppm": [round(v, 2) for v in (cal.pre_shift_ppm, cal.pre_sigma_ppm, cal.pre_tol_ppm, cal.frag_shift_ppm, cal.frag_sigma_ppm, cal.frag_tol_ppm)],
     }
     nothing = np.zeros(0, dtype=np.int64)
-    result = _DirectSearch(_run_content_fingerprint(run, meta)[0], nothing, nothing, nothing, np.zeros(0), np.zeros(0), pd.DataFrame(), None, span, windows, info)
+    result = _DirectSearch(fingerprint, nothing, nothing, nothing, np.zeros(0), np.zeros(0), pd.DataFrame(), None, span, windows, info)
     if not blocks:
         return result
     hits = {k: np.concatenate([b[k] for b in blocks]) for k in blocks[0]}
@@ -3313,7 +3452,10 @@ def _search_directly(run: Any, database: _DdaDatabase, cvar: list[tuple[int, str
         sigma = elution_width(profile)
         found = df.iloc[rows].reset_index(drop=True)
         result.spectra, along, _ = ext.elution_spectra(run, match_table(found, mod_mass), masses, tol, 200.0, 1800.0, int(np.ceil(3.0 * sigma)), sigma, n_threads)
-        found = found[["sequence", "charge", "mod_pos0", "mod_type0", "mod_pos1", "mod_type1", "rt_min"]].copy()
+        at, z = found["spec_idx"].to_numpy(dtype=np.int32), found["charge"].to_numpy(dtype=np.float64)
+        found = found[["sequence", "charge", "mod_pos0", "mod_type0", "mod_pos1", "mod_type1", "rt_min", "calc_mass"]].copy()
+        mz = (found["calc_mass"].to_numpy(dtype=np.float64) / z + _MASS_PROTON) * (1.0 + 1e-6 * cal.pre_shift_ppm)
+        found["mobility"] = np.asarray(ext.survey_mobility(run, at, mz, cal.pre_tol_ppm), dtype=np.float64) if run.has_mobility else np.nan
         found["family"], found["score"], found["key"] = gid[rows], score[rows], result.key[rows]
         result.found = found
         info |= {"elution_sigma_spectra": round(sigma, 2), "coelution": round(float(np.median(along)), 3)}
@@ -3335,6 +3477,20 @@ def _common_times(searches: list[_DirectSearch]) -> list[np.ndarray]:
             curve = fit_monotone_rt(own.loc[shared].to_numpy(), base.loc[shared].to_numpy(), *searches[reference].span) if len(shared) >= 20 else None
             minute = curve.predict(minute) if curve is not None and curve.valid else np.full(minute.size, np.nan)
         out.append(minute)
+    return out
+
+
+def _common_mobilities(searches: list[_DirectSearch]) -> list[np.ndarray]:
+    """Mobilities of the found peptides on the scale of the run with the most of them, from which others may be off by a constant."""
+    reference = max(range(len(searches)), key=lambda k: (len(searches[k].found), -k))
+    base = searches[reference].found.groupby("key")["mobility"].median() if len(searches[reference].found) else None
+    out = []
+    for k, s in enumerate(searches):
+        mobility = s.found["mobility"].to_numpy(dtype=np.float64) if len(s.found) else np.zeros(0)
+        if k != reference and np.isfinite(mobility).any() and base is not None:
+            off = (s.found.groupby("key")["mobility"].median() - base).dropna()
+            mobility = mobility - (float(off.median()) if off.size else 0.0)
+        out.append(mobility)
     return out
 
 
@@ -3377,6 +3533,15 @@ def _library_of_runs(
         unique.tolist(), inverse, minute, np.asarray(ext.analytical_irts(unique.tolist()))[inverse], (kinds == 1).sum(axis=1).astype(np.int32), np.isin(kinds, ph_codes).sum(axis=1).astype(np.int32),
         found["charge"].to_numpy(dtype=np.int32), assign_group_folds(gid), [np.isfinite(minute)] * 3, *span, n_threads,
     )
+    mobility = None
+    seen_at = np.concatenate(_common_mobilities(parts))
+    if np.isfinite(seen_at).any():
+        z = found["charge"].to_numpy(dtype=np.int32)
+        _, mobility = fit_rt_model(
+            unique.tolist(), inverse, 1e3 * seen_at, mobility_index(found["calc_mass"].to_numpy(dtype=np.float64), z), (kinds == 1).sum(axis=1).astype(np.int32), np.isin(kinds, ph_codes).sum(axis=1).astype(np.int32),
+            z, assign_group_folds(gid), [np.isfinite(seen_at)] * 3, 1e3 * float(np.nanmin(seen_at)), 1e3 * float(np.nanmax(seen_at)), n_threads,
+        )
+        mobility = mobility if mobility.valid else None
     # Every peptide without missed cleavage that a specific protease makes enters at charges 2 and 3, unmodified and with one methionine
     # oxidized, and so does every modified form of a peptide that was found. Beyond them enters every form and charge that won an
     # envelope in the direct search with at least the median score of decoys, be it as target or as decoy. The library holds only the
@@ -3427,7 +3592,7 @@ def _library_of_runs(
             for rows, size in ((in_other_form, groups.shape[1]), (~in_other_form, m + 1)):
                 for test, where in ((False, None), (True, windows)):
                     lib_chunks.append(predicted_library(
-                        part, m, groups[rows, :size], (allowed & (at_other == test))[rows], models, masses, mod_mass, retention, window, frag_win, n_threads, pairs, ph_codes, where,
+                        part, m, groups[rows, :size], (allowed & (at_other == test))[rows], models, masses, mod_mass, retention, window, frag_win, n_threads, pairs, ph_codes, where, mobility,
                     ))
             n_groups += int(groups.shape[0])
         del part
@@ -3436,6 +3601,7 @@ def _library_of_runs(
     info |= {
         "library_source": "own_learned", "n_touched": int(touched.size), "n_plain": n_plain, "n_groups": n_groups, "n_entries": library.n_prec,
         "spectral_angle": [round(float(v), 3) for v in np.quantile(angle, (0.1, 0.25, 0.5, 0.75, 0.9))], "models": models.info(),
+        "mobility_sigma": None if mobility is None else round(1e-3 * float(mobility.sigma), 5),
         "rt_sigma": round(float(retention.sigma), 3), "rt_valid": retention.valid, "rt_trees": [p.trees.n_trees if p.trees is not None else None for p in retention.parts.values()],
         "rt_conv": [[p.conv.epochs_trained, round(p.conv_alpha, 3)] if p.conv is not None else None for p in retention.parts.values()],
         "fragment_range": [round(models.mz_lo, 1), round(models.mz_hi, 1)], "library_seconds": round(time.perf_counter() - t0, 1),
@@ -3571,11 +3737,13 @@ def _search_dia_pipeline(
         # f_t4(tau; sig) = (3/(8*sig)) * (1 + (tau/(2*sig))^2)^(-5/2) = lambda_ppm
         #   => tau* / sig = 2 * sqrt((3 / (8 * sig * lambda_ppm))^(2/5) - 1)
         _samp_mzs = []
+        sampled_mobility: list[np.ndarray] = []
         if ms2_scans.size:
             for _si in _uniform_subsample(ms2_scans, 256):
                 _smz, _ = run.spectrum_peaks(int(_si))
                 if _smz.size:
                     _samp_mzs.append(_smz)
+                    sampled_mobility.append(np.asarray(run.spectrum_mobility(int(_si))))
         if _samp_mzs:
             _all_smz = np.concatenate(_samp_mzs)
             _mz_lo, _mz_hi = float(np.percentile(_all_smz, 1)), float(np.percentile(_all_smz, 99))
@@ -3647,13 +3815,18 @@ def _search_dia_pipeline(
                     par = par[keep_u]
             if merged.size >= 3:
                 strips.append((s_lo, s_hi, merged.astype(np.int32), par))
+        mob, cells = None, None
+        if run.has_mobility:
+            mob = MobilityModel(library, pair_seqs, pair_cv_gid, float(run.mobility_peak))
+            cells = Cells(lo_a, hi_a, np.asarray(meta["mobility_lo"])[ms2_scans], np.asarray(meta["mobility_hi"])[ms2_scans], ms2_scans, rts[ms2_scans])
+            strips = [(lo, hi, sc, np.zeros(sc.size, dtype=np.int8)) for lo, hi, sc in zip(cells.lower.tolist(), cells.upper.tolist(), cells.scans)]
 
         # Assign each precursor to its OWN exact precursor_mz strip; retain a pair_id iff all its members fit.
         own_mz_all = library.precursor_mz
         win_precs: list[np.ndarray] = [np.empty(0, dtype=np.int32) for _ in strips]
         s_lo_arr = np.array([s[0] for s in strips], dtype=np.float64) if strips else np.empty(0, dtype=np.float64)
         s_hi_arr = np.array([s[1] for s in strips], dtype=np.float64) if strips else np.empty(0, dtype=np.float64)
-        if strips and own_mz_all.size > 0 and n_pairs_u > 0:
+        if strips and own_mz_all.size > 0 and n_pairs_u > 0 and cells is None:
             sidx_p = np.searchsorted(s_lo_arr, own_mz_all, side="right") - 1
             valid_mask = (sidx_p >= 0) & (own_mz_all < s_hi_arr[np.maximum(0, sidx_p)])
             pair_cnt = np.bincount(library.pair_id[valid_mask], minlength=n_pairs_u)
@@ -3697,7 +3870,11 @@ def _search_dia_pipeline(
             pred_rt_all: np.ndarray | None = None, rt_sigma_p: float = 0.0,
             min_frag_hits: int = 3, ms1_sig_p: float = 5.0, ms2_sig_p: float = 2.0,
         ) -> dict[str, np.ndarray]:
-            if strip_prec_ids.size == 0 or not strips:
+            off_use, ids_use, window = strip_prec_off, strip_prec_ids, None
+            if cells is not None and mob is not None:
+                window = mob.window()
+                off_use, ids_use = whole_pairs(*cells.assign(own_mz_all, window), library.pair_id, n_pairs_u)
+            if ids_use.size == 0 or not strips:
                 return {}
             sb_use = seq_buf_all if do_xby else empty_bytes
             so_use = seq_off_all if do_xby else empty_i32
@@ -3705,7 +3882,7 @@ def _search_dia_pipeline(
             prt_use = np.ascontiguousarray(pred_rt_all, dtype=np.float32) if pred_rt_all is not None else empty_f32
             fi_use = lib_fint_c
             h = ext.score_dia_all_strips_packed(
-                run_idx_cpp, strip_prec_off, strip_prec_ids,
+                run_idx_cpp, off_use, ids_use,
                 lib_pmz_c, lib_z_c,
                 np.ascontiguousarray(rt_lo_all, dtype=np.float32),
                 np.ascontiguousarray(rt_hi_all, dtype=np.float32),
@@ -3714,7 +3891,10 @@ def _search_dia_pipeline(
                 sigma_sc_p, top_p, n_threads, raw_pick_mix,
                 lib_pid_c, sb_use, so_use, ux_use, run_nnls,
                 prt_use, rt_sigma_p, min_frag_hits, ms1_sig_p, ms2_sig_p,
+                *(_mobility_arguments(mob, window, library.n_prec)),
             )
+            if cells is not None and window is None and h["prec_idx"].size > 0:
+                h = one_list_per_entry(h, top_p)
             return h if h["prec_idx"].size > 0 else {}
 
         # Progressive multi-round Pass-1 calibration (30k -> 70k -> 110k pair-symmetric subsets,
@@ -3723,7 +3903,8 @@ def _search_dia_pipeline(
         ms2_shift, ms2_sig, ms2_sig_wide, ms2_tol = 0.0, 2.5, 0.0, 20.0
         ms1_shift, ms1_sig, ms1_tol = 0.0, 5.0, 15.0
         sigma_sc = 1.8
-        rt_mod = _fit_dia_rt_model(np.array([]), np.array([]), rt_min_v, rt_max_v)
+        cycle = float(np.median([np.median(np.diff(rts[w_sc])) for _, _, w_sc, _ in strips if w_sc.size > 1] or [0.05]))
+        rt_mod = _fit_dia_rt_model(np.array([]), np.array([]), rt_min_v, rt_max_v, finest=cycle)
         n_anch = 0
         cal_rounds_info: list[int] = []
         cal_seed_info: list[dict] = []
@@ -3742,7 +3923,8 @@ def _search_dia_pipeline(
                 if tol_used >= 20.0 and fp.size >= 40:
                     ms2_sig_wide = max(ms2_sig_wide, sig_ind)
                 ms2_sig = max(1.8, sig_ind, ms2_sig_wide)
-                _tau_s = 2.0 * math.sqrt(max(0.0, (0.375 / max(1e-12, ms2_sig * ms2_lambda_ppm)) ** 0.4 - 1.0))
+                crowd = ms2_lambda_ppm if mob is None else ms2_lambda_ppm * mob.share_seen(sampled_mobility)
+                _tau_s = 2.0 * math.sqrt(max(0.0, (0.375 / max(1e-12, ms2_sig * crowd)) ** 0.4 - 1.0))
                 ms2_tol = float(np.clip(_tau_s * ms2_sig, 8.5, 35.0))
             mp = h_c["ms1_ppm"][anch_c].astype(np.float64)
             mp = mp[np.isfinite(mp) & (h_c["ms1_area"][anch_c] > 0.0)]
@@ -3759,7 +3941,7 @@ def _search_dia_pipeline(
                 sig_true_sq = float(np.sqrt(max(1.0, sig_sm_sq * sig_sm_sq - 1.6 * sig_used * sig_used)))
                 sigma_sc = float(np.clip(sig_true_sq / 1.4142135623730951, 1.0, 12.0))
             apids = library.pair_id[h_c["prec_idx"][anch_c]]
-            rt_new = _fit_dia_rt_model(pair_irt[apids], h_c["rt_apex"][anch_c].astype(np.float64), rt_min_v, rt_max_v, pair_rt_feats[apids])
+            rt_new = _fit_dia_rt_model(pair_irt[apids], h_c["rt_apex"][anch_c].astype(np.float64), rt_min_v, rt_max_v, pair_rt_feats[apids], cycle)
             if rt_new.valid:
                 rt_mod = rt_new
 
@@ -3768,22 +3950,25 @@ def _search_dia_pipeline(
             (70000, 30.0, 25.0, 1.5, 7.0, False),
             (110000, 16.0, 10.0, 1.8, 5.5, False),
         )
+        # What the direct search found, target or decoy, calibrates best; without one, evenly spaced pairs do.
+        _direct_r = None if library.direct is None else library.direct.get(run_fp)
+        cal_rank = _direct_r.pair_rank(library.pair_id, n_pairs_u) if _direct_r is not None else None
         for c_rd, (n_cal_tgt, def_ms2, def_ms1, def_sig, n_sig_rt, sh_inv) in enumerate(cal_schedule):
             if c_rd == 2 and n_anch >= 1000:
                 break
             if n_pairs_u == 0:
                 break
             cal_stride = max(1, n_pairs_lib // n_cal_tgt)
-            cal_mask = (library.pair_id % cal_stride) == 0
+            cal_mask = (library.pair_id % cal_stride) == 0 if cal_rank is None else cal_rank[library.pair_id] < n_cal_tgt
             use_rt_win = (n_sig_rt > 0.0 and rt_mod.valid)
             if use_rt_win:
                 if has_distinct_decoy_irt:
-                    rlo_all_c, rhi_all_c = rt_mod.window_pairs(library.irt, prec_rt_feats, n_sigma=n_sig_rt)
+                    rlo_all_c, rhi_all_c = rt_mod.window_pairs(library.irt, prec_rt_feats, n_sigma=n_sig_rt, peak=math.sqrt(2.0) * sigma_sc * cycle)
                     rlo_c = np.where(cal_mask, rlo_all_c, rt_max_v + 1.0).astype(np.float32)
                     rhi_c = np.where(cal_mask, rhi_all_c, rt_min_v - 1.0).astype(np.float32)
                     del rlo_all_c, rhi_all_c
                 else:
-                    p_rlo_c, p_rhi_c = rt_mod.window_pairs(pair_irt, pair_rt_feats, n_sigma=n_sig_rt)
+                    p_rlo_c, p_rhi_c = rt_mod.window_pairs(pair_irt, pair_rt_feats, n_sigma=n_sig_rt, peak=math.sqrt(2.0) * sigma_sc * cycle)
                     rlo_c = np.where(cal_mask, p_rlo_c[library.pair_id], rt_max_v + 1.0).astype(np.float32)
                     rhi_c = np.where(cal_mask, p_rhi_c[library.pair_id], rt_min_v - 1.0).astype(np.float32)
                     del p_rlo_c, p_rhi_c
@@ -3818,7 +4003,7 @@ def _search_dia_pipeline(
                 else:
                     up_c, inv_c = np.unique(pid_c1, return_inverse=True)
                     pr_c = rt_mod.predict_pairs(pair_irt[up_c], pair_rt_feats, indices=up_c)
-                rt_z_c1 = np.abs(hc["rt_apex"].astype(np.float64) - pr_c[inv_c]) / max(0.1, rt_mod.sigma_rt)
+                rt_z_c1 = np.abs(hc["rt_apex"].astype(np.float64) - pr_c[inv_c]) / rt_mod.sigma_rt
                 del pr_c, inv_c, up_c
             _slog: dict = {}
             anch_c = _fast_pass1_oof_anchors(hc, feat_names, ist_c1, pid_c1, pidx_c1, m, n_threads,
@@ -3828,6 +4013,8 @@ def _search_dia_pipeline(
             cal_rounds_info.append(na_c)
             if na_c >= 20:
                 n_anch = na_c
+                if mob is not None:
+                    mob.learn(pidx_c1[anch_c], hc["mobility"][anch_c])
                 _update_cal(hc, anch_c, sig_u, s_m2, s_m1, t_m2)
             del hc
             del anch_c, pidx_c1, pid_c1, ist_c1, rt_z_c1
@@ -3835,7 +4022,7 @@ def _search_dia_pipeline(
         # Pass 2: calibrated RT window, complementary b/y scoring, & RT-adjusted chimeric NNLS + competition (top 3 peaks)
         if n_pairs_u > 0:
             if has_distinct_decoy_irt:
-                rt_lo_2, rt_hi_2 = rt_mod.window_pairs(library.irt, prec_rt_feats, n_sigma=5.0, n_threads=n_threads)
+                rt_lo_2, rt_hi_2 = rt_mod.window_pairs(library.irt, prec_rt_feats, n_sigma=5.0, n_threads=n_threads, peak=math.sqrt(2.0) * sigma_sc * cycle)
                 if rt_mod.valid:
                     pred_rt_2 = rt_mod.predict_pairs(library.irt, prec_rt_feats, n_threads=n_threads).astype(np.float32)
                     rt_sig_2 = float(rt_mod.sigma_rt)
@@ -3843,7 +4030,7 @@ def _search_dia_pipeline(
                     pred_rt_2 = None
                     rt_sig_2 = 0.0
             else:
-                p_rlo, p_rhi = rt_mod.window_pairs(pair_irt, pair_rt_feats, n_sigma=5.0)
+                p_rlo, p_rhi = rt_mod.window_pairs(pair_irt, pair_rt_feats, n_sigma=5.0, peak=math.sqrt(2.0) * sigma_sc * cycle)
                 rt_lo_2 = p_rlo[library.pair_id]
                 rt_hi_2 = p_rhi[library.pair_id]
                 del p_rlo, p_rhi
@@ -3881,7 +4068,7 @@ def _search_dia_pipeline(
             cv_gid2 = pair_cv_gid[pid2]
             _raw_r2 = h2["rank_score"].astype(np.float64, copy=False)
             if pred_rt_2 is not None and n_peaks_r > 0:
-                _rt_nll2 = np.abs(rt2 - pred_rt_2[pidx2].astype(np.float64)) / max(0.1, rt_sig_2)
+                _rt_nll2 = np.abs(rt2 - pred_rt_2[pidx2].astype(np.float64)) / rt_sig_2
                 _rt_nll2 *= 1.027660372822083
                 base_s2 = _raw_r2 - _rt_nll2
             else:
@@ -3910,13 +4097,12 @@ def _search_dia_pipeline(
             pass2_seed_info = {"mode": "dual_union_infold"}
             drp2 = _delta_rank_peak_contiguous(base_s2, ek2)
             ridx2 = np.zeros(n_peaks_r, dtype=np.int32)
-            cycle = float(np.median([np.median(np.diff(rts[w_sc])) for _, _, w_sc, _ in strips if w_sc.size > 1] or [0.05]))
             chosen_r, sc_r, rtz_r, rdiag_r = _dia_group_cv_rescore_and_pick(
                 h2["X_base"], drp2, feat_names, h2["is_staggered"].astype(bool),
                 base_s2, ist2, pid2, ek2, h2["peak_rank"], ridx2, rt2, fw2,
                 library.irt if has_distinct_decoy_irt else pair_irt,
                 prec_rt_feats if has_distinct_decoy_irt and prec_rt_feats is not None else pair_rt_feats,
-                [(rt_min_v, rt_max_v)], [rt_mod],
+                [(rt_min_v, rt_max_v, cycle)], [rt_mod],
                 [float(sigma_sc * 1.4142135623730951 * 2.35482)], m, n_threads,
                 cv_group_id=cv_gid2,
                 rt_key=ek2 if has_distinct_decoy_irt else None,
@@ -3924,15 +4110,15 @@ def _search_dia_pipeline(
                 run_fp_hashes=np.asarray([run_fp_h], dtype=np.uint64),
                 contiguous_entities=True, max_fit_neg=0,
                 alt_base_score=_sc_coel2, alt_delta_rank_peak=_drp_coel2,
-                more=None if library.direct is None else library.direct[run_fp].columns(pidx2, rt2, fw2 * cycle),
+                more=_side_by_side(None if _direct_r is None else _direct_r.columns(pidx2, rt2, fw2 * cycle), None if mob is None else mob.evidence(pidx2, h2["mobility"])),
             )
-            if library.displaced is not None and library.stratum is not None and library.direct is not None:
+            if library.displaced is not None and library.stratum is not None and _direct_r is not None:
                 won = pidx2[chosen_r]
                 sc_r = look_again_at_modified(
                     sc_r, ist2[chosen_r], library.stratum[won], pair_cv_gid[library.pair_id[won]], np.where(library.displaced[won], 0, dr2[chosen_r]), rt2[chosen_r], rtz_r,
                     library.charge[won], seq_off_all[won + 1] - seq_off_all[won],
                     np.column_stack([
-                        own_ion_columns(library, won, h2["frag_areas"][chosen_r]), library.direct[run_fp].columns(won, rt2[chosen_r], fw2[chosen_r] * cycle),
+                        own_ion_columns(library, won, h2["frag_areas"][chosen_r]), _direct_r.columns(won, rt2[chosen_r], fw2[chosen_r] * cycle),
                         h2["X_base"][np.ix_(chosen_r, [j for j, c in enumerate(feat_names) if "ms1" in c])],
                     ]), n_threads,
                 )
@@ -3957,6 +4143,8 @@ def _search_dia_pipeline(
                 "delta_rank_peak": drp2[chosen_r],
                 "X_base": h2["X_base"][chosen_r],
                 "frag_areas": h2["frag_areas"][chosen_r],
+                "mobility": h2["mobility"][chosen_r, 0] if mob is not None else np.zeros(chosen_r.size, dtype=np.float32),
+                "strip": h2["strip"][chosen_r] if mob is not None else np.full(chosen_r.size, -1, dtype=np.int32),
             }
             del h2, base_s2, drp2
             del chosen_r, pidx2, sc_r, rtz_r
@@ -3978,6 +4166,7 @@ def _search_dia_pipeline(
             "ms1_shift_ppm": round(ms1_shift, 3),
             "ms1_tol_ppm": round(ms1_tol, 3),
             "sigma_scans": round(sigma_sc, 3),
+            "mobility": None if mob is None else mob.info(),
             "rt_sigma_min": round(float(rt_mod.sigma_rt), 4),
             "rt_ridge_used": bool(rt_mod.beta is not None),
             "rt_model_valid": bool(rt_mod.valid),
@@ -4085,12 +4274,15 @@ def _search_dia_pipeline(
                     _xic_run, reqs_d, wp_sc[at_d].astype(np.float64), sq_init_r[at_d] <= 0.01, wrong_r[at_d], pair_cv_gid[wp_pid[at_d]], ms1_ppm_r[at_d], float(ms1_tol),
                     win_part_r["rt_apex"][at_d] / cycle, win_part_r["fwhm_scans"][at_d], ext.ResidueMasses(carbam_req), ext.FragmentTolerance(float(ms2_tol), 0.0015, float(ms2_shift), 0.0), pala_req, n_threads,
                 )
+        if mob is not None:
+            mob.finish()
         dia_runs.append({
             "fp": run_fp, "name": p.name, "path_str": str(p), "path": p, "fp_h": run_fp_h, "run_id": run_id,
             "win": win_part_r, "rdiag": rdiag_r, "meta": meta_entry, "cal": cal_entry, "ptm": raw_ptm_r,
             "ms2_tol": float(ms2_tol), "rt_tol_comp": rt_tol_comp_r, "s_lo": s_lo_arr,
             "strips": strips if len(paths) >= 2 else None,
             "ms1_scans": ms1_scans if len(paths) >= 2 else None,
+            "mobility": mob, "cells": cells if len(paths) >= 2 else None,
             "cal_params": (
                 float(ms2_tol), float(ms2_shift), float(ms1_tol), float(ms1_shift),
                 float(sigma_sc), float(ms1_sig), float(ms2_sig), float(rt_min_v), float(rt_max_v),
@@ -4143,41 +4335,68 @@ def _search_dia_pipeline(
     pid_c = library.pair_id[pidx_c].astype(np.int32)
     dr_c = library.decoy_rank[pidx_c]
     ist_c = dr_c == 0
-    rescored = _compete_dia_fragments(
+    own_score = _compete_dia_fragments(
         win_d["score"], pidx_c, pid_c, dr_c, ridx_c,
         win_d["rt_apex"], win_d["frag_areas"],
         library, run_ms2_tol, run_rt_tol_comp, run_strip_lo,
-        n_threads=n_threads,
+        n_threads=n_threads, strip=win_d["strip"], mobility=win_d["mobility"],
+        run_mobility_tol=[np.inf if rec_r["mobility"] is None else 3.0 * math.sqrt(2.0) * rec_r["mobility"].scatter for rec_r in dia_runs],
     )
-    global_scores = _tail_align_multirun_scores(rescored, ist_c, pid_c, ridx_c, len(run_ids))
+    own_score = np.asarray(own_score, dtype=np.float64)
+    # Peptides and proteins of the whole library: one that was searched and not seen counts as well.
+    known = t_lib_idx >= 0
+    known[pid_c] = True
+    uniq_pids = np.flatnonzero(known).astype(np.int32)
+    prot_lib = library.proteins
+    uniq_il_for_pid, all_prots, off_p, ids_p_arr = ext.build_dia_il_prot_csr(uniq_pids, t_lib_idx, pair_seqs, prot_lib)
+    n_il = int(off_p.size) - 1
+    pid_to_il = np.empty(n_pairs_u, dtype=np.int32)
+    pid_to_il[uniq_pids] = uniq_il_for_pid
+    orig_ids = pid_to_il[pid_c]
+    pep_of_row, pid_i64, pidx_i64 = orig_ids.astype(np.int64), pid_c.astype(np.int64), pidx_c.astype(np.int64)
+    space = SearchSpace.complete(off_p, ids_p_arr, len(all_prots))
+    not_disp_c = None if library.displaced is None else ~library.displaced[pidx_c]
+    own_global = _tail_align_multirun_scores(own_score, ist_c, pid_c, ridx_c, len(run_ids))
+    prior_diag: dict[str, Any] = {}
     run_prec_q: np.ndarray | None = None
     mbr_fa_ov = None
     mbr_diag: dict[str, Any] = {"enabled": False, "n_runs": len(run_ids)}
     if len(run_ids) >= 2:
-        pid_i64 = pid_c.astype(np.int64)
-        run_prec_q = np.ones(pidx_c.size, dtype=np.float64)
+        def q_in_run(score: np.ndarray, rows: np.ndarray) -> np.ndarray:
+            stratum = library.stratum[pidx_c[rows]] if library.stratum is not None else None
+            if stratum is None or np.unique(stratum).size <= 1:
+                return _fast_mk_qvalues(score, ist_c[rows], pid_i64[rows], m, n_pairs_u)[0]
+            if library.displaced is not None:
+                return stratified_mk_qvalues(score, ist_c[rows], pid_i64[rows], m, stratum)[0]
+            return marginal_subgroup_mk_qvalues(score, ist_c[rows], pid_i64[rows], m, stratum)
+
+        rescored = own_score.copy()
+        run_prec_q, own_q = np.ones(pidx_c.size, dtype=np.float64), np.ones(pidx_c.size, dtype=np.float64)
         for r in range(len(run_ids)):
-            mr = ridx_c == r
-            if int(mr.sum()) == 0:
+            mr = np.flatnonzero(ridx_c == r)
+            if mr.size == 0:
                 continue
-            _st_mr = library.stratum[pidx_c[mr]] if library.stratum is not None else None
-            if _st_mr is not None and np.unique(_st_mr).size > 1:
-                run_prec_q[mr] = (
-                    stratified_mk_qvalues(rescored[mr], ist_c[mr], pid_i64[mr], m, _st_mr)[0] if library.displaced is not None
-                    else marginal_subgroup_mk_qvalues(rescored[mr], ist_c[mr], pid_i64[mr], m, _st_mr)
-                )
-            else:
-                run_prec_q[mr], _ = _fast_mk_qvalues(rescored[mr], ist_c[mr], pid_i64[mr], m, n_pairs_u)
-        global_scores, mbr_fa_ov, mbr_diag = _run_dia_symmetric_mbr(
+            fit_mr = mr if not_disp_c is None else mr[not_disp_c[mr]]
+            odds = MatchOdds(own_score[fit_mr], ist_c[fit_mr], pep_of_row[fit_mr], space, m, True, n_threads)
+            rescored[mr], prior_diag[run_ids[r]] = odds(own_score[mr], pep_of_row[mr]), odds.info
+            run_prec_q[mr], own_q[mr] = q_in_run(rescored[mr], mr), q_in_run(own_score[mr], mr)
+        own_global, mbr_fa_ov, mbr_diag = _run_dia_symmetric_mbr(
             dia_runs, pidx_c, ridx_c, pid_i64, ist_c,
-            rescored, global_scores, win_d["rt_apex"], win_d["rt_z"],
+            own_score, own_global, win_d["rt_apex"], win_d["rt_z"],
             library, pair_cv_gid, seq_buf_all, seq_off_all, use_xby_all,
-            n_pairs_u, m, n_threads, q_run=run_prec_q,
+            n_pairs_u, m, n_threads, q_run=own_q,
         )
-        del pid_i64, mr
+        del own_q, mr
+    # What the other peptides of its proteins say joins the evidence that a precursor has from all runs.
+    once = np.flatnonzero(_fast_collapse_and_fdr(own_global, ist_c, pid_i64, pidx_i64, m, library.n_prec, n_pairs_u)[1])
+    once_fit = once if not_disp_c is None else once[not_disp_c[once]]
+    odds = MatchOdds(own_global[once_fit], ist_c[once_fit], pep_of_row[once_fit], space, m, True, n_threads)
+    global_scores = odds(own_global, pep_of_row)
+    prior_diag["experiment"] = odds.info
+    if len(run_ids) == 1:
+        rescored = global_scores
     for rec_r in dia_runs:
-        rec_r["strips"] = None
-        rec_r["ms1_scans"] = None
+        rec_r["strips"] = rec_r["ms1_scans"] = rec_r["cells"] = rec_r["mobility"] = None
     run_id_arr = np.array(run_ids, dtype=object)
 
     precs_dict: dict[str, Any] = {
@@ -4201,9 +4420,12 @@ def _search_dia_pipeline(
         "xic_area": win_d["xic_area"],
         "rank_score": win_d["rank_score"],
         "base_score": win_d["base_score"],
+        "own_score": own_score,
         "score": rescored,
         "delta_rank_peak": win_d["delta_rank_peak"],
     }
+    if bool((win_d["mobility"] > 0.0).any()):
+        precs_dict["ion_mobility"] = win_d["mobility"]          # 1/K0 of the fragments, in V s / cm^2
     X_win = win_d["X_base"]
     for j, c in enumerate(feat_names):
         if c not in precs_dict:
@@ -4212,7 +4434,7 @@ def _search_dia_pipeline(
     for fi in range(12):
         precs_dict[f"fa_{fi}"] = fa_c[:, fi]
     del win_d
-    res_diag: dict[str, Any] = res_diags_all[0] if len(res_diags_all) == 1 else {
+    res_diag: dict[str, Any] = dict(res_diags_all[0]) if len(res_diags_all) == 1 else {
         "per_run": res_diags_all,
         "n_rows_peaks": int(sum(d["n_rows_peaks"] for d in res_diags_all)),
         "used_rescoring": any(d["used_rescoring"] for d in res_diags_all),
@@ -4220,52 +4442,45 @@ def _search_dia_pipeline(
         "hgb_cap_hit": any(d.get("hgb_cap_hit", False) for d in res_diags_all),
     }
 
+    res_diag["protein_prior"] = prior_diag
+
     # Precursor-level Multi-Knockoff+ q-values (global across runs: best score per prec_idx, compete within pair_id)
     _st_all = library.stratum[pidx_c] if library.stratum is not None else None
     _semi_all = (_st_all >> 24) if _st_all is not None else None
     if _st_all is None or np.unique(_st_all).size <= 1:
         prec_q, _ = _fast_collapse_and_fdr(
-            global_scores, ist_c, pid_c.astype(np.int64), pidx_c.astype(np.int64), m, library.n_prec, n_pairs_u
+            global_scores, ist_c, pid_i64, pidx_i64, m, library.n_prec, n_pairs_u
         )
     else:
         by_group = stratified_collapse_and_fdr if library.displaced is not None else subgroup_calibrated_collapse_and_fdr
-        prec_q = by_group(global_scores, ist_c, pid_c.astype(np.int64), pidx_c.astype(np.int64), m, _st_all)[0]
+        prec_q = by_group(global_scores, ist_c, pid_i64, pidx_i64, m, _st_all)[0]
     if run_prec_q is None:
         run_prec_q = prec_q
     precs_dict["precursor_q"] = prec_q
     precs_dict["run_precursor_q"] = run_prec_q
     precs_dict["spectrum_q"] = prec_q
 
-    # Peptide-level & picked protein-group FDR: map ONLY pair_ids present in winning hits (dense C++ CSR)
-    seen_pid = np.zeros(n_pairs_u, dtype=bool)
-    seen_pid[pid_c] = True
-    uniq_pids = np.flatnonzero(seen_pid).astype(np.int32)
-    prot_lib = library.proteins
-    uniq_il_for_pid, all_prots, off_p, ids_p_arr = ext.build_dia_il_prot_csr(
-        uniq_pids, t_lib_idx, pair_seqs, prot_lib
-    )
-    n_il = int(off_p.size) - 1
-    pid_to_il = np.empty(n_pairs_u, dtype=np.int32)
-    pid_to_il[uniq_pids] = uniq_il_for_pid
-    orig_ids = pid_to_il[pid_c]
-    pep_entity = orig_ids.astype(np.int64) * (m + 1) + dr_c.astype(np.int64)
+    # Peptide-level & picked protein-group FDR
+    pep_entity = pep_of_row * (m + 1) + dr_c.astype(np.int64)
     # Decoys that keep the peptide of their target test its modification or its charge; about peptides and proteins they say nothing.
     of_pep = np.arange(pidx_c.size) if library.displaced is None else np.flatnonzero(~library.displaced[pidx_c])
     pep_q = np.ones(pidx_c.size, dtype=np.float64)
     pep_q[of_pep], pep_best_m = _fast_collapse_and_fdr(
-        global_scores[of_pep], ist_c[of_pep], orig_ids[of_pep].astype(np.int64), pep_entity[of_pep], m, n_il * (m + 1), n_il
+        global_scores[of_pep], ist_c[of_pep], pep_of_row[of_pep], pep_entity[of_pep], m, n_il * (m + 1), n_il
     )
     if _semi_all is not None and np.unique(_semi_all).size > 1:
         _pepq_semi, _ = stratified_collapse_and_fdr(
-            global_scores[of_pep], ist_c[of_pep], orig_ids[of_pep].astype(np.int64), pep_entity[of_pep], m, _semi_all[of_pep]
+            global_scores[of_pep], ist_c[of_pep], pep_of_row[of_pep], pep_entity[of_pep], m, _semi_all[of_pep]
         )
         pep_q[of_pep] = np.maximum(pep_q[of_pep], _pepq_semi)
     precs_dict["orig_pep_id"] = orig_ids
     precs_dict["peptide_q"] = pep_q
 
     pb_idx = of_pep[np.flatnonzero(pep_best_m)]
+    # Proteins rest on what the peptides show by themselves: their prior came from the proteins.
+    alone = of_pep[np.flatnonzero(_fast_collapse_and_fdr(own_global[of_pep], ist_c[of_pep], pep_of_row[of_pep], pep_entity[of_pep], m, n_il * (m + 1), n_il)[1])]
     del pep_best_m
-    groups = infer_protein_groups(global_scores[pb_idx], dr_c[pb_idx].astype(np.int32), orig_ids[pb_idx], off_p, ids_p_arr, all_prots, m, n_threads)
+    groups = infer_protein_groups(own_global[alone], dr_c[alone].astype(np.int32), orig_ids[alone], off_p, ids_p_arr, all_prots, m, n_threads)
     proteins = groups.table
 
     # Materialize sequence/protein/protein_group strings via dense Arrow/object take (avoids 17.7M Python loops).
@@ -4295,11 +4510,11 @@ def _search_dia_pipeline(
             if _mr.size == 0:
                 continue
             _, _pbm_r = _fast_collapse_and_fdr(
-                rescored[_mr], ist_c[_mr], orig_ids[_mr].astype(np.int64), pep_entity[_mr], m, n_il * (m + 1), n_il
+                own_score[_mr], ist_c[_mr], pep_of_row[_mr], pep_entity[_mr], m, n_il * (m + 1), n_il
             )
             _pbi_r = _mr[np.flatnonzero(_pbm_r)]
             _groups_r = infer_protein_groups(
-                rescored[_pbi_r], dr_c[_pbi_r].astype(np.int32), orig_ids[_pbi_r], off_p, ids_p_arr, all_prots, m, n_threads
+                own_score[_pbi_r], dr_c[_pbi_r].astype(np.int32), orig_ids[_pbi_r], off_p, ids_p_arr, all_prots, m, n_threads
             )
             run_prot_q[_mr] = _groups_r.attested_q_of(orig_ids[_mr], dr_c[_mr], groups)
         precs_dict["run_protein_q"] = run_prot_q
@@ -4379,8 +4594,8 @@ def _search_dia_pipeline(
         "rescoring": res_diag,
         "mbr": mbr_diag,
         "converged": bool(res_diag.get("converged", True)),
-        "nan_count": int(np.isnan(rescored).sum()),
-        "inf_count": int(np.isinf(rescored).sum()),
+        "nan_count": int(np.isnan(rescored).sum() + np.isnan(global_scores).sum() + np.isnan(prec_q).sum()),
+        "inf_count": int(np.isinf(rescored).sum() + np.isinf(global_scores).sum() + np.isinf(prec_q).sum()),
         "cap_hit": not bool(res_diag.get("converged", True)),
         "hgb_cap_hit": bool(res_diag.get("hgb_cap_hit", False)),
         "fdr_target": float(fdr),
@@ -4506,9 +4721,9 @@ def _quantify_dia_proteins(
     return df_norm, df_cnt, shifts
 
 
-_EMPTY_PSM_COLS = ["run_id", "scan_num", "sequence", "charge", "score", "spectrum_q", "peptide_q", "protein_q", "run_protein_q", "is_target", "decoy_rank", "proteins"]
-_EMPTY_DIA_PSM_COLS = ["run_id", "run_idx", "prec_idx", "pair_id", "sequence", "mod_sequence", "charge", "rt_apex", "score", "precursor_q", "run_precursor_q", "spectrum_q", "peptide_q", "protein_q", "run_protein_q", "is_target", "decoy_rank", "proteins", "protein_group"]
-_EMPTY_PEP_COLS = ["run_id", "sequence", "score", "peptide_q", "protein_q", "run_protein_q", "is_target", "decoy_rank", "proteins"]
+_EMPTY_PSM_COLS = ["run_id", "scan_num", "sequence", "charge", "own_score", "score", "spectrum_q", "peptide_q", "protein_q", "run_protein_q", "is_target", "decoy_rank", "proteins"]
+_EMPTY_DIA_PSM_COLS = ["run_id", "run_idx", "prec_idx", "pair_id", "sequence", "mod_sequence", "charge", "rt_apex", "own_score", "score", "precursor_q", "run_precursor_q", "spectrum_q", "peptide_q", "protein_q", "run_protein_q", "is_target", "decoy_rank", "proteins", "protein_group"]
+_EMPTY_PEP_COLS = ["run_id", "sequence", "own_score", "score", "peptide_q", "protein_q", "run_protein_q", "is_target", "decoy_rank", "proteins"]
 _EMPTY_PTM_COLS = ["run_id", "scan_num", "sequence", "localized_sites_1based", "localized_residues", "site_prob", "n_isomers", "is_target", "is_pala_decoy", "spectrum_q", "lflr", "global_flr", "passes_flr"]
 _EMPTY_META_COLS = ["run_id", "file", "mode", "n_spectra"]
 
@@ -4597,6 +4812,7 @@ def search(
     flr: float = 0.01,
     threads: int | None = None,
     label_impurities: str | Path | pd.DataFrame | None = None,
+    decoy_seed: int = 0,
 ) -> CupellaResult:
     """Run zero-tuning, entrapment-audited DDA or DIA proteomics search and quantification.
 
@@ -4612,9 +4828,9 @@ def search(
     else:
         paths = [Path(s) for s in spectra]
     if not paths:
-        raise ValueError("At least one spectra file (.mzML or .mgf) is required")
+        raise ValueError("At least one spectra file (.mzML, .mgf or a timsTOF .d folder) is required")
     for p in paths:
-        if not p.is_file():
+        if not p.is_file() and not is_tims(p):
             raise FileNotFoundError(f"Spectra file not found: {p}")
     paths = sorted(paths, key=lambda p: (p.name, str(p)))
     fasta_path = Path(fasta) if fasta is not None else None
@@ -4655,12 +4871,12 @@ def search(
                 raise ValueError(f"SpectralLibrary must have n_decoys_per_target={_N_DECOYS_PER_TARGET}, got {library.n_decoys_per_target}")
             lib_obj = library
         elif library is not None:
-            lib_obj = load_tsv_library(library, n_decoys_per_target=_N_DECOYS_PER_TARGET, n_threads=n_threads)
+            lib_obj = load_tsv_library(library, n_decoys_per_target=_N_DECOYS_PER_TARGET, n_threads=n_threads, decoy_seed=decoy_seed)
         else:
             assert fasta_path is not None and first_run is not None
             names, seqs = read_fasta(fasta_path)
             # Wide windows hold a modified peptide and its unmodified form together: decoys of modified forms keep the peptide.
-            database = _DdaDatabase(names, seqs, enz_parsed, ox_m, phos, False, carbam, cvar_mods, [], n_threads, displaced_decoys=True)
+            database = _DdaDatabase(names, seqs, enz_parsed, ox_m, phos, False, carbam, cvar_mods, [], n_threads, displaced_decoys=True, decoy_seed=decoy_seed)
             searches = [_search_directly(first_run, database, cvar_mods, n_threads)]
             if len(paths) > 1:
                 first_run = None            # one run in memory at a time; the library search reads them again
@@ -4684,6 +4900,7 @@ def search(
     return _search_dda_pipeline(
         paths, fasta_path, ox_m, phos, pala, carbam, fdr, flr, n_threads, design_df,
         first_run=first_run, custom_var_mods=cvar_mods, custom_static_mods=cstat_mods, tmt_kit=tmt_kit, enzyme=enzyme, impurities=impurities,
+        decoy_seed=decoy_seed,
     )
 
 

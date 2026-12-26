@@ -432,7 +432,7 @@ struct DigestSlice {
 struct DigestPartitions {
     std::mutex mutex;
     using Source = std::tuple<std::vector<std::string>, std::vector<std::string>, int, int, int, int, int, int,
-                              std::array<double, 128>, std::vector<std::tuple<int, std::string, double>>>;
+                              std::array<double, 128>, std::vector<std::tuple<int, std::string, double>>, uint64_t>;
     std::unique_ptr<Source> source;
     std::vector<DigestSlice> part;
     TargetRanges all;
@@ -568,7 +568,8 @@ inline bool generate_paired_decoys_fast(
     bool fix_nterm = false,
     bool fix_cterm = false,
     int enzyme_code = 0,
-    uint8_t* attempts = nullptr, bool replay = false
+    uint8_t* attempts = nullptr, bool replay = false,
+    uint64_t decoy_seed = 0ULL
 ) {
     const size_t n = seq.size();
     if (n < 3 || m <= 0) return false;
@@ -597,7 +598,7 @@ inline bool generate_paired_decoys_fast(
     }
     normalize_il_buf(seq.data(), n, seq_il);
     uint64_t seq_h = fnv1a_64(std::string_view(seq_il, n));
-    uint64_t seed = seq_h ^ 0xA5A55A5A12345678ULL;
+    uint64_t seed = seq_h ^ 0xA5A55A5A12345678ULL ^ decoy_seed;
 
     const size_t cap_loc = static_cast<size_t>(m + 1);
     const bool use_stack_loc = (cap_loc <= 8 && n <= 128);
@@ -620,7 +621,7 @@ inline bool generate_paired_decoys_fast(
     for (int k = 0; k < m; ++k) {
         bool placed = false;
         if (replay && attempts[k] == UINT8_MAX) return false;
-        for (int attempt = 0; attempt < 32; ++attempt) {
+        for (int attempt = 0; attempt < 254; ++attempt) {
             std::memcpy(cand, seq.data(), n);
             for (size_t i = end - 1; i > start; --i) {
                 size_t j = start + static_cast<size_t>(splitmix64(seed) % (i - start + 1));
@@ -679,7 +680,8 @@ inline DigestDB build_digest_db(
     int ext_shard_idx = 0,
     int ext_n_shards = 1,
     bool displaced_decoys = false,
-    detail::DigestPartitions* index = nullptr
+    detail::DigestPartitions* index = nullptr,
+    uint64_t decoy_seed = 0ULL
 ) {
     DigestDB db;
     if (n_decoys_per_target < 0 || n_decoys_per_target == std::numeric_limits<int32_t>::max())
@@ -797,7 +799,7 @@ inline DigestDB build_digest_db(
     if (index) {
         lock = std::unique_lock<std::mutex>(index->mutex);
         const auto source = std::tie(prot_names, prot_seqs, min_len, max_len, max_missed, enzyme_code,
-                                     ext_n_shards, n_decoys_per_target, aa, custom_var_mods);
+                                     ext_n_shards, n_decoys_per_target, aa, custom_var_mods, decoy_seed);
         if (index->source && *index->source != source)
             throw std::invalid_argument("digest partitions belong to a different input");
         if (!index->source) {
@@ -1173,7 +1175,7 @@ inline DigestDB build_digest_db(
                 seq, n_decoys_per_target, forbidden_il,
                 decoy,
                 fix_nterm_decoy, fix_cterm_decoy, enzyme_code,
-                cached ? slice.attempts.data() + static_cast<size_t>(new_id) * static_cast<size_t>(n_decoys_per_target) : nullptr, replay
+                cached ? slice.attempts.data() + static_cast<size_t>(new_id) * static_cast<size_t>(n_decoys_per_target) : nullptr, replay, decoy_seed
             );
         }
         if (ok) {

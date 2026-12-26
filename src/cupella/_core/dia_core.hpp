@@ -8,6 +8,7 @@
 #include <bit>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -159,6 +160,8 @@ struct DiaPeakHit {
     double  sa_gap = 0.0;
     double  sa_is_dom = 0.5;
     double  sa_log_cnt = 0.0;
+    // Mobility: what most fragments have, how far they are from it on average, and that of the precursor in the survey scans (0: not seen)
+    float mobility = 0.0f, mobility_spread = 0.0f, mobility_survey = 0.0f;
     // Internal local precursor index (used during strip NNLS, not exported as feature)
     int32_t local_pi = 0;
     // Per-fragment Gaussian-weighted integrated demux areas (up to 12 top transitions)
@@ -173,6 +176,31 @@ struct MzPeakEntry {
     int32_t local_t;
 };
 
+// The peaks of spectra that measure mobility, by m/z bin and, within a bin, by time. There are ten times as many of them as in other runs; a look at a
+// stretch of the gradient reads no others.
+struct PeaksByTime {
+    static constexpr size_t kBins = 200000;             // of 0.01 Da; the last one holds all above
+    struct Peak { float above, mobility, signal; int32_t t; };      // m/z above the start of the bin
+    std::vector<int32_t> first;
+    std::vector<Peak> peak;
+
+    bool empty() const noexcept { return peak.empty(); }
+    static size_t bin(double mz) noexcept { return static_cast<size_t>(detail::clamp_bin(mz * 100.0, static_cast<int>(kBins))); }
+    static double start(size_t bin) noexcept { return 0.01 * static_cast<double>(bin); }
+    // f(peak, its m/z) for all peaks from `lo` to `hi` in the scans [from, to).
+    template <typename F>
+    void visit(double lo, double hi, int32_t from, int32_t to, F&& f) const {
+        if (empty() || !(lo <= hi)) return;
+        for (size_t b = bin(lo), last = bin(hi); b <= last; ++b) {
+            const double base = start(b);
+            const float above = static_cast<float>(lo - base), below = static_cast<float>(hi - base);
+            const Peak* const end = peak.data() + first[b + 1];
+            for (const Peak* p = std::partition_point(peak.data() + first[b], end, [&](const Peak& q) { return q.t < from; }); p != end && p->t < to; ++p)
+                if (p->above >= above && p->above <= below) f(*p, base + static_cast<double>(p->above));
+        }
+    }
+};
+
 // Compact deterministic 0.02-Da bucketed SoA m/z-sorted inverted peak index over a subset of scans.
 // SoA layout keeps binary search strictly on the 8-byte mz vector (2x tighter cache lines).
 struct MzInvertedIndex {
@@ -183,6 +211,7 @@ struct MzInvertedIndex {
     std::vector<double>  mz;                  // sorted by (mz, local_t)
     std::vector<float>   inten;
     std::vector<int32_t> local_t;
+    PeaksByTime          by_time;             // instead of the above in a run that measures mobility
     std::vector<float>   scan_rt;             // size n_scans
 
     static inline int mz_bin(double m) noexcept {
@@ -224,16 +253,56 @@ struct MzInvertedIndex {
     }
 };
 
+// All threads fill the index of spectra whose peaks have a mobility, each with a stretch of time, so that every bin is in the order of time.
+inline void fill_index_by_time(PeaksByTime& idx, const SpectraRun& run, const int32_t* scans, int64_t n_scans, int n_threads) {
+    constexpr size_t bins = PeaksByTime::kBins;
+    const size_t parts = static_cast<size_t>(std::clamp<int64_t>(n_threads, 1, n_scans));
+    std::vector<std::vector<int32_t>> next(parts, std::vector<int32_t>(bins, 0));       // peaks per bin, then the place of the next one
+    const auto each = [&](size_t part, auto&& f) {
+        for (int64_t t = n_scans * static_cast<int64_t>(part) / static_cast<int64_t>(parts); t < n_scans * static_cast<int64_t>(part + 1) / static_cast<int64_t>(parts); ++t)
+            for (int64_t p = run.offsets[static_cast<size_t>(scans[t])]; p < run.offsets[static_cast<size_t>(scans[t]) + 1]; ++p) {
+                const size_t bin = PeaksByTime::bin(run.mz[static_cast<size_t>(p)]);
+                f(next[part][bin], bin, t, static_cast<size_t>(p));
+            }
+    };
+#ifdef _OPENMP
+    #pragma omp parallel for num_threads(static_cast<int>(parts)) schedule(static, 1)
+#endif
+    for (int64_t part = 0; part < static_cast<int64_t>(parts); ++part) each(static_cast<size_t>(part), [](int32_t& n, size_t, int64_t, size_t) { ++n; });
+    int64_t total = 0;
+    idx.first.assign(bins + 1, 0);
+    for (size_t b = 0; b < bins; ++b) {
+        for (auto& n : next) { const int32_t here = n[b]; n[b] = static_cast<int32_t>(total); total += here; }
+        if (total > std::numeric_limits<int32_t>::max()) throw std::length_error("too many peaks in one isolation window");
+        idx.first[b + 1] = static_cast<int32_t>(total);
+    }
+    idx.peak.resize(static_cast<size_t>(total));
+#ifdef _OPENMP
+    #pragma omp parallel for num_threads(static_cast<int>(parts)) schedule(static, 1)
+#endif
+    for (int64_t part = 0; part < static_cast<int64_t>(parts); ++part)
+        each(static_cast<size_t>(part), [&](int32_t& at, size_t bin, int64_t t, size_t p) {
+            idx.peak[static_cast<size_t>(at++)] = {static_cast<float>(run.mz[p] - PeaksByTime::start(bin)), run.mobility[p], run.intensity[p], static_cast<int32_t>(t)};
+        });
+}
+
 inline MzInvertedIndex build_mz_inverted_index(
     const SpectraRun& run,
     const int32_t* scans,
-    int64_t n_scans
+    int64_t n_scans,
+    int n_threads = 1
 ) {
     MzInvertedIndex idx;
     idx.n_scans = n_scans;
     idx.bin_offsets.assign(static_cast<size_t>(MzInvertedIndex::N_BINS + 1), 0);
     idx.scan_rt.resize(static_cast<size_t>(n_scans));
     if (n_scans <= 0) return idx;
+    if (!run.mobility.empty()) {
+        for (int64_t t = 0; t < n_scans; ++t) idx.scan_rt[static_cast<size_t>(t)] = run.rt_min[static_cast<size_t>(scans[t])];
+        std::vector<int32_t>().swap(idx.bin_offsets);
+        fill_index_by_time(idx.by_time, run, scans, n_scans, n_threads);
+        return idx;
+    }
 
     int64_t total_peaks = 0;
     const int64_t* roff = run.offsets.data();
@@ -411,6 +480,14 @@ struct DiaStripCache {
     std::vector<float> opp_wp, opp_wn;
     std::vector<int32_t> win_to_ms1;
     double med_dt = 0.05;
+    std::vector<double> below;                  // share of the peaks at a lower mobility than k / 1000; empty if not measured
+    float mobility_lo = 0.0f, mobility_hi = 0.0f;       // of all peaks
+
+    double share_between(float lo, float hi) const noexcept {
+        if (below.empty()) return 1.0;
+        const auto at = [&](float m) noexcept { return below[static_cast<size_t>(std::clamp(static_cast<int>(m * 1000.0f), 0, static_cast<int>(below.size()) - 1))]; };
+        return std::max(1e-3, at(hi) - at(lo));
+    }
 };
 
 inline DiaStripCache build_dia_strip_cache(
@@ -418,14 +495,25 @@ inline DiaStripCache build_dia_strip_cache(
     const int32_t* win_scans,
     int64_t n_win_scans,
     const int8_t* win_parity,
-    const MzInvertedIndex& ms1_idx
+    const MzInvertedIndex& ms1_idx,
+    int n_threads = 1
 ) {
     DiaStripCache sc;
     sc.n_win_scans = n_win_scans;
     if (n_win_scans < 3) return sc;
     sc.win_scans.assign(win_scans, win_scans + n_win_scans);
-    sc.ms2_idx = build_mz_inverted_index(run, win_scans, n_win_scans);
+    sc.ms2_idx = build_mz_inverted_index(run, win_scans, n_win_scans, n_threads);
     const std::vector<float>& win_rt = sc.ms2_idx.scan_rt;
+    if (!sc.ms2_idx.by_time.empty()) {
+        std::vector<int64_t> count(3001, 0);
+        sc.mobility_lo = std::numeric_limits<float>::infinity(); sc.mobility_hi = -sc.mobility_lo;
+        for (const auto& q : sc.ms2_idx.by_time.peak) {
+            ++count[static_cast<size_t>(std::clamp(static_cast<int>(q.mobility * 1000.0f) + 1, 1, 3000))];
+            sc.mobility_lo = std::min(sc.mobility_lo, q.mobility); sc.mobility_hi = std::max(sc.mobility_hi, q.mobility);
+        }
+        int64_t seen = 0;
+        for (const int64_t n : count) { seen += n; sc.below.push_back(static_cast<double>(seen) / static_cast<double>(sc.ms2_idx.by_time.peak.size())); }
+    }
 
     sc.scan_rho.assign(static_cast<size_t>(n_win_scans) * DiaStripCache::N_RHO_BINS, 0.005f);
     sc.scan_tic.assign(static_cast<size_t>(n_win_scans), 0.0);
@@ -527,9 +615,17 @@ inline DiaStripCache build_dia_strip_cache(
 struct DiaRunIndex {
     MzInvertedIndex ms1_idx;
     std::vector<DiaStripCache> strips;
+    // Of a run with mobilities, whose peaks fill the memory, a window is indexed while it is searched. `run` is null for others.
+    const SpectraRun* run = nullptr;
+    std::vector<std::vector<int8_t>> parity;
+
+    DiaStripCache strip(size_t k, int n_threads) const {
+        const DiaStripCache& s = strips[k];
+        return build_dia_strip_cache(*run, s.win_scans.data(), s.n_win_scans, parity[k].empty() ? nullptr : parity[k].data(), ms1_idx, n_threads);
+    }
 };
 
-inline MzInvertedIndex build_ms1_inverted_index(const SpectraRun& run, const int32_t* ms1_scans, int64_t n_ms1_scans);
+inline MzInvertedIndex build_ms1_inverted_index(const SpectraRun& run, const int32_t* ms1_scans, int64_t n_ms1_scans, int n_threads = 1);
 
 inline DiaRunIndex build_dia_run_index(
     const SpectraRun& run,
@@ -541,14 +637,27 @@ inline DiaRunIndex build_dia_run_index(
     int n_threads = 0
 ) {
     DiaRunIndex ridx;
-    ridx.ms1_idx = build_ms1_inverted_index(run, ms1_scans, n_ms1_scans);
+#ifdef _OPENMP
+    const int nt = n_threads > 0 ? n_threads : omp_get_max_threads();
+#else
+    const int nt = 1;
+    (void)n_threads;
+#endif
+    ridx.ms1_idx = build_ms1_inverted_index(run, ms1_scans, n_ms1_scans, nt);
     const size_t ns = strip_scans.size();
     ridx.strips.resize(ns);
+    if (!run.mobility.empty()) {
+        ridx.run = &run;
+        ridx.parity.resize(ns);
+        for (size_t i = 0; i < ns; ++i) {
+            ridx.strips[i].n_win_scans = strip_lens[i];
+            ridx.strips[i].win_scans.assign(strip_scans[i], strip_scans[i] + strip_lens[i]);
+            if (strip_parity[i] != nullptr) ridx.parity[i].assign(strip_parity[i], strip_parity[i] + strip_lens[i]);
+        }
+        return ridx;
+    }
 #ifdef _OPENMP
-    int nt = n_threads > 0 ? n_threads : omp_get_max_threads();
     #pragma omp parallel for num_threads(nt) schedule(dynamic, 1)
-#else
-    (void)n_threads;
 #endif
     for (int64_t i = 0; i < static_cast<int64_t>(ns); ++i) {
         size_t iu = static_cast<size_t>(i);
@@ -568,6 +677,7 @@ struct PackedDiaHits {
     std::vector<float> frag_med_ppm, frag_mad_ppm, ms1_ppm, ms1_area, xic_area;
     std::vector<float> frag_areas; // n * 12
     std::vector<float> X_base;     // n * 101
+    std::vector<float> mobility;   // n * 3, or empty: see DiaPeakHit
 };
 
 inline void pack_dia_hit_row(
@@ -622,11 +732,15 @@ inline void pack_dia_hit_row(
     row[c++] = sf(h.sa_gap); row[c++] = sf(h.sa_is_dom); row[c++] = sf(h.sa_log_cnt);
 }
 
-inline PackedDiaHits pack_dia_hits_vec(const std::vector<DiaPeakHit>& hits, double ms2_tol_ppm, double ms1_sig_ppm) {
+inline PackedDiaHits pack_dia_hits_vec(const std::vector<DiaPeakHit>& hits, double ms2_tol_ppm, double ms1_sig_ppm, bool with_mobility = false, [[maybe_unused]] int n_threads = 1) {
     PackedDiaHits p;
     const size_t n = hits.size();
     p.n = n;
     if (n == 0) return p;
+    if (with_mobility) {
+        p.mobility.reserve(3 * n);
+        for (const DiaPeakHit& h : hits) p.mobility.insert(p.mobility.end(), {h.mobility, h.mobility_spread, h.mobility_survey});
+    }
     p.prec_idx.resize(n); p.peak_rank.resize(n); p.apex_scan_idx.resize(n);
     p.rt_apex.resize(n); p.fwhm_scans.resize(n); p.is_staggered.resize(n);
     p.rank_score.resize(n);
@@ -635,7 +749,11 @@ inline PackedDiaHits pack_dia_hits_vec(const std::vector<DiaPeakHit>& hits, doub
     p.X_base.resize(n * static_cast<size_t>(kDiaPackedNFeatCore));
     const double inv_ms2 = 1.0 / std::max(1.0, ms2_tol_ppm);
     const double inv_ms1 = 1.0 / std::max(1.0, ms1_sig_ppm);
-    for (size_t i = 0; i < n; ++i) {
+#ifdef _OPENMP
+    #pragma omp parallel for num_threads(n_threads) schedule(static) if (n_threads > 1)
+#endif
+    for (int64_t row = 0; row < static_cast<int64_t>(n); ++row) {
+        const size_t i = static_cast<size_t>(row);
         pack_dia_hit_row(
             hits[i], i, inv_ms2, inv_ms1,
             p.prec_idx.data(), p.peak_rank.data(), p.apex_scan_idx.data(),
@@ -681,7 +799,11 @@ inline std::vector<DiaPeakHit> score_dia_strip_cached(
     double rt_sigma = 0.0,
     int min_frag_hits = 3,
     double ms2_sig_ppm = 2.0,
-    bool direct_global_arrays = false
+    bool direct_global_arrays = false,
+    const float* mobility_lo = nullptr,         // where the ions of every precursor are looked for, if the run measures mobility
+    const float* mobility_hi = nullptr,
+    double mobility_sigma = 0.0,                // standard deviation of the mobility of a candidate
+    double mobility_slice = 0.0                 // width of the slices of the window that are searched one by one
 ) {
     const int64_t n_win_scans = sd.n_win_scans;
     if (n_win_scans < 3 || n_prec <= 0 || top_p <= 0) return {};
@@ -702,6 +824,8 @@ inline std::vector<DiaPeakHit> score_dia_strip_cached(
     const std::vector<float>& opp_wn = sd.opp_wn;
     const std::vector<int32_t>& win_to_ms1 = sd.win_to_ms1;
     const int64_t n_ms1 = ms1_idx.n_scans;
+    const bool by_mobility = !ms2_idx.by_time.empty();
+    const float slice_width = mobility_slice > 0.0 ? static_cast<float>(std::max(1e-3, mobility_slice)) : 10.0f;
 
     // Gaussian matched-filter kernel: sqrt-intensity trace has sigma_sq = sqrt(2) * sigma_lin
     const double sig = std::clamp(sigma_scans, 0.75, 25.0);
@@ -732,6 +856,7 @@ inline std::vector<DiaPeakHit> score_dia_strip_cached(
     const int min_frag_base = std::max(2, min_frag_hits);
     const double mix_raw = std::clamp(raw_pick_mix, 0.0, 1.0);
     const int max_hits_per_prec = top_p;
+    const int32_t nms_r = std::max(2, std::clamp(static_cast<int>(std::ceil(2.0 * sig)), 2, 24));     // scans between two peaks at least
 
 #ifdef _OPENMP
     const int nt = n_threads > 0 ? n_threads : omp_get_max_threads();
@@ -796,6 +921,15 @@ inline std::vector<DiaPeakHit> score_dia_strip_cached(
         struct LocalHit { int32_t lt, index; float inten; };
         std::vector<LocalHit> all_hits;
         all_hits.reserve(1024);
+        struct At { float ppm, mobility; };
+        std::vector<At> f_at(by_mobility ? static_cast<size_t>(n_win_scans) : 0), all_at;       // mass error and mobility of the hits
+        std::vector<float> ms1_mob;                     // mobility of the precursor in the survey scans
+        struct Near { float mobility; int32_t t; float signal, ppm; };
+        std::vector<Near> gathered, by_step;            // the peaks at the m/z of every fragment, then by steps of half a slice
+        std::vector<int32_t> gathered_off, step_off, step_next;
+        struct Pick { double score; int32_t t, slice; };
+        std::vector<Pick> picks;                        // the best candidates of a precursor over all slices of its mobility window
+        std::vector<std::pair<double, double>> mob_of;  // mobility and weight of every fragment of a candidate
 
         // MS1 sparse hits for [M-1, M0, M+1, M+2]
         std::vector<dia_detail::SparseFragHit> ms1_hits[4];
@@ -897,6 +1031,66 @@ inline std::vector<DiaPeakHit> score_dia_strip_cached(
                 core_lin[static_cast<size_t>(f)] *= inv_cl;
             }
 
+            // Chance signal is counted over the scans from bg0 to bg1. There are so many peaks in a run with mobilities that there these are the scans in
+            // which the precursor is looked for, else all.
+            const int32_t bg0 = by_mobility ? t0_pad : 0, bg1 = by_mobility ? t1_pad : nws32;
+            // In a run with mobilities, a precursor is looked for in slices of its mobility window, as wide as the ions of one species and half
+            // overlapping: once to pick its best candidates over all slices, and once more where they are, to score them.
+            const size_t first_row = page_rows.size();
+            int slices = 1;
+            size_t steps = 2;
+            float mob0 = 0.0f, mob1 = 0.0f, slice_from = 0.0f;
+            if (by_mobility) {
+                const float from = mobility_lo != nullptr ? std::max(mobility_lo[ai], sd.mobility_lo) : sd.mobility_lo, to = mobility_hi != nullptr ? std::min(mobility_hi[ai], sd.mobility_hi) : sd.mobility_hi;
+                const float step = 0.5f * slice_width;
+                if (!(from <= to)) continue;
+                steps = static_cast<size_t>(std::max(2, static_cast<int>(std::ceil((to - from) / step))));
+                slices = static_cast<int>(steps) - 1;
+                slice_from = std::min(from, 0.5f * (from + to - slice_width));
+                const auto step_of = [&](const Near& q) noexcept { return std::min(steps - 1, static_cast<size_t>(std::max(0.0f, (q.mobility - slice_from) / step))); };
+                gathered.clear();
+                gathered_off.assign(1, 0);
+                step_off.assign(static_cast<size_t>(nf) * (steps + 1), 0);
+                for (int64_t f = 0; f < nf; ++f) {
+                    const double tmz = frag_mz[fo + f] * (1.0 + ms2_shift_ppm * 1e-6), tol = std::max(0.0015, tmz * ms2_tol_ppm * 1e-6), to_ppm = 1e6 / tmz;
+                    int32_t* count = step_off.data() + static_cast<size_t>(f) * (steps + 1);
+                    ms2_idx.by_time.visit(tmz - tol, tmz + tol, bg0, bg1, [&](const PeaksByTime::Peak& q, double mz) {
+                        if (q.mobility < from || q.mobility > to) return;
+                        gathered.push_back({q.mobility, q.t, q.signal, static_cast<float>((mz - tmz) * to_ppm)});
+                        ++count[step_of(gathered.back()) + 1];
+                    });
+                    gathered_off.push_back(static_cast<int32_t>(gathered.size()));
+                }
+                if (gathered.empty()) continue;
+                by_step.resize(gathered.size());
+                for (int64_t f = 0; f < nf; ++f) {
+                    int32_t* off = step_off.data() + static_cast<size_t>(f) * (steps + 1);
+                    off[0] = gathered_off[static_cast<size_t>(f)];
+                    for (size_t k = 1; k <= steps; ++k) off[k] += off[k - 1];
+                    step_next.assign(off, off + steps);
+                    for (int32_t q = gathered_off[static_cast<size_t>(f)]; q < gathered_off[static_cast<size_t>(f) + 1]; ++q) by_step[static_cast<size_t>(step_next[step_of(gathered[static_cast<size_t>(q)])]++)] = gathered[static_cast<size_t>(q)];
+                }
+            }
+            picks.clear();
+            for (int step = slices > 1 ? -slices : 0; step < slices; ++step) {
+            const int slice = step < 0 ? step + slices : step;
+            if (step == 0 && slices > 1) {
+                std::sort(picks.begin(), picks.end(), [](const Pick& a, const Pick& b) { return a.score != b.score ? a.score > b.score : std::tie(a.slice, a.t) < std::tie(b.slice, b.t); });
+                size_t kept = 0;
+                for (size_t i = 0; i < picks.size() && static_cast<int>(kept) < max_hits_per_prec; ++i) {
+                    const Pick p = picks[i];
+                    if (std::none_of(picks.begin(), picks.begin() + static_cast<std::ptrdiff_t>(kept), [&](const Pick& k) { return std::abs(k.t - p.t) <= nms_r && std::abs(k.slice - p.slice) <= 1; })) picks[kept++] = p;
+                }
+                picks.resize(kept);
+            }
+            if (step >= 0 && slices > 1 && std::none_of(picks.begin(), picks.end(), [&](const Pick& k) { return k.slice == slice; })) continue;
+            if (by_mobility) {
+                mob0 = slice_from + 0.5f * slice_width * static_cast<float>(slice);
+                mob1 = mob0 + slice_width;
+                all_at.clear();
+            }
+            const double mob_share = by_mobility ? sd.share_between(mob0, mob1) : 1.0;
+
             // Query inverted MS2 index for each fragment (O(1) + O(k_hits))
             f_tot_cnt.assign(static_cast<size_t>(nf), 0);
             f_tot_int.assign(static_cast<size_t>(nf), 0.0);
@@ -918,7 +1112,12 @@ inline std::vector<DiaPeakHit> score_dia_strip_cached(
                 const double tmz = frag_mz[fo + f] * (1.0 + ms2_shift_ppm * 1e-6);
                 const double tol = std::max(0.0015, tmz * ms2_tol_ppm * 1e-6);
                 int32_t p0 = 0, p1 = 0;
-                ms2_idx.query(tmz - tol, tmz + tol, p0, p1);
+                if (by_mobility) {
+                    const int32_t* off = step_off.data() + static_cast<size_t>(f) * (steps + 1) + static_cast<size_t>(slice);
+                    p0 = off[0]; p1 = off[2];
+                } else {
+                    ms2_idx.query(tmz - tol, tmz + tol, p0, p1);
+                }
                 if (p0 >= p1) continue;
 
                 bump_fep();
@@ -927,6 +1126,25 @@ inline std::vector<DiaPeakHit> score_dia_strip_cached(
                 // Write the first sighting of each scan in encounter order.
                 // Off-interval sightings do not advance the output cursor.
                 int32_t local = 0;
+                if (by_mobility) {                      // one ion species may have left several centroids in a scan
+                    for (int32_t p = p0; p < p1; ++p) {
+                        const Near& q = by_step[static_cast<size_t>(p)];
+                        const size_t ltu = static_cast<size_t>(q.t);
+                        isum += static_cast<double>(q.signal);
+                        if (f_ep[ltu] != cur_fep) {
+                            f_ep[ltu] = cur_fep;
+                            f_bi[ltu] = q.signal;
+                            f_at[ltu] = {q.signal * q.ppm, q.signal * q.mobility};
+                            ++cnt;
+                            f_local[static_cast<size_t>(local++)] = q.t;
+                        } else {
+                            f_bi[ltu] += q.signal;
+                            f_at[ltu].ppm += q.signal * q.ppm;
+                            f_at[ltu].mobility += q.signal * q.mobility;
+                        }
+                    }
+                    p1 = p0;
+                }
                 for (int32_t p = p0; p < p1; ++p) {
                     const int32_t lt = pk_lt[p];
                     const float pki = pk_int[p];
@@ -952,14 +1170,15 @@ inline std::vector<DiaPeakHit> score_dia_strip_cached(
 
                 // Accumulate IDF- & background-normalized composite raw & staggered-demux traces in [t0, t1)
                 // Scale-invariant (y / bg_f) so a single ubiquitous high-intensity interferer cannot drown low-abundance peptides.
-                const double bg_f = std::max(1.0, isum / static_cast<double>(std::max<int32_t>(1, nws32)));
-                const double p_occ_f = std::clamp((static_cast<double>(cnt) + 0.5) / (static_cast<double>(nws32) + 1.0), 1e-6, 0.999999);
+                const double bg_f = std::max(1.0, isum / static_cast<double>(std::max<int32_t>(1, bg1 - bg0)));
+                const double p_occ_f = std::clamp((static_cast<double>(cnt) + 0.5) / (static_cast<double>(bg1 - bg0) + 1.0), 1e-6, 0.999999);
                 const double wf = lib_w[static_cast<size_t>(f)] * (-std::log(p_occ_f)) / std::sqrt(bg_f);
                 const double lf_p = lib_lin[static_cast<size_t>(f)];
                 for (int32_t hi = 0; hi < local; ++hi) {
                     const int32_t lt = f_local[static_cast<size_t>(hi)];
                     const float value = f_bi[static_cast<size_t>(lt)];
-                    all_hits.push_back(LocalHit{lt, f_best[static_cast<size_t>(lt)], value});
+                    if (by_mobility) all_at.push_back({f_at[static_cast<size_t>(lt)].ppm / value, f_at[static_cast<size_t>(lt)].mobility / value});
+                    all_hits.push_back(LocalHit{lt, by_mobility ? static_cast<int32_t>(all_hits.size()) : f_best[static_cast<size_t>(lt)], value});
                     if (lt < t0 || lt >= t1) continue;
                     const double y_obs = static_cast<double>(value);
                     if (y_obs <= 0.0) continue;
@@ -1047,7 +1266,7 @@ inline std::vector<DiaPeakHit> score_dia_strip_cached(
             };
             double sum_sm = 0.0;
             peaks.clear();
-            const bool use_rt_pick = (prec_pred_rt != nullptr && rt_sigma > 0.05);
+            const bool use_rt_pick = (prec_pred_rt != nullptr && rt_sigma > 0.0);
             const double prt_pick = use_rt_pick ? static_cast<double>(prec_pred_rt[ai]) : 0.0;
             const double inv_rts_pick = use_rt_pick ? (1.0 / rt_sigma) : 0.0;
             for (int32_t u : sm_touched) {
@@ -1071,7 +1290,6 @@ inline std::vector<DiaPeakHit> score_dia_strip_cached(
             chosen.clear();
             double top_sm0 = get_sm(peaks[0].second);
             double top_sm1 = 0.0;
-            const int32_t nms_r = std::max(2, std::clamp(static_cast<int>(std::ceil(2.0 * sig)), 2, 24));
             for (const auto& kv : peaks) {
                 int32_t tc = kv.second;
                 bool clash = false;
@@ -1107,7 +1325,12 @@ inline std::vector<DiaPeakHit> score_dia_strip_cached(
                     }
                     if (n_hit >= min_frag_req) break;
                 }
-                if (n_hit >= min_frag_req) { cand_keep[pk_i] = 1; ++n_any_keep; }
+                if (n_hit < min_frag_req) continue;
+                if (step < 0) {
+                    picks.push_back({std::find_if(peaks.begin(), peaks.end(), [&](const auto& kv) { return kv.second == tc; })->first, tc, slice});
+                } else if (slices == 1 || std::any_of(picks.begin(), picks.end(), [&](const Pick& k) { return k.slice == slice && k.t == tc; })) {
+                    cand_keep[pk_i] = 1; ++n_any_keep;
+                }
             }
             if (n_any_keep == 0) continue;
             const size_t n_score_peaks = n_raw_cand;
@@ -1119,11 +1342,13 @@ inline std::vector<DiaPeakHit> score_dia_strip_cached(
             const auto theo_iso = averagine_envelope3(p_neutral);
             double ms1_m0_tot_int = 0.0;
             const bool do_ms1 = (n_ms1 > 0 && pz > 0 && pmz > 0.0);
+            int32_t n_ms1_seen = static_cast<int32_t>(n_ms1);
             if (do_ms1) {
                 const double corr_pmz = pmz * (1.0 + ms1_shift_ppm * 1e-6);
                 const double iso_step = MASS_C13_DIFF / static_cast<double>(pz);
                 const int32_t mt0 = std::max<int32_t>(0, win_to_ms1[static_cast<size_t>(t0)] - 2);
                 const int32_t mt1 = std::min<int32_t>(static_cast<int32_t>(n_ms1), win_to_ms1[static_cast<size_t>(t1 - 1)] + 3);
+                if (by_mobility) n_ms1_seen = mt1 - mt0;
                 const double* mpk_mz = ms1_idx.mz.data();
                 const float* mpk_int = ms1_idx.inten.data();
                 const int32_t* mpk_lt = ms1_idx.local_t.data();
@@ -1132,11 +1357,35 @@ inline std::vector<DiaPeakHit> score_dia_strip_cached(
                     double tmz = corr_pmz + static_cast<double>(k - 1) * iso_step;
                     if (tmz <= 0.0) continue;
                     double mtol = std::max(0.002, tmz * ms1_tol_eff * 1e-6);
+                    const double inv_ppm = 1e6 / tmz;
+                    if (by_mobility) {
+                        if (k == 1) ms1_mob.clear();
+                        bump_mep();
+                        ms1_idx.by_time.visit(tmz - mtol, tmz + mtol, mt0, mt1, [&](const PeaksByTime::Peak& q, double mz) {
+                            if (q.mobility < mob0 || q.mobility > mob1) return;
+                            const size_t ltu = static_cast<size_t>(q.t);
+                            const float ppm = static_cast<float>((mz - tmz) * inv_ppm);
+                            if (k == 1) ms1_m0_tot_int += static_cast<double>(q.signal);
+                            if (m_ep[ltu] != cur_mep) {
+                                m_ep[ltu] = cur_mep;
+                                m_hpos[ltu] = static_cast<int32_t>(ms1_hits[k].size());
+                                ms1_hits[k].push_back({q.t, q.signal, ppm});
+                                if (k == 1) ms1_mob.push_back(q.mobility);
+                                return;
+                            }
+                            const size_t hp = static_cast<size_t>(m_hpos[ltu]);
+                            dia_detail::SparseFragHit& h = ms1_hits[k][hp];
+                            h.inten += q.signal;
+                            const float w = q.signal / h.inten;
+                            h.ppm += w * (ppm - h.ppm);
+                            if (k == 1) ms1_mob[hp] += w * (q.mobility - ms1_mob[hp]);
+                        });
+                        continue;
+                    }
                     int32_t p0 = 0, p1 = 0;
                     ms1_idx.query(tmz - mtol, tmz + mtol, p0, p1);
                     if (p0 >= p1) continue;
                     bump_mep();
-                    const double inv_ppm = 1e6 / tmz;
                     for (int32_t p = p0; p < p1; ++p) {
                         const int32_t lt = mpk_lt[p];
                         const float pki = mpk_int[p];
@@ -1204,7 +1453,7 @@ inline std::vector<DiaPeakHit> score_dia_strip_cached(
                         c_lo = std::max<int32_t>(0, c_lo - half_w);
                         c_hi = std::min<int32_t>(nws32 - 1, c_hi + half_w);
                         const int32_t excl_w = 4 * half_w + 1;
-                        const double n_out_approx = static_cast<double>(std::max<int32_t>(1, nws32 - excl_w));
+                        const double n_out_approx = static_cast<double>(std::max<int32_t>(1, bg1 - bg0 - excl_w));
                         auto add_ion = [&](double imz, uint8_t itype, int16_t inum) {
                             if (imz < 200.0 || imz > 1800.0) return;
                             bool in_lib = false;
@@ -1231,12 +1480,9 @@ inline std::vector<DiaPeakHit> score_dia_strip_cached(
                             const double tmz = imz * (1.0 + ms2_shift_ppm * 1e-6);
                             const double tol = std::max(0.0015, tmz * ms2_tol_ppm * 1e-6);
                             const double inv_ppm = 1e6 / tmz;
-                            int32_t p0 = 0, p1 = 0;
-                            ms2_idx.query(tmz - tol, tmz + tol, p0, p1);
-                            const int32_t cnt = p1 - p0;
+                            int32_t cnt = 0;
                             int32_t cnt_near = 0;
-                            for (int32_t p = p0; p < p1; ++p) {
-                                const int32_t lt = pk_lt[p];
+                            const auto take = [&](int32_t lt, float signal, double mz) {
                                 if (lt >= c_lo && lt <= c_hi) {
                                     ++cnt_near;
                                     bool near_pk = false;
@@ -1245,10 +1491,22 @@ inline std::vector<DiaPeakHit> score_dia_strip_cached(
                                     }
                                     if (near_pk) {
                                         xby_hit_lt.push_back(lt);
-                                        xby_hit_i.push_back(pk_int[p]);
-                                        xby_hit_ppm.push_back(static_cast<float>((pk_mz[p] - tmz) * inv_ppm));
+                                        xby_hit_i.push_back(signal);
+                                        xby_hit_ppm.push_back(static_cast<float>((mz - tmz) * inv_ppm));
                                     }
                                 }
+                            };
+                            if (by_mobility) {
+                                ms2_idx.by_time.visit(tmz - tol, tmz + tol, bg0, bg1, [&](const PeaksByTime::Peak& q, double mz) {
+                                    if (q.mobility < mob0 || q.mobility > mob1) return;
+                                    ++cnt;
+                                    take(q.t, q.signal, mz);
+                                });
+                            } else {
+                                int32_t p0 = 0, p1 = 0;
+                                ms2_idx.query(tmz - tol, tmz + tol, p0, p1);
+                                cnt = p1 - p0;
+                                for (int32_t p = p0; p < p1; ++p) take(pk_lt[p], pk_int[p], pk_mz[p]);
                             }
                             int32_t out_c = std::max<int32_t>(0, cnt - cnt_near);
                             double po = std::clamp((static_cast<double>(out_c) + 0.5) / (n_out_approx + 1.0), 1e-6, 0.999999);
@@ -1281,7 +1539,7 @@ inline std::vector<DiaPeakHit> score_dia_strip_cached(
                 const int32_t Wp = w1p - w0p;
                 const int32_t ex0 = std::max<int32_t>(0, tc - 2 * half_w);
                 const int32_t ex1 = std::min<int32_t>(nws32, tc + 2 * half_w + 1);
-                const int32_t n_out_scans = std::max<int32_t>(1, nws32 - (ex1 - ex0));
+                const int32_t n_out_scans = std::max<int32_t>(1, bg1 - bg0 - (std::min(ex1, bg1) - std::max(ex0, bg0)));
 
                 // Linearly interpolated FWHM on smoothed sqrt-intensity trace around tc
                 const double sm_tc = get_sm(tc);
@@ -1380,7 +1638,7 @@ inline std::vector<DiaPeakHit> score_dia_strip_cached(
                         if (sh.lt >= w0p && sh.lt < w1p) {
                             pad_i[sh.lt - w0p] = static_cast<double>(sh.inten);
                             if (sh.lt >= w0 && sh.lt < w1) {
-                                loc_ppm[static_cast<size_t>(f * W + (sh.lt - w0))] = static_cast<double>(static_cast<float>((pk_mz[sh.index] - tmz) * inv_tmz_ppm));
+                                loc_ppm[static_cast<size_t>(f * W + (sh.lt - w0))] = static_cast<double>(by_mobility ? all_at[static_cast<size_t>(sh.index)].ppm : static_cast<float>((pk_mz[sh.index] - tmz) * inv_tmz_ppm));
                             }
                         }
                     }
@@ -1495,7 +1753,7 @@ inline std::vector<DiaPeakHit> score_dia_strip_cached(
                     }
                     const int b = detail::clamp_bin(tmz / BIN_W, N_BINS);
                     const double tol = std::max(0.0015, tmz * ms2_tol_ppm * 1e-6);
-                    const double lam = 2.0 * tol * static_cast<double>(rho_row[b]);
+                    const double lam = 2.0 * tol * static_cast<double>(rho_row[b]) * mob_share;
                     const double p_hit = std::clamp(-std::expm1(-std::min(lam, 50.0)), 1e-9, 0.999999);
                     if (apex_hit) {
                         ++n_matched_raw;
@@ -1889,7 +2147,7 @@ inline std::vector<DiaPeakHit> score_dia_strip_cached(
                             ms1_ic = dia_detail::pearson_corr(loc_tr_a.data(), loc_tr_b.data(), W);
                         }
                     }
-                    int32_t mn_out = std::max<int32_t>(1, static_cast<int32_t>(n_ms1) - (mex1 - mex0 + 1));
+                    int32_t mn_out = std::max<int32_t>(1, n_ms1_seen - (mex1 - mex0 + 1));
                     double m_bg = std::max(0.0, ms1_m0_tot_int - m_in_int) / static_cast<double>(mn_out);
                     ms1_bsnr = std::log1p((ma[1] / std::max(gsum_tot, 1e-12)) / std::max(m_bg, 1.0));
                 }
@@ -1897,6 +2155,7 @@ inline std::vector<DiaPeakHit> score_dia_strip_cached(
                 DiaPeakHit h{};
                 h.prec_idx = prec_global_idx[pi];
                 h.peak_rank = static_cast<int32_t>(pk_i);
+                for (size_t k = 0; k < picks.size(); ++k) if (picks[k].slice == slice && picks[k].t == tc) h.peak_rank = static_cast<int32_t>(k);
                 h.apex_scan_idx = win_scans[tc];
                 h.rt_apex = win_rt[static_cast<size_t>(tc)];
                 h.fwhm_scans = fwhm;
@@ -1956,6 +2215,32 @@ inline std::vector<DiaPeakHit> score_dia_strip_cached(
                 h.ms1_area = ms1_area;
                 h.ms1_bg_snr = ms1_bsnr;
                 h.xic_area = (tot_dem > 0.0) ? tot_dem : tot_raw;
+                if (by_mobility) {
+                    mob_of.clear();
+                    double all_w = 0.0;
+                    for (int64_t f = 0; f < nf; ++f) {
+                        double sum = 0.0, at = 0.0;
+                        for (int32_t hi = hit_off[static_cast<size_t>(f)]; hi < hit_off[static_cast<size_t>(f + 1)]; ++hi) {
+                            const auto& sh = all_hits[static_cast<size_t>(hi)];
+                            if (sh.lt < w0 || sh.lt >= w1) continue;
+                            const double w = g_wt[static_cast<size_t>(sh.lt - tc + half_w)] * static_cast<double>(sh.inten);
+                            sum += w; at += w * static_cast<double>(all_at[static_cast<size_t>(hi)].mobility);
+                        }
+                        if (sum > 0.0) { mob_of.emplace_back(at / sum, lib_w[static_cast<size_t>(f)]); all_w += lib_w[static_cast<size_t>(f)]; }
+                    }
+                    std::sort(mob_of.begin(), mob_of.end());
+                    double seen = 0.0, middle = 0.0, apart = 0.0;
+                    for (const auto& [m, w] : mob_of) { seen += w; middle = m; if (seen >= 0.5 * all_w) break; }
+                    for (const auto& [m, w] : mob_of) apart += w * std::abs(m - middle);
+                    h.mobility = static_cast<float>(middle);
+                    h.mobility_spread = static_cast<float>(apart / std::max(all_w, 1e-12));
+                    double sum = 0.0, at = 0.0;
+                    const int32_t m_tc = n_ms1 > 0 ? win_to_ms1[static_cast<size_t>(tc)] : 0;
+                    if (do_ms1)
+                        for (size_t q = 0; q < ms1_hits[1].size(); ++q)
+                            if (std::abs(ms1_hits[1][q].lt - m_tc) <= 2) { sum += static_cast<double>(ms1_hits[1][q].inten); at += static_cast<double>(ms1_hits[1][q].inten) * static_cast<double>(ms1_mob[q]); }
+                    h.mobility_survey = sum > 0.0 ? static_cast<float>(at / sum) : 0.0f;
+                }
                 const double cos_use = is_staggered ? lcos_dem : lcos;
                 const double stag_bonus = is_staggered ? (4.0 * stag_sc + 2.0 * stag_tc) : 0.0;
                 // Gaussian-weighted MS2 TIC across [w0, w1) and sub-scan RT apex centroid dispersion
@@ -2187,6 +2472,8 @@ inline std::vector<DiaPeakHit> score_dia_strip_cached(
                 page_rows.push_back(h);
             }
             }
+            if (slices > 1) std::sort(page_rows.begin() + static_cast<std::ptrdiff_t>(first_row), page_rows.end(), [](const DiaPeakHit& a, const DiaPeakHit& b) { return a.peak_rank < b.peak_rank; });
+            }
             if (!page_rows.empty()) {
                 if (n_pages == 1) {
                     pages[0] = std::move(page_rows);
@@ -2220,11 +2507,48 @@ inline std::vector<DiaPeakHit> score_dia_strip_cached(
                 if (b > max_b) max_b = b;
             }
         }
-        if (max_b >= 0 && max_b < (1 << 22)) {
+        if (max_b >= 0 && max_b < (1 << 22) && by_mobility) {
+            // Of the same scan are only candidates that share a mobility: with overlapping slices, the slice that a candidate is in the middle of counts.
+            struct Top { double first = -1e30, second = -1e30; int32_t pair = -1, count = 0; };
+            const float half = 0.5f * slice_width;
+            const int64_t across = static_cast<int64_t>((sd.mobility_hi - sd.mobility_lo) / half) + 3;
+            std::vector<int32_t> place(static_cast<size_t>(max_b) + 1, 0);      // of a scan among those of the window
+            for (int32_t t = 0; t < nws32; ++t) if (win_scans[t] <= max_b) place[static_cast<size_t>(win_scans[t])] = t;
+            std::vector<Top> top(static_cast<size_t>(n_win_scans * across));
+            const auto place_of = [&](const DiaPeakHit& h) noexcept {
+                return static_cast<size_t>(place[static_cast<size_t>(h.apex_scan_idx)] * across + std::clamp<int64_t>(static_cast<int64_t>((h.mobility - sd.mobility_lo) / half) + 1, 1, across - 2));
+            };
+            const auto score_of = [&](const DiaPeakHit& h) noexcept {
+                const double late = prec_pred_rt != nullptr && rt_sigma > 0.0 ? std::abs(static_cast<double>(h.rt_apex - prec_pred_rt[h.local_pi])) / rt_sigma : 0.0;
+                return std::isfinite(late) ? h.rank_score - 1.027660372822083 * late : h.rank_score;
+            };
+            for (const auto& h : out) {
+                const double s = score_of(h);
+                const int32_t pp = prec_pair_id[h.local_pi];
+                const size_t at = place_of(h);
+                for (size_t k = at - 1; k <= at + 1; ++k) {
+                    Top& t = top[k];
+                    ++t.count;
+                    if (t.pair == -1 || s > t.first) {
+                        if (t.pair != -1 && t.pair != pp) t.second = std::max(t.second, t.first);
+                        t.first = s; t.pair = pp;
+                    } else if (pp != t.pair) {
+                        t.second = std::max(t.second, s);
+                    }
+                }
+            }
+            for (auto& h : out) {
+                const Top& t = top[place_of(h)];
+                const double s = score_of(h), other = prec_pair_id[h.local_pi] == t.pair ? t.second : t.first;
+                h.sa_gap = other > -1e29 ? std::clamp(s - other, -20.0, 20.0) : 0.0;
+                h.sa_is_dom = other > -1e29 ? (s > other ? 1.0 : s < other ? 0.0 : 0.5) : 0.5;
+                h.sa_log_cnt = std::log1p(static_cast<double>(t.count));
+            }
+        } else if (max_b >= 0 && max_b < (1 << 22)) {
             const size_t nb = static_cast<size_t>(max_b) + 1;
             std::vector<double> m1(nb, -1e30), m2(nb, -1e30);
             std::vector<int32_t> p1(nb, -1), cnt(nb, 0);
-            const bool use_rt_sa = (prec_pred_rt != nullptr && rt_sigma > 0.05);
+            const bool use_rt_sa = (prec_pred_rt != nullptr && rt_sigma > 0.0);
             auto eff_sc = [&](const DiaPeakHit& h) -> double {
                 double s = h.rank_score;
                 if (use_rt_sa) {
@@ -2278,7 +2602,7 @@ inline std::vector<DiaPeakHit> score_dia_strip_cached(
         const double inv_4sig2 = 0.25 / (sig_rt_min * sig_rt_min);
         const double rt_rad_min = 2.5 * sig_rt_min;
 
-        const bool use_rt_adj = (prec_pred_rt != nullptr && rt_sigma > 0.05);
+        const bool use_rt_adj = (prec_pred_rt != nullptr && rt_sigma > 0.0);
         std::vector<double> adj_rank(H, 0.0);
         std::vector<double> rscores;
         rscores.reserve(H / 2);
@@ -2401,6 +2725,7 @@ inline std::vector<DiaPeakHit> score_dia_strip_cached(
                                 if (it->fmz < fm_lo || it->fmz > fm_hi) continue;
                                 const int32_t idx = it->hit;
                                 if (idx == hi || prec_pair_id[out[static_cast<size_t>(idx)].local_pi] == pid_i) continue;
+                                if (by_mobility && mobility_sigma > 0.0 && !(std::abs(static_cast<double>(out[static_cast<size_t>(idx)].mobility - h.mobility)) <= 3.0 * mobility_sigma)) continue;
                                 neigh.push_back(idx);
                                 const double score = adj_rank[static_cast<size_t>(idx)];
                                 if (score > best_comp_sc) best_comp_sc = score;
@@ -2496,6 +2821,10 @@ inline std::vector<DiaPeakHit> score_dia_strip_cached(
                         for (int b = a + 1; b < n_col; ++b) {
                             double dr = ra - static_cast<double>(out[static_cast<size_t>(hit_u[b])].rt_apex);
                             double rv = std::exp(-dr * dr * inv_4sig2);
+                            if (by_mobility && mobility_sigma > 0.0) {
+                                const double dm = static_cast<double>(out[static_cast<size_t>(hit_u[a])].mobility - out[static_cast<size_t>(hit_u[b])].mobility) / mobility_sigma;
+                                rv *= std::exp(-0.25 * dm * dm);
+                            }
                             rho[a][b] = rv; rho[b][a] = rv;
                         }
                     }
@@ -2686,7 +3015,11 @@ inline std::vector<PackedDiaHits> score_dia_all_strips_packed(
     double rt_sigma,
     int min_frag_hits,
     double ms1_sig_ppm,
-    double ms2_sig_ppm
+    double ms2_sig_ppm,
+    const float* lib_mobility_lo = nullptr,
+    const float* lib_mobility_hi = nullptr,
+    double mobility_sigma = 0.0,
+    double mobility_slice = 0.0
 ) {
     const size_t ns = ridx.strips.size();
     std::vector<PackedDiaHits> chunks(ns);
@@ -2720,17 +3053,19 @@ inline std::vector<PackedDiaHits> score_dia_all_strips_packed(
         size_t wi = order[static_cast<size_t>(oi)].second;
         int64_t s0 = strip_prec_off[wi];
         int64_t cnt = strip_prec_off[wi + 1] - s0;
+        const DiaStripCache now = ridx.run != nullptr ? ridx.strip(wi, inner_nt) : DiaStripCache{};
+        const DiaStripCache& strip = ridx.run != nullptr ? now : ridx.strips[wi];
         std::vector<DiaPeakHit> hits = score_dia_strip_cached(
-            ridx.strips[wi], ridx.ms1_idx, cnt, strip_prec_ids + s0,
+            strip, ridx.ms1_idx, cnt, strip_prec_ids + s0,
             lib_prec_mz, lib_prec_charge, lib_rt_lo, lib_rt_hi,
             lib_frag_off, lib_frag_mz, lib_frag_int,
             ms2_tol_ppm, ms2_shift_ppm, ms1_tol_ppm, ms1_shift_ppm,
             sigma_scans, top_p, inner_nt, raw_pick_mix,
             lib_pair_id, seq_buf, seq_off, lib_use_xby, run_nnls,
-            lib_pred_rt, rt_sigma, min_frag_hits, ms2_sig_ppm, true
+            lib_pred_rt, rt_sigma, min_frag_hits, ms2_sig_ppm, true, lib_mobility_lo, lib_mobility_hi, mobility_sigma, mobility_slice
         );
         if (!hits.empty()) {
-            chunks[wi] = pack_dia_hits_vec(hits, ms2_tol_ppm, ms1_sig_ppm);
+            chunks[wi] = pack_dia_hits_vec(hits, ms2_tol_ppm, ms1_sig_ppm, !strip.ms2_idx.by_time.empty(), inner_nt);
         }
     }
     return chunks;
@@ -2740,7 +3075,8 @@ inline std::vector<PackedDiaHits> score_dia_all_strips_packed(
 inline MzInvertedIndex build_ms1_inverted_index(
     const SpectraRun& run,
     const int32_t* ms1_scans,
-    int64_t n_ms1_scans
+    int64_t n_ms1_scans,
+    int n_threads
 ) {
     if (n_ms1_scans <= 0) {
         return build_mz_inverted_index(run, ms1_scans, 0);
@@ -2761,13 +3097,13 @@ inline MzInvertedIndex build_ms1_inverted_index(
         }
     }
     if (sorted) {
-        return build_mz_inverted_index(run, ms1_scans, n_ms1_scans);
+        return build_mz_inverted_index(run, ms1_scans, n_ms1_scans, n_threads);
     }
     std::vector<int32_t> ord(ms1_scans, ms1_scans + n_ms1_scans);
     std::stable_sort(ord.begin(), ord.end(), [&](int32_t a, int32_t b) {
         return rt_less(run.rt_min[static_cast<size_t>(a)], run.rt_min[static_cast<size_t>(b)]);
     });
-    return build_mz_inverted_index(run, ord.data(), n_ms1_scans);
+    return build_mz_inverted_index(run, ord.data(), n_ms1_scans, n_threads);
 }
 
 inline std::vector<DiaPeakHit> score_dia_window(
@@ -3381,7 +3717,8 @@ inline std::vector<double> compete_dia_fragments_cpp(
     const double* fint_lib = nullptr,
     const std::vector<std::string>* mod_seqs = nullptr,
     const int32_t* lib_charge = nullptr,
-    bool default_carbam_c = false, const float* fint32 = nullptr
+    bool default_carbam_c = false, const float* fint32 = nullptr,
+    const float* mobility = nullptr, const double* run_mobility_tol = nullptr   // peptides at another mobility do not share their signal
 ) {
     std::vector<double> sc_out(scores, scores + n);
     if (n < 2 || n_runs <= 0) return sc_out;
@@ -3426,7 +3763,7 @@ inline std::vector<double> compete_dia_fragments_cpp(
         b_items[static_cast<size_t>(cur[static_cast<size_t>(b)]++)] = idx;
     }
 
-    struct Claim { double rt; double mz; int32_t pid; };
+    struct Claim { double rt; double mz; int32_t pid; float mobility; };
     const int nt = n_threads > 0 ? n_threads : 1;
     (void)nt;
 #ifdef _OPENMP
@@ -3445,6 +3782,7 @@ inline std::vector<double> compete_dia_fragments_cpp(
         const int ri = run_idx[b_items[static_cast<size_t>(lo)]];
         const double tol_ppm = run_ms2_tol_ppm[ri];
         const double rt_tol = run_rt_tol_min[ri];
+        const double mob_tol = mobility != nullptr ? run_mobility_tol[ri] : std::numeric_limits<double>::infinity();
         // 0.01 Da buckets; cap scaled m/z at min(2^(digits-1), INT64_MAX/4) so
         // std::llround retains exact integer resolution in double and mb +/- r_b
         // cannot overflow int64_t.
@@ -3466,6 +3804,8 @@ inline std::vector<double> compete_dia_fragments_cpp(
             if (nf <= 0) continue;
             const double rt_i = static_cast<double>(rt_apex[idx]);
             const int32_t pid_i = pair_id[idx];
+            const float mob_i = mobility != nullptr ? mobility[idx] : 0.0f;
+            const auto together = [&](const Claim& cl) noexcept { return std::abs(cl.rt - rt_i) <= rt_tol && static_cast<double>(std::abs(cl.mobility - mob_i)) <= mob_tol; };
             const FArea* fa_row = frag_areas + idx * n_fa_cols;
             int n_obs = 0;
             int n_un = 0;
@@ -3491,7 +3831,7 @@ inline std::vector<double> compete_dia_fragments_cpp(
                     if (span_bins * 2.0 + 1.0 > static_cast<double>(claimed.size())) {
                         for (const auto& kv : claimed) {
                             for (const Claim& cl : kv.second) {
-                                if (cl.pid != pid_i && std::abs(cl.rt - rt_i) <= rt_tol && std::abs(cl.mz - fm) <= tol) {
+                                if (cl.pid != pid_i && together(cl) && std::abs(cl.mz - fm) <= tol) {
                                     is_cl = true;
                                     break;
                                 }
@@ -3504,7 +3844,7 @@ inline std::vector<double> compete_dia_fragments_cpp(
                             auto it = claimed.find(bb);
                             if (it == claimed.end()) continue;
                             for (const Claim& cl : it->second) {
-                                if (cl.pid != pid_i && std::abs(cl.rt - rt_i) <= rt_tol && std::abs(cl.mz - fm) <= tol) {
+                                if (cl.pid != pid_i && together(cl) && std::abs(cl.mz - fm) <= tol) {
                                     is_cl = true;
                                     break;
                                 }
@@ -3532,7 +3872,7 @@ inline std::vector<double> compete_dia_fragments_cpp(
                         for (int k = 0; k < n_un; ++k) {
                             const double fm = un_mzs[k];
                             const int64_t mb = static_cast<int64_t>(std::llround(fm * MZ_BUCKET_SCALE));
-                            claimed[mb].push_back(Claim{rt_i, fm, pid_i});
+                            claimed[mb].push_back(Claim{rt_i, fm, pid_i, mob_i});
                         }
                         if (mod_seqs != nullptr && pi >= 0 && static_cast<size_t>(pi) < mod_seqs->size()) {
                             const int pc_i = (lib_charge != nullptr) ? static_cast<int>(lib_charge[pi]) : 2;
@@ -3540,7 +3880,7 @@ inline std::vector<double> compete_dia_fragments_cpp(
                             for (double tm : theo_mzs) {
                                 if (!(tm * MZ_BUCKET_SCALE <= MAX_BUCKET_KEY)) continue;
                                 const int64_t mb = static_cast<int64_t>(std::llround(tm * MZ_BUCKET_SCALE));
-                                claimed[mb].push_back(Claim{rt_i, tm, pid_i});
+                                claimed[mb].push_back(Claim{rt_i, tm, pid_i, mob_i});
                             }
                         }
                     }
@@ -3551,7 +3891,7 @@ inline std::vector<double> compete_dia_fragments_cpp(
                 for (int k = 0; k < n_obs; ++k) {
                     const double fm = obs_mzs[k];
                     const int64_t mb = static_cast<int64_t>(std::llround(fm * MZ_BUCKET_SCALE));
-                    claimed[mb].push_back(Claim{rt_i, fm, pid_i});
+                    claimed[mb].push_back(Claim{rt_i, fm, pid_i, mob_i});
                 }
             }
         }
@@ -4026,7 +4366,7 @@ inline void fill_dia_dyn_1run_cpp(
     int n_threads = 0
 ) {
     if (n_sel <= 0) return;
-    const double inv_sig = 1.0 / std::max(0.1, sigma_rt);
+    const double inv_sig = 1.0 / std::max(1e-6, sigma_rt);
     int nt = n_threads;
 #ifdef _OPENMP
     if (nt <= 0) nt = omp_get_max_threads();

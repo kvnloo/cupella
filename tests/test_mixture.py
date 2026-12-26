@@ -414,7 +414,7 @@ def test_run_level_protein_confidence_needs_evidence_of_the_run() -> None:
             return None
 
     def rows(run: int, peptides: np.ndarray, rank: np.ndarray, score: np.ndarray) -> pd.DataFrame:
-        return pd.DataFrame({"run_idx": run, "pair_id": peptides, "orig_pep_id": peptides, "decoy_rank": rank, "is_target": rank == 0, "score": score})
+        return pd.DataFrame({"run_idx": run, "pair_id": peptides, "orig_pep_id": peptides, "decoy_rank": rank, "is_target": rank == 0, "own_score": score})
 
     everything, half = np.arange(n_pep), np.arange(n_pep // 2)
     chance = np.arange(n_pep // 2, n_pep, 5)

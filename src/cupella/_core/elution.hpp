@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdint>
 #include <map>
+#include <tuple>
 #include <utility>
 #include <vector>
 #ifdef _OPENMP
@@ -23,14 +24,14 @@ namespace cupella {
 struct WindowCycle {
     std::vector<int32_t> before, after;
     explicit WindowCycle(const SpectraRun& run) : before(static_cast<size_t>(run.n_spectra), -1), after(static_cast<size_t>(run.n_spectra), -1) {
-        std::map<std::pair<int64_t, int64_t>, int32_t> last;
+        std::map<std::tuple<int64_t, int64_t, int64_t>, int32_t> last;      // by window and ion mobility voltage
         const auto win_key = [](double v) noexcept -> int64_t {
             return std::isfinite(v) && std::abs(v) < 1e12 ? std::llround(v * 100.0) : -1;
         };
         for (int64_t s = 0; s < run.n_spectra; ++s) {
             const size_t u = static_cast<size_t>(s);
             if (run.ms_level[u] != 2) continue;
-            const auto [at, fresh] = last.try_emplace({win_key(run.iso_lower[u]), win_key(run.iso_upper[u])}, static_cast<int32_t>(s));
+            const auto [at, fresh] = last.try_emplace({win_key(run.iso_lower[u]), win_key(run.iso_upper[u]), win_key(100.0 * static_cast<double>(SurveyScans::voltage_of(run, u)))}, static_cast<int32_t>(s));
             if (fresh) continue;
             before[u] = at->second;
             after[static_cast<size_t>(at->second)] = static_cast<int32_t>(s);

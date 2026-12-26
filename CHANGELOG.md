@@ -2,6 +2,22 @@
 
 All notable changes to CUPELLA are documented in this file.
 
+## [0.11.0] - 2026-12-26
+
+### Added
+- **Pair-symmetric protein prior with noisy-OR cavity belief propagation (`src/cupella/prior.py`, `src/cupella/_core/prior_core.hpp`):** Models protein peptide-detection rates by nonparametric maximum likelihood and passes damped noisy-OR cavity messages across shared peptides using strictly label-free winning peptide scores (`W_p = max_r S_{p, r}`) and 3-fold connected-component cross-fitting. Lifts library DIA precursors +6.5% to +25.7% while cutting foreign calls 72%–88% (`SWATH` 15,368 to 19,317 [eFDP 1.113% to 0.207%], `HeLa` 66,665 to 70,985 [1.148% to 0.130%], `Mouse` 70,294 to 76,055 [1.188% to 0.137%], `Exploris 4-run` 57,814 to 64,952 [1.094% to 0.206%], `*E. coli*` 10,189 to 10,880 [1.748% to 0.455%]), lifts library-free DIA +6.4% to +18.5% with 76%–98% fewer foreign calls (`HeLa` 92,421 to 99,942 [0.976% to 0.026%], `Mouse` 101,080 to 107,551 [0.892% to 0.015%], `SWATH` 20,412 to 24,191 [0.907% to 0.033%]), lifts all 6 DDA sets +1.2% to +9.7% with 38%–84% fewer foreign PSMs, and cuts `DIAphos` 1% / 5% FLR entrapment error from 1.714% / 6.795% to 1.103% / 3.157% (1,342 to 1,390 1% sites). Protein inference and cross-run DIA MBR strictly consume pre-prior `own_score`.
+- **Native 4D Bruker `.d` timsTOF `dda-PASEF` and `dia-PASEF` support (`src/cupella/tims.py`, `src/cupella/mobility.py`, `src/cupella/_core/tims_reader.hpp`, `src/cupella/_core/unzstd.hpp`):** Reads Bruker `.d` folders directly with zero vendor SDK dependencies, calibrates ion mobility (`1/K0`) per run, and filters single-residue `b1`/`y1` library ions. On open `PXD034128` HeLa timsTOF Pro data, delivers 58,282 PSMs / 4,496 protein groups (0.178% PSM eFDP) on 21-min `dda-PASEF` in 76.7 s and 74,959 union precursors / 7,201 protein groups across 4-run 21-min `dia-PASEF` on CPU, with 0/0 wrong-species null calls.
+- **First-class `decoy_seed` across DDA & DIA (`search(..., decoy_seed=0)` / CLI `--decoy-seed`):** Scopes `DigestPartitions` per decoy seed so DDA decoy-seed repeatability is directly measurable (yeast 2 fmol 5-seed: 14.8% PSM flip, 10.6% PG flip), and raises the DDA paired-decoy shuffle retry cap from 32 to 254.
+
+### Changed
+- **Streaming single-pass TSV library layout (`src/cupella/_core/bindings.cpp`, `src/cupella/library.py`):** Cuts human top-12 TSV library-load peak RAM by 61.8% (5,923 to 2,266 MiB) and speeds up loading 1.48x (20.07 to 13.59 s), including single-pass ion-mobility parsing.
+- **Native C++20 paged TSV exporter (`src/cupella/_core/text_core.hpp`, `src/cupella/engine.py`):** Accelerates full-table TSV export 13.16x (106.0 to 8.05 s on 660k DIA rows) while cutting peak RSS 63.0% (8,722 to 3,226 MiB).
+- **One-cycle neural training schedule (`src/cupella/_core/one_cycle.hpp`, `rt_net.hpp`, `spec_net.hpp`):** Replaces multi-stage early-stopping halving with a single cosine cycle and leaner RT/intensity networks, accelerating all 6 DDA sets 1.05x–1.22x and all 13 TMT/FAIMS/nPOP runs 1.07x–1.64x.
+- **Chimeric DDA `co_isolated` subgroup MK+ calibration (`src/cupella/engine.py`):** Applies marginal subgroup Multi-Knockoff+ calibration to primary vs. co-isolated chimeric PSMs and peptides, cutting secondary chimeric eFDP from 1.27%–2.70% to 0.22%–1.24% across all 6 DDA sets.
+
+### Fixed
+- **Cross-version NumPy 1.x / pandas 2.x parity & library-free reuse:** Fixed `uint64` fold-seed promotion on NumPy 1.26 (`engine.py`), replaced small-`n` BLAS/LAPACK calls in `fdr.py` IRLS with deterministic C++20 matvec and Cholesky, fixed `CupellaResult.own_library` cross-run reuse `KeyError`, switched multi-run library-free `_run_dia_symmetric_mbr` fold scaling to plain log-odds, eliminated unsigned pointer-offset UB in `unzstd.hpp`, hardened `tims_reader.hpp` frame-size/calibration bounds and SQLite lifecycle, and fixed PEP 639 zero-warning `pyproject.toml` packaging.
+
 ## [0.10.0] - 2026-12-25
 
 ### Added

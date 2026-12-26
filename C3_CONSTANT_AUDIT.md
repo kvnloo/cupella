@@ -129,3 +129,57 @@ Reference 1x baselines — `[0.3.1]`: DDA 2 fmol 8,644/38 PSMs, *E. coli* 6-frag
 | `a4_sc_cut_mad` | `src/cupella/engine.py` | 1.5 | `[0.6.0]` e6: 0.75 -> 10,029 (+0.00%), 3.0 -> 10,029 (+0.00%) | `HARMLESS_FLAT` | Closed (`0.00%` across 4x range) |
 | `hgb_l2_reg` | `src/cupella/engine.py` | 10.0 | `[0.6.0]` e6: 5 -> 10,015 (-0.14%), 20 -> 9,991 (-0.38%); SWATH: 5 -> 14,997 (-0.70%), 20 -> 15,129 (+0.17%) | `HARMLESS_FLAT` | Closed (<= 0.70% across 4x range) |
 | `hgb_min_leaf` | `src/cupella/engine.py` | 40 | `[0.6.0]` e6: 20 -> 10,002 (-0.27%), 80 -> 10,016 (-0.13%) | `HARMLESS_FLAT` | Closed (<= 0.27% across 4x range) |
+
+### Constants of the Protein Prior (`src/cupella/_core/prior_core.hpp`, `src/cupella/prior.py`)
+
+Each algorithmic constant was halved and doubled on seven searches (three DDA runs and four spectral-library DIA runs, 10,913 to 173,090 calls at 1%); every call count moved by at most 0.17%.
+
+| Name | Value | Class | Largest change / role |
+|---|---:|---|---|
+| Grid of rates: steps per unit of log odds | 2 | `HARMLESS_FLAT` | -0.11% (HeLa DIA, value 1.0) |
+| Law of the rates: stop when less than this share of proteins moves | 0.001 | `HARMLESS_FLAT` | -0.17% (SWATH, value 0.002) |
+| Messages of shared peptides: stop when less than this share changes | 0.001 | `HARMLESS_FLAT` | -0.09% (TripleTOF DDA 1, value 0.002) |
+| Damping of the messages | 0.5 | `HARMLESS_FLAT` | -0.12% (TripleTOF DDA 1, value 1.0) |
+| Prior in the likelihood ratio: steps per unit of log odds | 8 | `HARMLESS_FLAT` | +0.03% (TripleTOF DDA 2, value 4.0) |
+| Decoys added to every block of the ratio | 0.5 | `HARMLESS_FLAT` | -0.08% (*E. coli* DIA, value 0.25) |
+| True matches a block needs to count | 0.5 | `HARMLESS_FLAT` | -0.01% (human Orbitrap DDA, value 0.25) |
+| Rows of a starting PAVA block / max block divisor | 16 / 65536 | `INFRA/TILE` | -0.04% (TripleTOF DDA 1, value 32); caps PAVA block count |
+| Coarse grid step & Newton cap/tol in `ScoreRatio::best` | 2.0 / 200 / 1e-12 | `INFRA/GUARD` | Global bracket + convergence guard for bimodal blocks |
+| PAVA merge tie tolerance / minimum knot count & span | 1e-9 / 2 / 1e-6 | `INFRA/GUARD` | Numeric tie-merge and non-degenerate chord guard |
+| Log-ratio / log-odds clamp & underflow floor | 40.0 / 1e-300 / 1e-15 | `INFRA/GUARD` | 0.00%; prevents IEEE-754 exp/log overflow and bounds bin count `B <= 641` |
+| Minimum expected true peptides gate & component CV folds | 1.0 / 3 | `INFRA/GUARD` | Activates prior only when `>= 1` expected true peptide; 3-fold component-disjoint CV |
+| Iteration limits: law 1,000; messages 100; diagnostic rate print floor | 1000 / 100 / 1e-3 | `INFRA/GUARD` | 0.00%; convergence ceiling and JSON display filter |
+
+### Additional Constants Audited Since `v0.10.0` (`isobaric.py`, `engine.py`)
+
+| Name | Location | Value | Class | Evidence / status |
+|---|---|---:|---|---|
+| `_ENOUGH` (TMT co-isolation fit spectrum sufficiency gate) | `src/cupella/isobaric.py` | 50 | `CLIFF/HEURISTIC` (Open) | Disclosed data-sufficiency cliff: 0 change at 25/100 on 4 real runs; switches between 49 and 50 spectra on sparse runs (returns missing errors rather than false positives). Tracked as open canonicalization target alongside `ms2_tol t4 df = 4`. |
+| `_LIGHT_N`, `_HEAVY_PER_DA`, `_UNSEEN`, `_DEFAULT_HALF_WIDTH` | `src/cupella/isobaric.py` | 200 / 2e-4 / 0.1 / 0.35 | `HARMLESS_FLAT` / `INFRA/GUARD` | 0.5x/2x sensitivity sweep: `<= 0.010` log2 median shift on real recordings (`<= 0.016` on knock-out ratios); `_UNSEEN` affects only spectra lacking both MS1 survey and complement ions. |
+| `_run_dia_symmetric_mbr` fold scaling | `src/cupella/engine.py` | `log(pos/neg)` (retired `1e-3` MAD floor) | `DERIVED` | Replaced `max(1e-3, MAD)` fold scaling with exact sample-prior-free log-Bayes-factor (`rv - log(pos/neg)`), eliminating 100x small-run fold stretch. |
+
+### Constants of the Training of the Two Networks (`src/cupella/_core/one_cycle.hpp`, `rt_net.hpp`, `spec_net.hpp`)
+
+Each was halved and doubled on four data-dependent runs (12,868 to 46,230 matches at 1%).
+
+| Name | Value | Class | Largest change of the matches at 1% | Largest change of the protein groups at 1% |
+|---|---:|---|---|---|
+| One cycle: share of the steps in which the step size rises | 0.15 | `HARMLESS_FLAT` | +0.74% (TripleTOF 2, 0.075) | -2.03% (TripleTOF 1, 0.075) |
+| One cycle: first step over the largest | 0.1 | `HARMLESS_FLAT` | +0.27% (TripleTOF 2, 0.2) | -0.89% (*E. coli* Orbitrap, 0.05) |
+| Retention network: channels | 32 | `HARMLESS_FLAT` | -0.48% (TripleTOF 1, 16) | -1.77% (TripleTOF 1, 16) |
+| Retention network: peptides of a batch | 128 | `HARMLESS_FLAT` | +0.80% (TripleTOF 2, 256) | -1.26% (TripleTOF 1, 256) |
+| Retention network: largest step size | 0.008 | `HARMLESS_FLAT` | +0.54% (TripleTOF 2, 0.004) | -2.09% (TripleTOF 1, 0.016) |
+| Retention network: passes over the data | 16 | `HARMLESS_FLAT` | +0.64% (TripleTOF 2, 32) | -2.13% (TripleTOF 1, 8) |
+| Spectrum network: channels | 48 | `HARMLESS_FLAT` | +0.54% (TripleTOF 2, 24) | -0.74% (TripleTOF 1, 24) |
+| Spectrum network: spectra of a batch | 64 | `HARMLESS_FLAT` | +0.28% (TripleTOF 2, 32) | -0.84% (TripleTOF 1, 128) |
+| Spectrum network: largest step size | 0.0064 | `HARMLESS_FLAT` | +0.58% (TripleTOF 2, 0.0128) | -0.71% (TripleTOF 1, 0.0032) |
+| Spectrum network: passes over the data | 8 | `HARMLESS_FLAT` | +0.46% (TripleTOF 2, 16) | -0.55% (TripleTOF 1, 4) |
+| Trees below the spectrum network | 100 | `HARMLESS_FLAT` | +0.70% (TripleTOF 2, 50) | -0.71% (TripleTOF 1, 200) |
+
+### Constants of 4D Bruker timsTOF Reading, Ion Mobility, and Protein-Prior Fold Guards (`tims.py`, `mobility.py`, `tims_reader.hpp`, `prior.py`)
+
+| Name / Expression | File | Value | Class | Audit Justification |
+|---|---|---:|---|---|
+| `_FEW`, `_FOLDS`, `_REACH`, `_FAR`, `_SLICE` | `src/cupella/mobility.py` | 50 / 3 / 3.0 / 10.0 / 3.0 | `INFRA/GUARD` / `HARMLESS_FLAT` | Minimum 50 confident anchors for 3-fold OOF mobility regression; `3.0`-SD window/slice width and `10.0`-SD far clamp match Gaussian/Cauchy peak support. |
+| `_MAX_GAPS = 50`, `climb = 2.0`, `kPieces = 1024` | `src/cupella/tims.py`, `src/cupella/_core/tims_reader.hpp` | 50 / 2.0 / 1024 | `INFRA/TILE` | Bounded calibration-gap sample, `2*sigma` centroid mode-climbing reach, and 1,024-piece streaming batch size. |
+| Giant-component fallback & fold guards (`0.85`, `32`, `16`) | `src/cupella/prior.py` | 0.85 / 32 / 16 | `INFRA/GUARD` | Round-robin fallback when one connected component exceeds 85% of peptides; minimum 32 peptides for `MatchOdds` and 16 training rows per fold. |

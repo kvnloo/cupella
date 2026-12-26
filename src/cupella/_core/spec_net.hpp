@@ -3,8 +3,10 @@
 // for run-specific MS2 fragment-intensity residual learning on top of additive + boosted-tree logits.
 //
 // Strictly out-of-fold by peptide family (identical fold for target and all paired decoys), 0-initialized
-// output head (Epoch 0 == exact tree baseline), early-stopped on held-out peptide families, and reduced
-// across 16 fixed deterministic chunks so 1 thread and N threads produce bit-identical IEEE-754 weights.
+// output head (Epoch 0 == exact tree baseline), trained over one cycle of the step size with the pass that is best on
+// held-out peptide families kept, and reduced across 16 fixed deterministic chunks so 1 thread and N threads produce
+// bit-identical IEEE-754 weights.
+#include "one_cycle.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -38,7 +40,7 @@ constexpr int kBondGlobal = 8;      // bond/peptide scalar physics features
 constexpr int kBondIn = 4 * kDim + kBondGlobal;   // [h_{b-1}, h_b, mean(h_{0..b-1}), mean(h_{b..L-1}), g_b] = 136
 constexpr int kBondHid = 64;
 constexpr int kSlots = 8;           // (loss in 0..1) * 4 + (frag_z - 1) * 2 + (type in 0..1: b=0, y=1)
-constexpr int kBatch = 192;
+constexpr int kBatch = 64;
 constexpr int kChunks = 16;
 
 inline int ion_slot(int type, int frag_charge, int loss) noexcept {
@@ -558,7 +560,7 @@ inline std::pair<double, double> eval_dataset(
 }
 
 inline SpecConvModel fit_spec_conv(
-    const SpecDataset& train, const SpecDataset& val, int n_threads, int max_epochs = 24
+    const SpecDataset& train, const SpecDataset& val, int n_threads, int epochs = 8
 ) {
     constexpr Layout kLay{};
     SpecConvModel m;
@@ -616,7 +618,7 @@ inline SpecConvModel fit_spec_conv(
     std::vector<float> best_params = m.params;
     double best_loss = base_loss;
     double best_ang = base_ang;
-    int best_epoch = 0, bad_epochs = 0;
+    int best_epoch = 0;
 
     std::vector<float> adam_m(static_cast<size_t>(kLay.total), 0.0f);
     std::vector<float> adam_v(static_cast<size_t>(kLay.total), 0.0f);
@@ -633,7 +635,9 @@ inline SpecConvModel fit_spec_conv(
     [[maybe_unused]] const int nt = std::max(1, std::min(n_threads, kChunks));
     int step_t = 0;
 
-    for (int ep = 1; ep <= max_epochs; ++ep) {
+    const double all_steps = static_cast<double>(epochs) * static_cast<double>((tr_ord.size() + static_cast<size_t>(kBatch) - 1) / static_cast<size_t>(kBatch));
+
+    for (int ep = 1; ep <= epochs; ++ep) {
         std::vector<std::pair<uint64_t, size_t>> keyed(tr_ord.size());
         const uint64_t ep_salt = mix64(0x5EC0C047ULL ^ static_cast<uint64_t>(ep));
         for (size_t i = 0; i < tr_ord.size(); ++i)
@@ -641,13 +645,13 @@ inline SpecConvModel fit_spec_conv(
         std::sort(keyed.begin(), keyed.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
         for (size_t i = 0; i < keyed.size(); ++i) shuf[i] = keyed[i].second;
 
-        const double cos_f = 0.5 * (1.0 + std::cos(3.14159265358979323846 * static_cast<double>(ep - 1) / static_cast<double>(max_epochs)));
-        const float lr = static_cast<float>(1.6e-3 * (0.12 + 0.88 * cos_f));
+        constexpr double top = 6.4e-3;
         constexpr float wd = 1e-4f, b1 = 0.9f, b2 = 0.999f;
 
         for (size_t b0 = 0; b0 < shuf.size(); b0 += kBatch) {
             const size_t b_end = std::min(shuf.size(), b0 + static_cast<size_t>(kBatch));
             const size_t b_len = b_end - b0;
+            const float lr = static_cast<float>(one_cycle(top, step_t, all_steps));
             ++step_t;
             const float bc1 = 1.0f - std::pow(b1, static_cast<float>(step_t));
             const float bc2 = 1.0f - std::pow(b2, static_cast<float>(step_t));
@@ -699,14 +703,11 @@ inline SpecConvModel fit_spec_conv(
         }
 
         auto [vl, va] = eval_dataset(m, val, true, n_threads);
-        if (std::isfinite(vl) && vl + 1e-5 < best_loss) {
+        if (std::isfinite(vl) && vl < best_loss) {
             best_loss = vl;
             best_ang = va;
             best_params = m.params;
             best_epoch = ep;
-            bad_epochs = 0;
-        } else if (++bad_epochs >= 4) {
-            break;
         }
     }
 

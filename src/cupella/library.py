@@ -112,6 +112,8 @@ class SpectralLibrary:
     displaced: np.ndarray | None = None  # (n_prec,) bool: decoy that keeps the peptide of its target and displaces the modification or the precursor
     frag_own: np.ndarray | None = None  # (n_frag,) bool: the unmodified peptide does not have this fragment
     forms: tuple[np.ndarray, np.ndarray] | None = None  # number and traits of the peptide form of every entry (own_library.form_keys)
+    mobility: np.ndarray | None = None  # (n_prec,) float64: ion mobility 1/K0; NaN if not known. For a pair, that of its target counts
+    mobility_sigma: float | None = None  # how far mobilities in the run at hand are from these, if that is known
 
 
 
@@ -169,7 +171,10 @@ def _read_tsv_columns(path: Path, usecols: list[str]) -> tuple[dict[str, np.ndar
             out[c] = arr
         return out, tbl.num_rows
     except ImportError:
-        df = pd.read_csv(path, sep="\t", usecols=unique_cols, low_memory=False)
+        _pd_kw: dict[str, Any] = {"sep": "\t", "usecols": unique_cols, "low_memory": False}
+        if int(pd.__version__.split(".", 1)[0]) < 3:
+            _pd_kw["float_precision"] = "round_trip"
+        df = pd.read_csv(path, **_pd_kw)
         return {c: df[c].to_numpy() for c in unique_cols}, len(df)
 
 
@@ -180,7 +185,7 @@ def load_tsv_library(
     n_threads: int = 0,
     decoy_seed: int = 0,
 ) -> SpectralLibrary:
-    """Fast deterministic loader for DIA-NN / OpenSWATH / AlphaDIA TSV spectral libraries."""
+    """Fast deterministic single-pass loader for DIA-NN / OpenSWATH / AlphaDIA TSV spectral libraries."""
     from . import _cupella_ext as ext
 
     p = Path(path)
@@ -207,6 +212,7 @@ def load_tsv_library(
             frag_mz=fast["frag_mz"],
             frag_int=fast["frag_int"],
             stratum=_pair_mod_strata_from_mod_seq(fast["mod_seq"], fast["pair_id"], fast["decoy_rank"]),
+            mobility=fast.get("mobility"),
         )
     header_cols = pd.read_csv(p, sep="\t", nrows=0).columns.tolist()
     col_map = {c.lower(): c for c in header_cols}
@@ -229,9 +235,10 @@ def load_tsv_library(
     c_ftype = next((col_map[o] for o in ("fragmenttype", "fragmentiontype", "fragment_type") if o in col_map), None)
     c_fnum = next((col_map[o] for o in ("fragmentseriesnumber", "fragmentnumber", "fragment_number") if o in col_map), None)
     c_fz = next((col_map[o] for o in ("fragmentcharge", "fragment_charge") if o in col_map), None)
+    c_mob = next((col_map[o] for o in ("precursorionmobility", "ionmobility", "ion_mobility", "mobility", "precursor_mobility") if o in col_map), None)
 
     need_cols = [c_pmz, c_fmz, c_fint, c_z, c_mseq]
-    for opt_c in (c_strip, c_irt, c_prot, c_decoy, c_ftype, c_fnum, c_fz):
+    for opt_c in (c_strip, c_irt, c_prot, c_decoy, c_ftype, c_fnum, c_fz, c_mob):
         if opt_c is not None:
             need_cols.append(opt_c)
 
@@ -271,6 +278,16 @@ def load_tsv_library(
                 return SpectralLibrary(0, n_decoys_per_target, np.array([]), np.array([], np.int32), np.array([]),
                                        np.array([], np.int32), np.array([], np.int32), [], [], [],
                                        np.array([0], np.int64), np.array([]), np.array([], np.float32))
+
+    if c_ftype is not None and c_fnum is not None:
+        # Fragments of a single residue: every peptide that ends alike shows them, but no decoy.
+        single = pd.Series(cols[c_ftype]).astype(str).str[:1].str.lower().isin(["b", "y"]).to_numpy() & (pd.to_numeric(pd.Series(cols[c_fnum]), errors="coerce") == 1).to_numpy()
+        cols = {k: v[~single] for k, v in cols.items()} if single.any() else cols
+        n_rows -= int(single.sum())
+        if n_rows == 0:
+            return SpectralLibrary(0, n_decoys_per_target, np.array([]), np.array([], np.int32), np.array([]),
+                                   np.array([], np.int32), np.array([], np.int32), [], [], [],
+                                   np.array([0], np.int64), np.array([]), np.array([], np.float32))
 
     mseq_raw = cols[c_mseq]
     if mseq_raw.dtype.kind not in ("O", "U", "S"):
@@ -386,6 +403,10 @@ def load_tsv_library(
     tgt_pmz = np.asarray(cols[c_pmz][starts], dtype=np.float64)
     tgt_z = z_raw[starts].astype(np.int32, copy=False)
     tgt_irt = np.asarray(cols[c_irt][starts], dtype=np.float64) if c_irt is not None else np.zeros(n_tgt, dtype=np.float64)
+    tgt_mob = None
+    if c_mob is not None:
+        raw_m = pd.to_numeric(pd.Series(cols[c_mob][starts]), errors="coerce").to_numpy(dtype=np.float64)
+        tgt_mob = np.where(raw_m > 0.0, raw_m, np.nan)
     tgt_prot = [str(v) for v in cols[c_prot][starts].tolist()] if c_prot is not None else ["UNKNOWN"] * n_tgt
 
     fmz = fmz_raw if keep_idx is None else np.ascontiguousarray(fmz_raw[keep_idx], dtype=np.float64)
@@ -440,6 +461,7 @@ def load_tsv_library(
         frag_mz=out["frag_mz"],
         frag_int=out["frag_int"],
         stratum=_pair_mod_strata_from_mod_seq(mseq_l, out["pair_id"], out["decoy_rank"]),
+        mobility=(tgt_mob[out["orig_tgt_idx"]] if tgt_mob is not None else None),
     )
 
 
@@ -544,8 +566,8 @@ def write_tsv_library(lib: SpectralLibrary, path: str | Path) -> Path:
     header = (
         "PrecursorMz\tPrecursorCharge\tNormalizedRetentionTime\t"
         "ModifiedPeptideSequence\tStrippedPeptide\tProteinId\t"
-        "ProductMz\tLibraryIntensity\tFragmentType\tFragmentSeriesNumber\tFragmentCharge\n"
-    )
+        "ProductMz\tLibraryIntensity\tFragmentType\tFragmentSeriesNumber\tFragmentCharge"
+    ) + ("\n" if lib.mobility is None else "\tPrecursorIonMobility\n")
     fd, tmp_name = tempfile.mkstemp(prefix=f".{out.name}.", suffix=".tmp", dir=str(out.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
@@ -573,6 +595,7 @@ def write_tsv_library(lib: SpectralLibrary, path: str | Path) -> Path:
                 s_mseq = str(mseq[ti]).replace("\t", " ").replace("\n", " ")
                 s_pseq = str(pseq[ti]).replace("\t", " ").replace("\n", " ")
                 s_prot = str(prots[ti]).replace("\t", " ").replace("\n", " ")
+                end = "\n" if lib.mobility is None else f"\t{lib.mobility[ti]:.5f}\n" if lib.mobility[ti] > 0.0 else "\t\n"
                 for k in range(lo, hi):
                     if fcodes is not None and int(fcodes[k]) > 0:
                         cv = int(fcodes[k])
@@ -583,7 +606,7 @@ def write_tsv_library(lib: SpectralLibrary, path: str | Path) -> Path:
                         ft, fn, fz = _infer_by_annotation(s_pseq, s_mseq, float(fmz[k]))
                     buf.append(
                         f"{s_pmz}\t{s_z}\t{s_irt}\t{s_mseq}\t{s_pseq}\t{s_prot}\t"
-                        f"{float(fmz[k]):.9f}\t{float(fint[k]):.7g}\t{ft}\t{fn}\t{fz}\n"
+                        f"{float(fmz[k]):.9f}\t{float(fint[k]):.7g}\t{ft}\t{fn}\t{fz}{end}"
                     )
                 if len(buf) >= 16384:
                     f.write("".join(buf))

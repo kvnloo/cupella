@@ -94,41 +94,63 @@ def _fit_l2_logistic(X: np.ndarray, y: np.ndarray, lam: float, w_init: np.ndarra
     reg = lam * inv_n
 
     if d <= 128 and n > 0:
-        z = X @ theta[:d] + theta[d]
-        cur_loss = float(np.mean(np.logaddexp(0.0, z) - y * z)) + 0.5 * reg * float(np.dot(theta[:d], theta[:d]))
+        from . import _cupella_ext as _ext_det
+        Xc = np.ascontiguousarray(X, dtype=np.float64)
+        XTc = np.ascontiguousarray(Xc.T, dtype=np.float64)
+        z = np.asarray(_ext_det.det_matvec_f64(Xc, np.ascontiguousarray(theta[:d], dtype=np.float64), float(theta[d]), 1), dtype=np.float64)
+        cur_loss = float(np.mean(np.logaddexp(0.0, z) - y * z)) + 0.5 * reg * float(np.sum(theta[:d] * theta[:d]))
         diag_d = np.arange(d)
         for _ in range(25):
             p = expit(z)
-            diff = (p - y) * inv_n
+            diff = np.ascontiguousarray((p - y) * inv_n, dtype=np.float64)
             g = np.empty(d + 1, dtype=np.float64)
-            g[:d] = X.T @ diff + reg * theta[:d]
+            g[:d] = np.asarray(_ext_det.det_matvec_f64(XTc, diff, 0.0, 1), dtype=np.float64) + reg * theta[:d]
             g[d] = float(np.sum(diff))
             if float(np.max(np.abs(g))) < 1e-9:
                 return theta[:d], float(theta[d]), True
-            wt = np.maximum(p * (1.0 - p), 1e-12) * inv_n
-            Xw = X * np.sqrt(wt)[:, None]
+            wt = np.ascontiguousarray(np.maximum(p * (1.0 - p), 1e-12) * inv_n, dtype=np.float64)
             H = np.empty((d + 1, d + 1), dtype=np.float64)
-            H[:d, :d] = Xw.T @ Xw
+            for _col in range(d):
+                _wc = np.ascontiguousarray(Xc[:, _col] * wt, dtype=np.float64)
+                H[:, _col][:d] = np.asarray(_ext_det.det_matvec_f64(XTc, _wc, 0.0, 1), dtype=np.float64)
             H[diag_d, diag_d] += reg + 1e-12
-            hb = X.T @ wt
+            hb = np.asarray(_ext_det.det_matvec_f64(XTc, wt, 0.0, 1), dtype=np.float64)
             H[:d, d] = hb
             H[d, :d] = hb
             H[d, d] = float(np.sum(wt)) + 1e-12
-            try:
-                step = np.linalg.solve(H, g)
-            except np.linalg.LinAlgError:
+            # Deterministic BLAS/LAPACK-free Cholesky solve for small SPD Hessian (d+1 <= 129)
+            m_h = d + 1
+            L = np.zeros((m_h, m_h), dtype=np.float64)
+            spd_ok = True
+            for ii in range(m_h):
+                s_diag = float(H[ii, ii]) - float(np.sum(L[ii, :ii] * L[ii, :ii]))
+                if not np.isfinite(s_diag) or s_diag <= 1e-18:
+                    spd_ok = False
+                    break
+                lii = float(np.sqrt(s_diag))
+                L[ii, ii] = lii
+                if ii + 1 < m_h:
+                    for jj in range(ii + 1, m_h):
+                        L[jj, ii] = (float(H[jj, ii]) - float(np.sum(L[jj, :ii] * L[ii, :ii]))) / lii
+            if not spd_ok:
                 break
+            y_ch = np.empty(m_h, dtype=np.float64)
+            for ii in range(m_h):
+                y_ch[ii] = (float(g[ii]) - float(np.sum(L[ii, :ii] * y_ch[:ii]))) / float(L[ii, ii])
+            step = np.empty(m_h, dtype=np.float64)
+            for ii in range(m_h - 1, -1, -1):
+                step[ii] = (float(y_ch[ii]) - float(np.sum(L[ii + 1 :, ii] * step[ii + 1 :]))) / float(L[ii, ii])
             if float(np.max(np.abs(step))) < 1e-11:
                 return theta[:d], float(theta[d]), True
-            slope = float(np.dot(g, step))
+            slope = float(np.sum(g * step))
             if not np.isfinite(slope) or slope <= 0.0:
                 break
             alpha = 1.0
             accepted = False
             for _ls in range(20):
                 cand = theta - alpha * step
-                cz = X @ cand[:d] + cand[d]
-                cl = float(np.mean(np.logaddexp(0.0, cz) - y * cz)) + 0.5 * reg * float(np.dot(cand[:d], cand[:d]))
+                cz = np.asarray(_ext_det.det_matvec_f64(Xc, np.ascontiguousarray(cand[:d], dtype=np.float64), float(cand[d]), 1), dtype=np.float64)
+                cl = float(np.mean(np.logaddexp(0.0, cz) - y * cz)) + 0.5 * reg * float(np.sum(cand[:d] * cand[:d]))
                 if cl <= cur_loss - 1e-4 * alpha * slope:
                     theta, cur_loss, z = cand, cl, cz
                     accepted = True
@@ -222,6 +244,7 @@ def group_cv_rescore(
     out_scores = np.zeros(n, dtype=np.float64)
     lam_grid = (1.0, 10.0, 50.0, 200.0, 1000.0, 5000.0)
     all_conv = True
+    from . import _cupella_ext as _ext_mv
     ext_irls = None
     X_f32_all: np.ndarray | None = None
     if n >= 2000 and d <= 128:
@@ -317,7 +340,7 @@ def group_cv_rescore(
                         mu, inv_sd_full, th_v, int(max(1, n_threads)),
                     ), dtype=np.float64)
                 else:
-                    zv = np.clip((X[fit_idx[im_v]][:, active] - mu[active]) / sd[active], -10.0, 10.0) @ wi + bi
+                    zv = np.asarray(_ext_mv.det_matvec_f64(np.ascontiguousarray(np.clip((X[fit_idx[im_v]][:, active] - mu[active]) / sd[active], -10.0, 10.0), dtype=np.float64), np.ascontiguousarray(wi, dtype=np.float64), float(bi), int(max(1, n_threads))), dtype=np.float64)
                 yv = y_fit[im_v]
                 pos_ll = np.mean(np.logaddexp(0.0, -zv[yv > 0.5]))
                 neg_ll = np.mean(np.logaddexp(0.0, zv[yv <= 0.5]))
@@ -353,7 +376,7 @@ def group_cv_rescore(
                     ), dtype=np.float64)
                 else:
                     Zv_i = np.clip((X[tr_idx[im_v]][:, active] - mu[active]) / sd[active], -10.0, 10.0)
-                    tr_ref_sc[im_v] = Zv_i @ wi + bi
+                    tr_ref_sc[im_v] = np.asarray(_ext_mv.det_matvec_f64(np.ascontiguousarray(Zv_i, dtype=np.float64), np.ascontiguousarray(wi, dtype=np.float64), float(bi), int(max(1, n_threads))), dtype=np.float64)
             if not ok_inner:
                 break
             q_ref, win_ref = multi_knockoff_qvalues(tr_ref_sc, is_target[tr_idx], group_ids[tr_idx], n_decoys_per_target)
@@ -376,8 +399,8 @@ def group_cv_rescore(
             raw_val = np.asarray(ext_irls.det_matvec_f64(np.ascontiguousarray(Z_val, dtype=np.float64), wc, float(b), int(max(1, n_threads))), dtype=np.float64)
             raw_tr_d = np.asarray(ext_irls.det_matvec_f64(np.ascontiguousarray(Z_tr_neg, dtype=np.float64), wc, float(b), int(max(1, n_threads))), dtype=np.float64)
         else:
-            raw_val = Z_val @ w + b
-            raw_tr_d = Z_tr_neg @ w + b
+            raw_val = np.asarray(_ext_mv.det_matvec_f64(np.ascontiguousarray(Z_val, dtype=np.float64), np.ascontiguousarray(w, dtype=np.float64), float(b), int(max(1, n_threads))), dtype=np.float64)
+            raw_tr_d = np.asarray(_ext_mv.det_matvec_f64(np.ascontiguousarray(Z_tr_neg, dtype=np.float64), np.ascontiguousarray(w, dtype=np.float64), float(b), int(max(1, n_threads))), dtype=np.float64)
         d_med = float(np.median(raw_tr_d))
         d_mad = max(1e-3, 1.4826 * float(np.median(np.abs(raw_tr_d - d_med))))
         out_scores[val_m] = (raw_val - d_med) / d_mad

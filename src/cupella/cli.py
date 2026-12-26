@@ -38,7 +38,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     sp = sub.add_parser("search", help="Run DDA or DIA search, PTM localization, and MaxLFQ quantification")
-    sp.add_argument("spectra", nargs="+", help="Input .mzML or .mgf file(s)")
+    sp.add_argument("spectra", nargs="+", help="Input .mzML or .mgf file(s), or timsTOF .d folder(s)")
     sp.add_argument("--fasta", default=None, help="Protein database .fasta")
     sp.add_argument("--library", default=None, help="Optional spectral library .tsv")
     sp.add_argument("--mod", action="append", default=None, help="Biological modification (e.g. Oxidation@M, Phospho@STY, Acetyl@N-term, TMT10)")
@@ -48,6 +48,7 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--fdr", type=float, default=0.01, help="Nominal FDR target (default: 0.01)")
     sp.add_argument("--flr", type=float, default=0.01, help="Nominal PTM FLR threshold; sets passes_flr in ptm_sites.tsv (default: 0.01)")
     sp.add_argument("--threads", type=int, default=None, help="CPU thread count")
+    sp.add_argument("--decoy-seed", type=int, default=0, help="Deterministic integer seed for paired decoy generation (default: 0)")
     sp.add_argument("--out", required=True, help="Output directory")
     sp.add_argument("--h5ad", action="store_true", help="Also write protein_matrix.h5ad AnnData")
     sp.add_argument("--save-library", default=None, help="Export the self-trained (or loaded) DIA spectral library to a reusable TSV file")
@@ -67,6 +68,7 @@ def main(argv: list[str] | None = None) -> int:
                 flr=args.flr,
                 threads=args.threads,
                 label_impurities=args.label_impurities,
+                decoy_seed=args.decoy_seed,
             )
             out_dir = Path(args.out)
             res.write(out_dir, write_h5ad=args.h5ad, write_all=args.all_rows)

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 from itertools import combinations
-from typing import Sequence
+from typing import Any, Sequence
 
 import numpy as np
 
@@ -196,3 +196,100 @@ def ref_laplace_bayes_pg(bfs: Sequence[float], k_razor: int) -> float:
         lls.append(acc)
     mx = max(lls)
     return mx + math.log(sum(math.exp(v - mx) for v in lls))
+
+
+def ref_protein_prior(
+    proteins_of: Sequence[Sequence[int]], factor: Sequence[float], searched: Sequence[int], n_searched: int,
+) -> tuple[list[float], list[float], list[float]]:
+    """Prior log odds of every peptide from the other peptides of its proteins, the rates of the grid and their law.
+
+    A peptide is there if any of its proteins yields it, a protein with rate r yielding each of its peptides with chance r.
+    Peptide i says about protein g only what its other proteins leave unexplained: at rate r its evidence is
+    n + (1 - n) * factor[i] with n = (1 - r) * (1 - chance that another protein yields i)."""
+    limit = 40.0
+    reach = math.log(max(2, n_searched))
+    size = math.ceil(4.0 * reach) + 1
+    etas = [-reach + 2.0 * reach * k / (size - 1) for k in range(size)]
+    rate = [1.0 / (1.0 + math.exp(-e)) for e in etas]
+    absent_prob = [1.0 / (1.0 + math.exp(e)) for e in etas]
+    absent_log = [(-e - math.log1p(math.exp(-e))) if e > 0.0 else -math.log1p(math.exp(e)) for e in etas]
+    law = [1.0 / size] * size
+
+    # Deduplicate per-peptide protein lists first, then merge proteins only when all searched peptides are listed.
+    clean = [sorted(set(proteins)) for proteins in proteins_of]
+    listed: dict[int, list[int]] = {}
+    for i, proteins in enumerate(clean):
+        for g in proteins:
+            listed.setdefault(g, []).append(i)
+    first: dict[tuple[Any, ...], int] = {}
+    same: dict[int, int] = {}
+    for g in sorted(listed):
+        if len(listed[g]) == searched[g]:
+            same[g] = first.setdefault((searched[g], *listed[g]), g)
+        else:
+            same[g] = g
+    clean = [sorted({same[g] for g in proteins}) for proteins in clean]
+    members: dict[int, list[int]] = {g: [] for g in range(len(searched)) if same.get(g, g) == g}
+    for i, proteins in enumerate(clean):
+        for g in proteins:
+            if factor[i] > 0.0:
+                members[g].append(i)
+    known = [g for g in members if members[g] or searched[g] > 0]
+    other = {(i, g): 0.0 for g in members for i in members[g]}
+
+    def term(i: int, g: int, k: int) -> float:
+        n = absent_prob[k] * (1.0 - other[i, g])
+        return n + (1.0 - n) * factor[i]
+
+    def likelihood(g: int, leave: int | None = None) -> list[float]:
+        """Of all that is known about protein g at every rate, without peptide `leave` (-1: without one of the unseen)."""
+        unseen = max(0, searched[g] - len(members[g])) - (1 if leave == -1 and searched[g] > len(members[g]) else 0)
+        logs = [unseen * absent_log[k] + sum(math.log(max(1e-300, term(i, g, k))) for i in members[g] if i != leave) for k in range(size)]
+        top = max(logs)
+        return [math.exp(v - top) for v in logs]
+
+    def expected(g: int, leave: int) -> float:
+        w = [a * b for a, b in zip(law, likelihood(g, leave))]
+        yes = sum(a * r for a, r in zip(w, rate))
+        no = sum(a * q for a, q in zip(w, absent_prob))
+        return yes / max(1e-300, yes + no)
+
+    for sweep in range(1, 101):
+        like = [likelihood(g) for g in known]
+        law = [1.0 / size] * size
+        if not like:
+            break
+        for _ in range(1000):
+            sums = [0.0] * size
+            for row in like:
+                total = max(1e-300, sum(a * b for a, b in zip(row, law)))
+                for k in range(size):
+                    sums[k] += row[k] / total
+            new = [a * s / len(like) for a, s in zip(law, sums)]
+            moved = sum(abs(a - b) for a, b in zip(new, law))
+            law = new
+            if moved < 1e-3:
+                break
+        rates = {(i, g): expected(g, i) for i, g in other if len(clean[i]) > 1}
+        chance = {}
+        for i, g in rates:
+            ln = sum(math.log1p(-min(1.0 - 1e-15, max(0.0, rates[i, h]))) for h in clean[i] if h != g)
+            chance[i, g] = -math.expm1(ln)
+        update = {k: v if sweep == 1 else 0.5 * (other[k] + v) for k, v in chance.items()}
+        if sum(abs(v - other[k]) for k, v in update.items()) <= 1e-3 * len(update):
+            break
+        other.update(update)
+    out = []
+    anywhere = sum(a * r for a, r in zip(law, rate)) / max(1e-300, sum(a * (r + q) for a, r, q in zip(law, rate, absent_prob)))
+    for i, proteins in enumerate(clean):
+        if len(proteins) == 0:
+            ln = math.log1p(-min(1.0 - 1e-15, max(0.0, anywhere)))
+        else:
+            ln = sum(
+                math.log1p(-min(1.0 - 1e-15, max(0.0, rates[i, g] if (i, g) in rates else expected(g, i if factor[i] > 0.0 else -1))))
+                for g in proteins
+            )
+        there = -math.expm1(ln)
+        lo = math.log(max(1e-300, there)) - ln
+        out.append(max(-limit, min(limit, lo)))
+    return out, rate, law

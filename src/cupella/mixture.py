@@ -62,6 +62,8 @@ def evidence_matrix(psms: pd.DataFrame) -> np.ndarray:
             (charge == 3).astype(np.float64),
         ]),
     ]
+    if "mobility_z" in psms:
+        parts.append(np.log1p(psms[["mobility_z"]].fillna(1.0).to_numpy(dtype=np.float64)))      # a run may not measure it
     if "co_isolated" in psms:
         # Arcsine square root: the variance-stabilising scale of a proportion.
         further = psms["co_isolated"].to_numpy(dtype=np.float64)

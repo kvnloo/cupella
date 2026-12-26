@@ -35,6 +35,10 @@ struct SpectraRun {
     std::vector<int32_t> precursor_charge;
     std::vector<int32_t> parent_spec_idx; // -1 if none; parent MS2 index for MS3 scans
     std::vector<float> faims_cv;          // ion mobility (FAIMS) voltage; empty if the run states none, NaN for a scan without
+    std::vector<float> mobility;          // 1/K0 of every peak in V s / cm^2; empty if the instrument does not measure it
+    double mobility_peak = 0.0;           // standard deviation of the mobility peak of one ion species
+    std::vector<float> mobility_lo;       // range of mobilities that a spectrum covers; empty if not measured
+    std::vector<float> mobility_hi;
 };
 
 // Survey scans by time, one list for every ion mobility voltage: at another voltage a scan shows other ions.
@@ -160,6 +164,10 @@ inline void canonicalize_run_order(SpectraRun& run) {
     out.precursor_charge.resize(static_cast<size_t>(n));
     out.parent_spec_idx.assign(static_cast<size_t>(n), -1);
     out.faims_cv.resize(run.faims_cv.size());
+    out.mobility.resize(run.mobility.size());
+    out.mobility_peak = run.mobility_peak;
+    out.mobility_lo.resize(run.mobility_lo.size());
+    out.mobility_hi.resize(run.mobility_hi.size());
     std::vector<int32_t> inv_perm(static_cast<size_t>(n), -1);
     for (int64_t oi = 0; oi < n; ++oi) inv_perm[static_cast<size_t>(perm[static_cast<size_t>(oi)])] = static_cast<int32_t>(oi);
     const bool has_par = (run.parent_spec_idx.size() == static_cast<size_t>(n));
@@ -173,6 +181,7 @@ inline void canonicalize_run_order(SpectraRun& run) {
         if (len > 0) {
             std::memcpy(out.mz.data() + pos, run.mz.data() + lo, static_cast<size_t>(len) * sizeof(double));
             std::memcpy(out.intensity.data() + pos, run.intensity.data() + lo, static_cast<size_t>(len) * sizeof(float));
+            if (!run.mobility.empty()) std::memcpy(out.mobility.data() + pos, run.mobility.data() + lo, static_cast<size_t>(len) * sizeof(float));
         }
         pos += len;
         out.scan_num[uo] = run.scan_num[ui];
@@ -184,6 +193,7 @@ inline void canonicalize_run_order(SpectraRun& run) {
         out.iso_upper[uo] = run.iso_upper[ui];
         out.precursor_charge[uo] = run.precursor_charge[ui];
         if (!run.faims_cv.empty()) out.faims_cv[uo] = run.faims_cv[ui];
+        if (!run.mobility_lo.empty()) { out.mobility_lo[uo] = run.mobility_lo[ui]; out.mobility_hi[uo] = run.mobility_hi[ui]; }
         if (has_par) {
             int32_t op = run.parent_spec_idx[ui];
             out.parent_spec_idx[uo] = (op >= 0 && op < n) ? inv_perm[static_cast<size_t>(op)] : -1;

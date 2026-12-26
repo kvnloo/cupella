@@ -308,10 +308,10 @@ def fit_monotone_rt(
     res = isotonic_regression(uy, weights=uw, increasing=True)
     y_hat = np.interp(x, ux, res.x)
     resid = y - y_hat
-    sig = robust_mad(resid, floor=0.1)
+    span = max(1e-6, rt_max - rt_min)
+    sig = robust_mad(resid, floor=1e-3 * span)
 
     # Check Spearman-like monotone correlation (must be genuinely informative)
-    span = max(1e-6, rt_max - rt_min)
     if sig >= 0.45 * span:
         return MonotoneRTModel(ux, res.x, sig, rt_min, rt_max, False)
     return MonotoneRTModel(ux, res.x, sig, rt_min, rt_max, True)
@@ -336,7 +336,7 @@ def _fit_ridge_gcv(Z: np.ndarray, y: np.ndarray, weights: np.ndarray | None = No
 # five parts, and global terms.
 _TREE_FEATURES = np.r_[0:20, 200:205, 241:257]
 _RT_BLOCK = 65_536              # rows per call of the trees; limits memory
-_RT_CONV_MAX_EPOCHS = 16        # upper bound for early-stopped 1D sequence conv net
+_RT_CONV_EPOCHS = 16            # passes over the data of the 1D sequence conv net
 
 
 def _optimal_l1_blend(y: np.ndarray, p_tree: np.ndarray, p_conv: np.ndarray) -> float:
@@ -422,6 +422,7 @@ class OofRtModel:
     centre: float
     sigma: float
     valid: bool
+    mobility: OofRtModel | None = None          # the same for the ion mobility (1000 / K0), in runs that measure it
 
     def predict(
         self, seq_features: np.ndarray | None, ends: np.ndarray | None, seq_inv: np.ndarray, irts: np.ndarray, n_ox_m: np.ndarray, n_phospho: np.ndarray,
@@ -489,7 +490,7 @@ def fit_rt_model(
         centre = float(np.median(time))
         # Ridge, once more with the weight of large errors cut (Huber)
         error = time - centre - _det_matvec(z, _fit_ridge_gcv(z, time - centre, n_threads=n_threads), 0.0, n_threads)
-        delta = 2.5 * robust_mad(error, floor=0.25)
+        delta = 2.5 * robust_mad(error, floor=1e-3 * span)
         weight = np.where(np.abs(error) <= delta, 1.0, delta / np.maximum(1e-9, np.abs(error)))
         w = np.zeros(x.shape[1], dtype=np.float64)
         w[active] = _fit_ridge_gcv(z, time - centre, weights=weight, n_threads=n_threads) / sd[active]
@@ -503,7 +504,7 @@ def fit_rt_model(
         row_seqs = [sequences[i] for i in inverse[rows].tolist()]
         mod_p = np.full((rows.size, 2), -1, dtype=np.int16)
         mod_t = np.zeros((rows.size, 2), dtype=np.uint8)
-        conv = ext.fit_rt_conv(row_seqs, cols_tr, time, start, held_tr, mod_p, mod_t, _RT_CONV_MAX_EPOCHS, n_threads)
+        conv = ext.fit_rt_conv(row_seqs, cols_tr, time, start, held_tr, mod_p, mod_t, _RT_CONV_EPOCHS, n_threads)
         if conv.valid:
             va = np.flatnonzero(held_tr != 0)
             pt_va = part.trees.predict(cols_tr[va], start[va], n_threads) if part.trees.n_trees > 0 else start[va]
@@ -514,6 +515,6 @@ def fit_rt_model(
                 part.conv_alpha = alpha
         model.parts[f] = part
     predicted = model.predict(features, ends, inverse, irts, n_ox_m, n_phospho, charge, folds, n_threads, sequences=sequences)
-    model.sigma = robust_mad(rts[used] - predicted[used], floor=0.1)
+    model.sigma = robust_mad(rts[used] - predicted[used], floor=1e-3 * span)
     model.valid = bool(model.sigma < 0.45 * span)
     return predicted, model

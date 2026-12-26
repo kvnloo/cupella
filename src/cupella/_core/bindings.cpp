@@ -3,6 +3,7 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include "mzml_reader.hpp"
+#include "tims_reader.hpp"
 #include "chemistry.hpp"
 #include "analytical_library.hpp"
 #include "dda_core.hpp"
@@ -13,6 +14,7 @@
 #include "spectrum_model.hpp"
 #include "site_model.hpp"
 #include "text_core.hpp"
+#include "prior_core.hpp"
 #include "protein_core.hpp"
 #include "unmix.hpp"
 #include "isobaric.hpp"
@@ -22,6 +24,7 @@
 #include "lib_core.hpp"
 #include <cstring>
 #include <cctype>
+#include <deque>
 #include <charconv>
 #include <cerrno>
 #include <cstdlib>
@@ -478,6 +481,8 @@ static py::dict packed_chunks_to_dict(std::vector<PackedDiaHits>& chunks, int n_
     py::array_t<float> frag_med_ppm(sn), frag_mad_ppm(sn), ms1_ppm(sn), ms1_area(sn), xic_area(sn);
     py::array_t<float> frag_areas({sn, py::ssize_t(12)});
     py::array_t<float> X_base({sn, kDiaPackedNFeat});
+    std::vector<float> mobility;
+    for (const PackedDiaHits& c : chunks) mobility.insert(mobility.end(), c.mobility.begin(), c.mobility.end());
 
     if (tot > 0) {
         int32_t* p_pi = prec_idx.mutable_data();
@@ -533,6 +538,12 @@ static py::dict packed_chunks_to_dict(std::vector<PackedDiaHits>& chunks, int n_
     d["ms1_ppm"] = ms1_ppm; d["ms1_area"] = ms1_area; d["xic_area"] = xic_area;
     d["frag_areas"] = frag_areas;
     d["X_base"] = X_base;
+    if (!mobility.empty()) {
+        d["mobility"] = vec_to_np(mobility).attr("reshape")(sn, 3);
+        std::vector<int32_t> strip;
+        for (size_t i = 0; i < ns; ++i) strip.insert(strip.end(), off[i + 1] - off[i], static_cast<int32_t>(i));
+        d["strip"] = vec_to_np(strip);
+    }
     return d;
 }
 
@@ -620,11 +631,12 @@ struct ParsedRun {
     std::string_view prot;
     double pmz = 0.0;
     double irt = 0.0;
+    double mob = std::numeric_limits<double>::quiet_NaN();
     int32_t z = 0;
     bool has_strip = false;
     bool has_prot = false;
-    uint32_t frag_start = 0;
-    uint32_t frag_count = 0;
+    size_t frag_start = 0;
+    size_t frag_count = 0;
     uint16_t chunk_id = 0;
     bool sorted = true;
 };
@@ -633,8 +645,11 @@ struct MmapGuard {
     const char* ptr = nullptr;
     size_t len = 0;
     int fd = -1;
+    void unmap() noexcept {
+        if (ptr && len > 0) { ::munmap(const_cast<char*>(ptr), len); ptr = nullptr; }
+    }
     ~MmapGuard() {
-        if (ptr && len > 0) ::munmap(const_cast<char*>(ptr), len);
+        unmap();
         if (fd >= 0) ::close(fd);
     }
 };
@@ -712,7 +727,8 @@ static py::object load_tsv_library_mmap_cpp(
     const int c_ftype = pick_opt({"fragmenttype", "fragmentiontype", "fragment_type"});
     const int c_fnum = pick_opt({"fragmentseriesnumber", "fragmentnumber", "fragment_number"});
     const int c_fz = pick_opt({"fragmentcharge", "fragment_charge"});
-    int max_col = std::max({c_pmz, c_fmz, c_fint, c_z, c_mseq, c_strip, c_irt, c_prot, c_decoy, c_ftype, c_fnum, c_fz});
+    const int c_mob = pick_opt({"precursorionmobility", "ionmobility", "ion_mobility", "mobility", "precursor_mobility"});
+    int max_col = std::max({c_pmz, c_fmz, c_fint, c_z, c_mseq, c_strip, c_irt, c_prot, c_decoy, c_ftype, c_fnum, c_fz, c_mob});
 
     const size_t body_start = (h_end < fsize) ? (h_end + 1) : fsize;
     if (body_start >= fsize || max_frags_per_prec <= 0) {
@@ -736,6 +752,14 @@ static py::object load_tsv_library_mmap_cpp(
         c_off[static_cast<size_t>(k)] = pos;
     }
 
+    // Keep only the three labels needed after parsing. Deque entries do not
+    // move as later runs arrive, including labels in short-string storage.
+    std::vector<std::deque<std::string>> labels(static_cast<size_t>(n_chunks));
+    const long page_bytes = ::sysconf(_SC_PAGESIZE);
+    const size_t page = page_bytes > 0 ? static_cast<size_t>(page_bytes) : 0;
+    // A square tile balances the number of page release calls with the
+    // number of completed pages still resident. No parsing depends on it.
+    const size_t tile = page ? page * static_cast<size_t>(std::sqrt(fsize / page + 1)) : 0;
     std::vector<std::vector<ParsedRun>> ch_runs(static_cast<size_t>(n_chunks));
     std::vector<std::vector<ParsedFrag>> ch_frags(static_cast<size_t>(n_chunks));
     std::vector<uint8_t> ch_fail(static_cast<size_t>(n_chunks), 0);
@@ -750,6 +774,9 @@ static py::object load_tsv_library_mmap_cpp(
             size_t p = c_off[static_cast<size_t>(ck)];
             size_t pend = c_off[static_cast<size_t>(ck + 1)];
             if (p >= pend) continue;
+            auto& text = labels[static_cast<size_t>(ck)];
+            // Round inwards: never advise away an adjacent reader's line.
+            size_t drop = page ? ((p + page - 1) / page) * page : pend;
             auto& runs = ch_runs[static_cast<size_t>(ck)];
             auto& frags = ch_frags[static_cast<size_t>(ck)];
             size_t est_rows = (pend - p) / 160 + 16;
@@ -758,6 +785,11 @@ static py::object load_tsv_library_mmap_cpp(
             std::vector<std::string_view> fields(static_cast<size_t>(max_col + 1));
 
             while (p < pend) {
+                if (page && p >= drop && p - drop >= tile) {
+                    const size_t end = p - p % page;
+                    ::madvise(static_cast<char*>(mp) + drop, end - drop, MADV_DONTNEED);
+                    drop = end;
+                }
                 const char* ls = data + p;
                 const char* nl = static_cast<const char*>(std::memchr(ls, '\n', pend - p));
                 size_t llen = nl ? static_cast<size_t>(nl - ls) : (pend - p);
@@ -822,6 +854,7 @@ static py::object load_tsv_library_mmap_cpp(
                     }
                     fnum = static_cast<int16_t>(fnv);
                 }
+                if (ftype != 2 && fnum == 1) continue;          // a single residue: every peptide that ends alike shows it, but no decoy
                 uint8_t fz = 1;
                 if (c_fz >= 0) {
                     int32_t fzv = 1;
@@ -847,14 +880,37 @@ static py::object load_tsv_library_mmap_cpp(
                     if (c_irt >= 0 && !parse_double_sv(fields[static_cast<size_t>(c_irt)], irt)) {
                         ch_fail[static_cast<size_t>(ck)] = 1; break;
                     }
+                    double mob = std::numeric_limits<double>::quiet_NaN();
+                    if (c_mob >= 0) {
+                        std::string_view msv = fields[static_cast<size_t>(c_mob)];
+                        while (!msv.empty() && (msv.front() == ' ' || msv.front() == '	')) msv.remove_prefix(1);
+                        while (!msv.empty() && (msv.back() == ' ' || msv.back() == '	')) msv.remove_suffix(1);
+                        if (!msv.empty() && msv != "nan" && msv != "NaN" && msv != "NAN" && msv != "NA") {
+                            double mv = 0.0;
+                            if (!parse_double_sv(msv, mv)) {
+                                ch_fail[static_cast<size_t>(ck)] = 1; break;
+                            }
+                            if (mv > 0.0) mob = mv;
+                        }
+                    }
                     ParsedRun rr;
                     rr.mseq = mseq;
                     rr.z = z;
                     rr.pmz = pmz;
                     rr.irt = irt;
+                    rr.mob = mob;
                     if (c_strip >= 0) { rr.strip = fields[static_cast<size_t>(c_strip)]; rr.has_strip = true; }
                     if (c_prot >= 0) { rr.prot = fields[static_cast<size_t>(c_prot)]; rr.has_prot = true; }
-                    rr.frag_start = static_cast<uint32_t>(frags.size());
+                    std::string& kept = text.emplace_back();
+                    kept.reserve(rr.mseq.size() + rr.strip.size() + rr.prot.size());
+                    kept.append(rr.mseq);
+                    if (rr.has_strip) kept.append(rr.strip);
+                    if (rr.has_prot) kept.append(rr.prot);
+                    const std::string_view view(kept);
+                    rr.mseq = view.substr(0, rr.mseq.size());
+                    if (rr.has_strip) rr.strip = view.substr(rr.mseq.size(), rr.strip.size());
+                    if (rr.has_prot) rr.prot = view.substr(rr.mseq.size() + rr.strip.size());
+                    rr.frag_start = frags.size();
                     rr.frag_count = 1;
                     rr.chunk_id = static_cast<uint16_t>(ck);
                     rr.sorted = true;
@@ -868,10 +924,12 @@ static py::object load_tsv_library_mmap_cpp(
         }
     }
     if (need_fallback) return py::none();
+    mg.unmap();
 
     // Merge all runs across chunks (deduplicating split boundary runs & any interleaved runs)
     BuiltDecoyLib built;
     std::vector<std::string> tgt_mseq, tgt_prot;
+    std::vector<double> tgt_mob;
     bool empty_after_decoy = false;
     {
         py::gil_scoped_release rel;
@@ -882,7 +940,7 @@ static py::object load_tsv_library_mmap_cpp(
         } else {
             struct Group {
                 ParsedRun head;
-                std::vector<std::pair<uint16_t, std::pair<uint32_t, uint32_t>>> extra;
+                std::vector<std::pair<uint16_t, std::pair<size_t, size_t>>> extra;
                 bool all_sorted = true;
             };
             std::vector<Group> groups;
@@ -903,6 +961,9 @@ static py::object load_tsv_library_mmap_cpp(
                     }
                 }
             }
+            ch_runs.clear();
+            gmap.clear();
+            gmap.rehash(0);
             const size_t ng = groups.size();
             // Sort canonically by f"{mseq}_{z}" (exact match to library.py!)
             auto cmp_key = [&](size_t a, size_t b) {
@@ -944,6 +1005,7 @@ static py::object load_tsv_library_mmap_cpp(
             tgt_mseq.resize(ng);
             tgt_prot.resize(ng);
             std::vector<double> tgt_pmz(ng), tgt_irt(ng);
+            if (c_mob >= 0) tgt_mob.assign(ng, std::numeric_limits<double>::quiet_NaN());
             std::vector<int32_t> tgt_z(ng);
             std::vector<int64_t> tgt_foff(ng + 1, 0);
             for (size_t i = 0; i < ng; ++i) {
@@ -980,6 +1042,7 @@ static py::object load_tsv_library_mmap_cpp(
                     tgt_pmz[i] = h.pmz;
                     tgt_z[i] = h.z;
                     tgt_irt[i] = h.irt;
+                    if (c_mob >= 0) tgt_mob[i] = h.mob;
 
                     size_t dst = static_cast<size_t>(tgt_foff[i]);
                     size_t keep = static_cast<size_t>(tgt_foff[i + 1] - tgt_foff[i]);
@@ -1009,6 +1072,11 @@ static py::object load_tsv_library_mmap_cpp(
                     }
                 }
             }
+            // All target spans and labels now own their data. Drop the
+            // fragment and grouping intermediates before expanding families.
+            ch_frags.clear();
+            std::vector<Group>().swap(groups);
+            labels.clear();
             built = expand_library_with_decoys(
                 tgt_seq, tgt_pmz.data(), tgt_z.data(), tgt_irt.data(),
                 tgt_foff.data(), tgt_fmz.data(), tgt_fint.data(),
@@ -1023,77 +1091,70 @@ static py::object load_tsv_library_mmap_cpp(
         return d;
     }
 
-    // Build Python string lists directly with CPython C API (with NULL checks & cleanup on error)
-    const size_t n_tgt_u = tgt_mseq.size();
-    std::vector<PyObject*> py_tm(n_tgt_u, nullptr), py_tp(n_tgt_u, nullptr);
-    PyObject* l_pseq = nullptr;
-    PyObject* l_mseq = nullptr;
-    PyObject* l_prot = nullptr;
-    auto cleanup_and_throw = [&]() {
-        for (size_t k = 0; k < n_tgt_u; ++k) { Py_XDECREF(py_tm[k]); Py_XDECREF(py_tp[k]); }
-        Py_XDECREF(l_pseq); Py_XDECREF(l_mseq); Py_XDECREF(l_prot);
-        throw py::error_already_set();
+    // Consume each native vector before constructing the Python labels.
+    // NumPy still owns each contiguous, writable array, including empty ones.
+    auto take = []<typename T>(std::vector<T>& source) {
+        std::vector<T> values = std::move(source);
+        return vec_to_np(values);
     };
-    for (size_t i = 0; i < n_tgt_u; ++i) {
-        py_tm[i] = PyUnicode_FromStringAndSize(tgt_mseq[i].data(), static_cast<Py_ssize_t>(tgt_mseq[i].size()));
-        if (!py_tm[i]) cleanup_and_throw();
-        py_tp[i] = PyUnicode_FromStringAndSize(tgt_prot[i].data(), static_cast<Py_ssize_t>(tgt_prot[i].size()));
-        if (!py_tp[i]) cleanup_and_throw();
-    }
-    const size_t n_out = built.pep_seq.size();
-    l_pseq = PyList_New(static_cast<Py_ssize_t>(n_out));
-    l_mseq = PyList_New(static_cast<Py_ssize_t>(n_out));
-    l_prot = PyList_New(static_cast<Py_ssize_t>(n_out));
-    if (!l_pseq || !l_mseq || !l_prot) cleanup_and_throw();
-    std::string tmp_s;
-    tmp_s.reserve(256);
-    for (size_t i = 0; i < n_out; ++i) {
-        const std::string& ps = built.pep_seq[i];
-        PyObject* op = PyUnicode_FromStringAndSize(ps.data(), static_cast<Py_ssize_t>(ps.size()));
-        if (!op) cleanup_and_throw();
-        PyList_SET_ITEM(l_pseq, static_cast<Py_ssize_t>(i), op);
-        const int32_t dr = built.decoy_rank[i];
-        const size_t oi = static_cast<size_t>(built.orig_tgt_idx[i]);
-        if (dr == 0) {
-            Py_INCREF(py_tm[oi]);
-            Py_INCREF(py_tp[oi]);
-            PyList_SET_ITEM(l_mseq, static_cast<Py_ssize_t>(i), py_tm[oi]);
-            PyList_SET_ITEM(l_prot, static_cast<Py_ssize_t>(i), py_tp[oi]);
-        } else {
-            char hdr_buf[24];
-            auto r = std::to_chars(hdr_buf, hdr_buf + 24, dr);
-            size_t hl = static_cast<size_t>(r.ptr - hdr_buf);
-            tmp_s = project_mod_seq_to_decoy(tgt_mseq[oi], ps, dr);
-            PyObject* om = PyUnicode_FromStringAndSize(tmp_s.data(), static_cast<Py_ssize_t>(tmp_s.size()));
-            if (!om) cleanup_and_throw();
-            PyList_SET_ITEM(l_mseq, static_cast<Py_ssize_t>(i), om);
-            tmp_s.assign("DECOY_", 6);
-            tmp_s.append(hdr_buf, hl);
-            tmp_s.push_back('|');
-            tmp_s.append(tgt_prot[oi]);
-            PyObject* opr = PyUnicode_FromStringAndSize(tmp_s.data(), static_cast<Py_ssize_t>(tmp_s.size()));
-            if (!opr) cleanup_and_throw();
-            PyList_SET_ITEM(l_prot, static_cast<Py_ssize_t>(i), opr);
-        }
-    }
-    for (size_t i = 0; i < n_tgt_u; ++i) {
-        Py_DECREF(py_tm[i]);
-        Py_DECREF(py_tp[i]);
-    }
-
     py::dict d;
     d["empty"] = false;
-    d["prec_mz"] = vec_to_np(built.prec_mz);
-    d["charge"] = vec_to_np(built.charge);
-    d["irt"] = vec_to_np(built.irt);
-    d["pair_id"] = vec_to_np(built.pair_id);
-    d["decoy_rank"] = vec_to_np(built.decoy_rank);
-    d["pep_seq"] = py::reinterpret_steal<py::list>(l_pseq);
-    d["mod_seq"] = py::reinterpret_steal<py::list>(l_mseq);
-    d["proteins"] = py::reinterpret_steal<py::list>(l_prot);
-    d["frag_offsets"] = vec_to_np(built.frag_offsets);
-    d["frag_mz"] = vec_to_np(built.frag_mz);
-    d["frag_int"] = vec_to_np(built.frag_int);
+    d["prec_mz"] = take(built.prec_mz);
+    d["charge"] = take(built.charge);
+    d["irt"] = take(built.irt);
+    d["pair_id"] = take(built.pair_id);
+    d["decoy_rank"] = take(built.decoy_rank);
+    d["frag_offsets"] = take(built.frag_offsets);
+    d["frag_mz"] = take(built.frag_mz);
+    d["frag_int"] = take(built.frag_int);
+    if (c_mob >= 0) {
+        const size_t n_out = built.pep_seq.size();
+        const size_t width_m = static_cast<size_t>(n_decoys_per_target) + 1;
+        std::vector<double> out_mob(n_out, std::numeric_limits<double>::quiet_NaN());
+        for (size_t base = 0; base < n_out; base += width_m) {
+            const double mv = tgt_mob[static_cast<size_t>(built.orig_tgt_idx[base])];
+            for (size_t r = 0; r < width_m; ++r) out_mob[base + r] = mv;
+        }
+        d["mobility"] = take(out_mob);
+    }
+
+    const size_t rows = built.pep_seq.size();
+    py::list peptides(rows), modified(rows), proteins(rows);
+    if (!peptides || !modified || !proteins) throw py::error_already_set();
+    auto put = [](py::list& dest, size_t i, const std::string& s) {
+        PyObject* value = PyUnicode_FromStringAndSize(s.data(), static_cast<Py_ssize_t>(s.size()));
+        if (!value) throw py::error_already_set();
+        PyList_SET_ITEM(dest.ptr(), static_cast<Py_ssize_t>(i), value);
+    };
+    auto share = [](py::list& dest, size_t i, const py::list& from, size_t j) {
+        PyObject* item = PyList_GET_ITEM(from.ptr(), static_cast<Py_ssize_t>(j));
+        Py_INCREF(item);
+        PyList_SET_ITEM(dest.ptr(), static_cast<Py_ssize_t>(i), item);
+    };
+    // A protein name and all its prefixed names are identical across its
+    // peptide families. Share the immutable strings, never the mutable lists.
+    std::unordered_map<std::string_view, size_t> first_family;
+    const size_t width = static_cast<size_t>(n_decoys_per_target) + 1;
+    for (size_t base = 0; base < rows; base += width) {
+        const size_t oi = static_cast<size_t>(built.orig_tgt_idx[base]);
+        const auto& ms = tgt_mseq[oi];
+        const auto& prot = tgt_prot[oi];
+        const auto [first, fresh] = first_family.try_emplace(prot, base);
+        for (size_t rank = 0; rank < width; ++rank) {
+            const size_t row = base + rank;
+            const std::string& seq = built.pep_seq[row];
+            put(peptides, row, seq);
+            if (rank) put(modified, row, project_mod_seq_to_decoy(ms, seq, static_cast<int32_t>(rank)));
+            else if (ms == seq) share(modified, row, peptides, row);
+            else put(modified, row, ms);
+            if (!fresh) share(proteins, row, proteins, first->second + rank);
+            else if (rank) put(proteins, row, "DECOY_" + std::to_string(rank) + "|" + prot);
+            else put(proteins, row, prot);
+        }
+    }
+    d["pep_seq"] = std::move(peptides);
+    d["mod_seq"] = std::move(modified);
+    d["proteins"] = std::move(proteins);
     return d;
 #endif
 }
@@ -1216,6 +1277,8 @@ PYBIND11_MODULE(_cupella_ext, m) {
             d["precursor_charge"] = vec_to_np(r.precursor_charge);
             d["parent_spec_idx"] = vec_to_np(r.parent_spec_idx);
             d["faims_cv"] = vec_to_np(r.faims_cv);
+            d["mobility_lo"] = vec_to_np(r.mobility_lo);
+            d["mobility_hi"] = vec_to_np(r.mobility_hi);
             return d;
         })
         .def("spectrum_peaks", [](const SpectraRun& r, int64_t idx) {
@@ -1230,7 +1293,63 @@ PYBIND11_MODULE(_cupella_ext, m) {
                 std::memcpy(ai.mutable_data(), r.intensity.data() + lo, n * sizeof(float));
             }
             return py::make_tuple(amz, ai);
+        })
+        .def_property_readonly("has_mobility", [](const SpectraRun& r) { return !r.mobility.empty(); })
+        .def_readonly("mobility_peak", &SpectraRun::mobility_peak)
+        .def("spectrum_mobility", [](const SpectraRun& r, int64_t idx) {
+            if (idx < 0 || idx >= r.n_spectra) throw std::out_of_range("spectrum index out of range");
+            if (r.mobility.empty()) return std::vector<float>();
+            return std::vector<float>(r.mobility.begin() + r.offsets[static_cast<size_t>(idx)], r.mobility.begin() + r.offsets[static_cast<size_t>(idx) + 1]);
         });
+
+    m.def("read_tims", [](const std::string& path, const std::vector<int64_t>& offset, const std::vector<int32_t>& scans, const std::vector<double>& temperature1, const std::vector<double>& temperature2,
+                          const std::vector<double>& scale, const std::vector<double>& mobility, const std::vector<int32_t>& piece_frame, const std::vector<int32_t>& piece_spectrum,
+                          const std::vector<int32_t>& piece_from, const std::vector<int32_t>& piece_to,
+                          const std::vector<uint8_t>& level, const std::vector<float>& minute, const std::vector<double>& precursor,
+                          const std::vector<double>& lower, const std::vector<double>& upper, const std::vector<int32_t>& charge, const std::array<double, 2>& spread, const std::array<int32_t, 2>& least_points, int64_t n_points, int n_threads) {
+        if (scale.size() != 11) throw std::invalid_argument("read_tims: the mass scale has 11 numbers");
+        const tims::MassScale s{scale[0], scale[1], scale[2], scale[3], scale[4], scale[5], scale[6], scale[7], scale[8], scale[9], scale[10]};
+        return tims::read({path, offset, scans}, temperature1, temperature2, s, mobility, {piece_frame, piece_spectrum, piece_from, piece_to}, {level, minute, precursor, lower, upper, charge},
+                          {spread[0], spread[1]}, least_points, std::max<int64_t>(0, n_points), n_threads);
+    }, py::call_guard<py::gil_scoped_release>());
+    m.def("unzstd", [](const std::string& data) {
+        std::vector<uint8_t> out;
+        zstd::Decoder unpack;
+        unpack(reinterpret_cast<const uint8_t*>(data.data()), data.size(), out);
+        return py::bytes(reinterpret_cast<const char*>(out.data()), out.size());
+    });
+    m.def("tims_separations", [](const std::string& path, const std::vector<int64_t>& offset, const std::vector<int32_t>& scans, const std::vector<int32_t>& frames, int bins, int apart) {
+        if (bins < 0 || apart < 0) throw std::invalid_argument("tims_separations: bins and apart must be non-negative");
+        if (offset.size() != scans.size()) throw std::invalid_argument("tims_separations: offset and scans length mismatch");
+        std::vector<double> histogram(static_cast<size_t>(bins + 1) * static_cast<size_t>(apart + 1), 0.0);
+        const tims::Frames f{path, offset, scans};
+        tims::Frames::Reader reader(f);
+        tims::Centroids join({8.0, 1.0});
+        std::vector<tims::Point> points;
+        for (const int32_t k : frames) { reader.points(k, points); join.separations(points, bins, apart, histogram); }
+        return histogram;
+    }, py::call_guard<py::gil_scoped_release>());
+    m.def("tims_centroids", [](const std::string& path, const std::vector<int64_t>& offset, const std::vector<int32_t>& scans, const std::vector<int32_t>& frames, double spread_scans, double spread_bins, double climb) {
+        if (offset.size() != scans.size()) throw std::invalid_argument("tims_centroids: offset and scans length mismatch");
+        if (!(spread_scans > 0.0) || !(spread_bins > 0.0) || !(climb > 0.0)) throw std::invalid_argument("tims_centroids: spread and climb must be positive");
+        const tims::Frames f{path, offset, scans};
+        tims::Frames::Reader reader(f);
+        tims::Centroids join({spread_scans, spread_bins}, climb);
+        std::vector<tims::Point> points;
+        std::vector<tims::Centroid> found;
+        std::vector<int32_t> frame, count;
+        std::vector<double> bin, scan;
+        std::vector<float> signal;
+        for (const int32_t k : frames) { reader.points(k, points); join(points, found); for (const auto& c : found) { frame.push_back(k); bin.push_back(c.bin); scan.push_back(c.scan); signal.push_back(c.signal); count.push_back(c.points); } }
+        return std::make_tuple(vec_to_np(frame), vec_to_np(bin), vec_to_np(scan), vec_to_np(signal), vec_to_np(count));
+    });
+
+    m.def("mobility_slices", &tims::slices, py::arg("run"), py::arg("width"), py::arg("cut_fragments"), py::arg("n_threads") = 0, py::call_guard<py::gil_scoped_release>());
+    m.def("survey_mobility", [](const SpectraRun& run, ArrC<int32_t> spec_idx, ArrC<double> mz, double tol_ppm) {
+        if (mz.size() != spec_idx.size() || run.mobility.size() != run.mz.size()) throw std::invalid_argument("survey_mobility: one m/z per spectrum of a run with mobilities");
+        for (py::ssize_t i = 0; i < spec_idx.size(); ++i) if (spec_idx.data()[i] < 0 || spec_idx.data()[i] >= run.n_spectra) throw std::out_of_range("survey_mobility: no such spectrum");
+        return vec_to_np(tims::survey_mobility(run, unmix_detail::adjacent_survey(run), spec_idx.data(), mz.data(), static_cast<size_t>(spec_idx.size()), tol_ppm));
+    });
 
     m.def("read_mzml", &read_mzml, py::arg("path"), py::arg("n_threads") = 0,
           py::call_guard<py::gil_scoped_release>());
@@ -1458,14 +1577,15 @@ PYBIND11_MODULE(_cupella_ext, m) {
               int ext_shard_idx,
               int ext_n_shards,
               bool displaced_decoys,
-              cupella::detail::DigestPartitions* partitions
+              cupella::detail::DigestPartitions* partitions,
+              uint64_t decoy_seed
           ) {
               (void)tryptic_digest;
               return build_digest_db(prot_names, prot_seqs, min_len, max_len, max_missed,
                                      n_decoys_per_target, var_ox_m, var_phospho_sty, var_pala,
                                      max_var_mods, static_carbam_c, n_threads,
                                      custom_var_mods, custom_static_mods, enzyme_code,
-                                     ext_shard_idx, ext_n_shards, displaced_decoys, partitions);
+                                     ext_shard_idx, ext_n_shards, displaced_decoys, partitions, decoy_seed);
           },
           py::arg("prot_names"), py::arg("prot_seqs"),
           py::arg("min_len"), py::arg("max_len"), py::arg("max_missed"),
@@ -1479,7 +1599,7 @@ PYBIND11_MODULE(_cupella_ext, m) {
           py::arg("ext_shard_idx") = 0,
           py::arg("ext_n_shards") = 1,
           py::arg("displaced_decoys") = false,
-          py::kw_only(), py::arg("_partitions") = nullptr,
+          py::kw_only(), py::arg("_partitions") = nullptr, py::arg("decoy_seed") = 0ULL,
           py::call_guard<py::gil_scoped_release>());
 
     m.def("extract_tmt_reporters_cpp", [](
@@ -1666,9 +1786,59 @@ PYBIND11_MODULE(_cupella_ext, m) {
     }, py::arg("group_of"), py::arg("member"), py::arg("offset"), py::arg("weight"), py::arg("peptide"), py::arg("rank"), py::arg("score"), py::arg("bayes_factor").none(true),
        py::arg("n_decoys"), py::arg("node"), py::arg("node_weight"), py::arg("n_threads") = 1);
 
-    // Writes a table to an open file descriptor. Columns are numpy arrays (float64, integers, bool) or
-    // lists of str; text must be free of tabs, quotes and line breaks. Returns false, before writing, if it is not.
-    m.def("write_tsv", [](int fd, const std::vector<std::string>& names, const py::list& columns, int64_t n_rows, int n_threads) {
+    // Use native single precision only when the shortest float conversion is available.
+#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
+    m.attr("tsv_single") = true;
+#else
+    m.attr("tsv_single") = false;
+#endif
+    // Prior log odds of every peptide from the other peptides of its proteins (prior_core.hpp), the law of the rates and the number of sweeps.
+    m.def("protein_prior", [](ArrC<int64_t> offset, ArrC<int32_t> protein, ArrC<double> factor, ArrC<int64_t> searched, int64_t n_searched, int n_threads) {
+        const int64_t n = factor.size();
+        if (searched.size() > static_cast<py::ssize_t>(std::numeric_limits<int32_t>::max()))
+            throw std::invalid_argument("protein_prior: too many proteins");
+        const int32_t n_proteins = static_cast<int32_t>(searched.size());
+        if (n_searched < 0) throw std::invalid_argument("protein_prior: n_searched must not be negative");
+        if (offset.size() != n + 1 || offset.at(0) != 0 || offset.at(n) != protein.size())
+            throw std::invalid_argument("protein_prior: one offset more than peptides");
+        for (int64_t i = 0; i < n; ++i) {
+            if (offset.at(i + 1) < offset.at(i)) throw std::invalid_argument("protein_prior: offsets must not decrease");
+            if (!(factor.at(i) >= 0.0) || !std::isfinite(factor.at(i)))
+                throw std::invalid_argument("protein_prior: Bayes factors must be finite and not negative");
+        }
+        for (int32_t g = 0; g < n_proteins; ++g) {
+            if (searched.at(g) < 0) throw std::invalid_argument("protein_prior: searched counts must not be negative");
+        }
+        for (py::ssize_t i = 0; i < protein.size(); ++i)
+            if (protein.at(i) < 0 || protein.at(i) >= n_proteins) throw std::out_of_range("protein_prior: unknown protein");
+        ProteinPrior r;
+        const int64_t* o = offset.data(); const int32_t* p = protein.data(); const double* f = factor.data(); const int64_t* s = searched.data();
+        { py::gil_scoped_release rel; r = protein_prior(n, o, p, f, n_proteins, s, n_searched, n_threads); }
+        return py::make_tuple(vec_to_np(r.log_odds), vec_to_np(r.law.rate), vec_to_np(r.law.law), r.sweeps);
+    }, py::arg("offset"), py::arg("protein"), py::arg("factor"), py::arg("searched"), py::arg("n_searched"), py::arg("n_threads") = 1);
+
+    // Log likelihood ratio of a score, true against false (prior_core.hpp): knots and the slope beyond them.
+    m.def("score_ratio", [](ArrC<double> score, ArrC<uint8_t> is_target, ArrC<double> log_odds, double m_decoys, bool single) {
+        const int64_t n = score.size();
+        if (is_target.size() != n || log_odds.size() != n || !(m_decoys > 0.0) || !std::isfinite(m_decoys))
+            throw std::invalid_argument("score_ratio: invalid lengths or decoy ratio");
+        for (int64_t i = 0; i < n; ++i)
+            if (!std::isfinite(score.at(i)) || !std::isfinite(log_odds.at(i)))
+                throw std::invalid_argument("score_ratio: scores and prior odds must be finite");
+        ScoreRatio r;
+        const double* s = score.data(); const uint8_t* t = is_target.data(); const double* o = log_odds.data();
+        { py::gil_scoped_release rel; r = score_ratio(n, s, t, o, m_decoys, single); }
+        return py::make_tuple(vec_to_np(r.score), vec_to_np(r.log_ratio), r.slope);
+    }, py::arg("score"), py::arg("is_target"), py::arg("log_odds"), py::arg("m_decoys"), py::arg("single"));
+
+    m.def("tsv_page_rows", [](int n_threads) {
+        return kTsvBlock * (n_threads > 0 ? n_threads : omp_max_threads());
+    });
+    // One page, with an optional header. Reject a page before writing it if any
+    // text needs quoting or a column is unsupported. Keep the arrays and text
+    // owners alive until the last byte in the page has been written.
+    m.def("write_tsv", [](int fd, const std::vector<std::string>& names, const py::list& columns,
+                          int64_t n_rows, int n_threads, bool header, [[maybe_unused]] double upper) {
         if (names.size() != columns.size()) throw std::invalid_argument("write_tsv: one name per column");
         const auto plain = [](std::string_view s) { return s.find_first_of("\t\"\n\r") == std::string_view::npos; };
         for (const auto& s : names) if (!plain(s)) return false;
@@ -1697,6 +1867,12 @@ PYBIND11_MODULE(_cupella_ext, m) {
             if (!a || a.ndim() != 1 || static_cast<int64_t>(a.size()) != n_rows) throw std::invalid_argument("write_tsv: column lengths differ");
             const char kind = a.dtype().kind();
             if (kind == 'f' && a.itemsize() == 8) k.kind = TextColumn::Kind::f64;
+#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
+            else if (kind == 'f' && a.itemsize() == 4 && upper > 0. && a.dtype().equal(py::dtype::of<float>())) {
+                k.kind = TextColumn::Kind::f32;
+                k.upper = upper;
+            }
+#endif
             else if (kind == 'b') k.kind = TextColumn::Kind::boolean;
             else if (kind == 'i' || (kind == 'u' && a.itemsize() < 8)) {
                 const auto v = py::array_t<int64_t, py::array::c_style | py::array::forcecast>::ensure(a);
@@ -1719,12 +1895,13 @@ PYBIND11_MODULE(_cupella_ext, m) {
         };
         {
             py::gil_scoped_release rel;
-            put(head);
+            if (header) put(head);
             format_table(table, n_rows, n_threads > 0 ? n_threads : omp_max_threads(), put);
         }
         if (!ok) throw std::runtime_error("write_tsv: could not write the file");
         return true;
-    });
+    }, py::arg("fd"), py::arg("names"), py::arg("columns"), py::arg("n_rows"), py::arg("n_threads"),
+       py::arg("header") = true, py::arg("float32_upper") = 0.);
     m.def("featurize_peptides_rt", [](const std::vector<std::string>& seqs, int n_threads) {
         py::ssize_t n = static_cast<py::ssize_t>(seqs.size());
         py::array_t<double> arr({n, py::ssize_t(257)});
@@ -1769,6 +1946,13 @@ PYBIND11_MODULE(_cupella_ext, m) {
             py::array_t<double> mz(n);
             for (size_t i = 0; i < n; ++i) { spec.mutable_at(i) = u.queries[i].spec_idx; charge.mutable_at(i) = u.queries[i].charge; mz.mutable_at(i) = u.queries[i].precursor_mz; }
             return py::make_tuple(spec, charge, mz);
+        })
+        .def("only", [](const Unmixed& u, ArrC<uint8_t> keep) {
+            if (static_cast<size_t>(keep.size()) != u.queries.size()) throw std::invalid_argument("Unmixed.only: one mark per query");
+            Unmixed v;
+            v.claimed = u.claimed; v.left = u.left;
+            for (size_t i = 0; i < u.queries.size(); ++i) if (keep.data()[i]) v.queries.push_back(u.queries[i]);
+            return v;
         })
         .def("left", [](const Unmixed& u) { return vec_to_np(u.left); })
         .def("claimed", [](const Unmixed& u) { return vec_to_np(u.claimed); });
@@ -2026,23 +2210,23 @@ PYBIND11_MODULE(_cupella_ext, m) {
     }, py::arg("Z"), py::arg("r"), py::arg("lam"), py::arg("sig"));
 
     m.def("fit_rt_conv", [](const std::vector<std::string>& seqs, ArrC<float> global_feats, ArrC<double> target, ArrC<double> start, ArrC<uint8_t> held,
-                            std::optional<ArrC<int16_t>> mod_pos, std::optional<ArrC<uint8_t>> mod_type, int max_epochs, int n_threads) {
+                            std::optional<ArrC<int16_t>> mod_pos, std::optional<ArrC<uint8_t>> mod_type, int epochs, int n_threads) {
         const int64_t n = static_cast<int64_t>(seqs.size());
         if (global_feats.ndim() != 2 || global_feats.shape(0) != n || target.size() != n || start.size() != n || held.size() != n)
             throw std::invalid_argument("fit_rt_conv: array lengths differ");
         if (global_feats.shape(1) < 1)
             throw std::invalid_argument("fit_rt_conv: global_feats must have at least 1 column");
-        if (max_epochs < 1)
-            throw std::invalid_argument("fit_rt_conv: max_epochs must be >= 1");
+        if (epochs < 1)
+            throw std::invalid_argument("fit_rt_conv: epochs must be >= 1");
         if ((mod_pos.has_value() != mod_type.has_value()) || (mod_pos && (mod_pos->ndim() != 2 || mod_pos->shape(0) != n || mod_pos->shape(1) != 2 || mod_type->ndim() != 2 || mod_type->shape(0) != n || mod_type->shape(1) != 2)))
             throw std::invalid_argument("fit_rt_conv: mod arrays must be n x 2");
         const rt_net::TokenBank bank = rt_net::TokenBank::build(seqs, mod_pos ? mod_pos->data() : nullptr, mod_type ? mod_type->data() : nullptr);
         const int n_global = static_cast<int>(global_feats.shape(1));
         rt_net::RtConvModel mdl;
-        { py::gil_scoped_release rel; mdl = rt_net::fit_rt_conv(bank, global_feats.data(), n_global, target.data(), start.data(), held.data(), max_epochs, n_threads); }
+        { py::gil_scoped_release rel; mdl = rt_net::fit_rt_conv(bank, global_feats.data(), n_global, target.data(), start.data(), held.data(), epochs, n_threads); }
         return mdl;
     }, py::arg("sequences"), py::arg("global_feats"), py::arg("target"), py::arg("start"), py::arg("held"),
-       py::arg("mod_pos").none(true) = py::none(), py::arg("mod_type").none(true) = py::none(), py::arg("max_epochs") = 20, py::arg("n_threads") = 1);
+       py::arg("mod_pos").none(true) = py::none(), py::arg("mod_type").none(true) = py::none(), py::arg("epochs") = 16, py::arg("n_threads") = 1);
 
     // Exposes analytical vs finite-difference check for tests.
     m.def("_rt_conv_grad_check", [](const std::string& seq, ArrC<float> g_raw, double eps) {
@@ -2159,10 +2343,12 @@ PYBIND11_MODULE(_cupella_ext, m) {
         std::vector<int32_t> all;
         for (int64_t i = 0; i < b.n; ++i) if (use[i] != 0) all.push_back(static_cast<int32_t>(i));
         std::tie(s.mz_lo, s.mz_hi) = spectrum_model::matched_mz_range(run, b, all, masses, tol, n_threads);
+        BoostOptions trees;
+        trees.cap = 100;            // a start for the network, which learns the rest better and faster
         for (int k = 0; k < n_folds; ++k) {
             std::vector<int32_t> fit, check;
             for (int32_t i : all) if (f[i] != k) (stop[i] != 0 ? check : fit).push_back(i);
-            s.folds.push_back(spectrum_model::fit(run, b, fit, check, masses, tol, s.mz_lo, s.mz_hi, BoostOptions{}, n_threads));
+            s.folds.push_back(spectrum_model::fit(run, b, fit, check, masses, tol, s.mz_lo, s.mz_hi, trees, n_threads));
         }
         return s;
     }, py::arg("run"), py::arg("matches"), py::arg("train"), py::arg("held"), py::arg("fold"), py::arg("n_folds"), py::arg("masses"), py::arg("tol"), py::arg("n_threads") = 0, py::arg("open_sites") = false);
@@ -2496,6 +2682,15 @@ PYBIND11_MODULE(_cupella_ext, m) {
         py::array_t<uint8_t, py::array::c_style | py::array::forcecast> tgt_fz,
         int n_decoys_per_target, int n_threads, uint64_t decoy_seed
     ) {
+        const size_t n = tgt_seq.size();
+        if (static_cast<size_t>(tgt_pmz.size()) < n || static_cast<size_t>(tgt_charge.size()) < n ||
+            static_cast<size_t>(tgt_irt.size()) < n || static_cast<size_t>(tgt_foff.size()) <= n)
+            throw std::invalid_argument("Spectral target arrays are too short");
+        const auto* off = tgt_foff.data();
+        if (off[0] < 0 || !std::is_sorted(off, off + n + 1) ||
+            off[n] > tgt_fmz.size() || off[n] > tgt_fint.size() || off[n] > tgt_ftype.size() ||
+            off[n] > tgt_fnum.size() || off[n] > tgt_fz.size())
+            throw std::invalid_argument("Spectral fragments do not match target offsets");
         BuiltDecoyLib res;
         {
             py::gil_scoped_release rel;
@@ -2536,8 +2731,13 @@ PYBIND11_MODULE(_cupella_ext, m) {
         py::array_t<double, py::array::c_style | py::array::forcecast> run_rt_tol_min,
         double sc_cut, double floor_sc, double max_sc, int min_unclaimed, int n_threads,
         double null_med, py::object fint_lib_obj,
-        std::optional<std::vector<std::string>> mod_seqs_opt, py::object lib_charge_obj, bool default_carbam_c
+        std::optional<std::vector<std::string>> mod_seqs_opt, py::object lib_charge_obj, bool default_carbam_c,
+        std::optional<ArrC<float>> mobility, std::optional<ArrC<double>> run_mobility_tol
     ) {
+        if (mobility.has_value() != run_mobility_tol.has_value() || (mobility && (mobility->size() != scores.size() || run_mobility_tol->size() != run_ms2_tol_ppm.size())))
+            throw std::invalid_argument("compete_dia_fragments: one mobility per row and one tolerance per run");
+        const float* mob = mobility ? mobility->data() : nullptr;
+        const double* mob_tol = run_mobility_tol ? run_mobility_tol->data() : nullptr;
         if (frag_areas.ndim() != 2) throw std::runtime_error("frag_areas must be 2D");
         int64_t n = scores.size();
         if (prec_idx.size() != n || pair_id.size() != n || decoy_rank.size() != n
@@ -2609,7 +2809,7 @@ PYBIND11_MODULE(_cupella_ext, m) {
                 run_idx.data(), strip_idx.data(), rt_apex.data(), fa32.data(),
                 n, n_cols, foff_lib.data(), fmz_lib.data(),
                 run_ms2_tol_ppm.data(), run_rt_tol_min.data(), n_runs,
-                sc_cut, floor_sc, max_sc, min_unclaimed, n_threads, null_med, fint_ptr, mod_seqs_opt ? &(*mod_seqs_opt) : nullptr, lchg_ptr, default_carbam_c, fint32_ptr
+                sc_cut, floor_sc, max_sc, min_unclaimed, n_threads, null_med, fint_ptr, mod_seqs_opt ? &(*mod_seqs_opt) : nullptr, lchg_ptr, default_carbam_c, fint32_ptr, mob, mob_tol
             );
         } else {
             auto fa64 = py::array_t<double, py::array::c_style | py::array::forcecast>::ensure(frag_areas);
@@ -2619,7 +2819,7 @@ PYBIND11_MODULE(_cupella_ext, m) {
                 run_idx.data(), strip_idx.data(), rt_apex.data(), fa64.data(),
                 n, n_cols, foff_lib.data(), fmz_lib.data(),
                 run_ms2_tol_ppm.data(), run_rt_tol_min.data(), n_runs,
-                sc_cut, floor_sc, max_sc, min_unclaimed, n_threads, null_med, fint_ptr, mod_seqs_opt ? &(*mod_seqs_opt) : nullptr, lchg_ptr, default_carbam_c, fint32_ptr
+                sc_cut, floor_sc, max_sc, min_unclaimed, n_threads, null_med, fint_ptr, mod_seqs_opt ? &(*mod_seqs_opt) : nullptr, lchg_ptr, default_carbam_c, fint32_ptr, mob, mob_tol
             );
         }
         return vec_to_np(out);
@@ -2628,7 +2828,8 @@ PYBIND11_MODULE(_cupella_ext, m) {
        py::arg("foff_lib"), py::arg("fmz_lib"), py::arg("run_ms2_tol_ppm"), py::arg("run_rt_tol_min"),
        py::arg("sc_cut"), py::arg("floor_sc"), py::arg("max_sc"), py::arg("min_unclaimed"),
        py::arg("n_threads"), py::arg("null_med") = 0.0, py::arg("fint_lib") = py::none(),
-      py::arg("mod_seqs") = py::none(), py::arg("lib_charge") = py::none(), py::arg("default_carbam_c") = false);
+      py::arg("mod_seqs") = py::none(), py::arg("lib_charge") = py::none(), py::arg("default_carbam_c") = false,
+      py::arg("mobility") = py::none(), py::arg("run_mobility_tol") = py::none());
 
     m.def("project_mod_seq_to_decoy", [](const std::string& tgt_mseq, const std::string& dseq, int32_t dr) {
         return project_mod_seq_to_decoy(tgt_mseq, dseq, dr);
@@ -2668,7 +2869,7 @@ PYBIND11_MODULE(_cupella_ext, m) {
         return build_dia_run_index(run, ms1_scans.data(), static_cast<int64_t>(ms1_scans.size()),
                                    sc_ptrs, sc_lens, pa_ptrs, n_threads);
     }, py::arg("run"), py::arg("ms1_scans"), py::arg("strip_scans_list"),
-       py::arg("strip_parity_list"), py::arg("n_threads") = 0);
+       py::arg("strip_parity_list"), py::arg("n_threads") = 0, py::keep_alive<0, 1>());
 
     m.def("score_dia_all_strips_packed", [](
         const DiaRunIndex& ridx,
@@ -2690,9 +2891,14 @@ PYBIND11_MODULE(_cupella_ext, m) {
         py::array_t<uint8_t, py::array::c_style | py::array::forcecast> lib_use_xby,
         bool run_nnls,
         py::array_t<float, py::array::c_style | py::array::forcecast> lib_pred_rt,
-        double rt_sigma, int min_frag_hits, double ms1_sig_ppm, double ms2_sig_ppm
+        double rt_sigma, int min_frag_hits, double ms1_sig_ppm, double ms2_sig_ppm,
+        std::optional<py::array_t<float, py::array::c_style | py::array::forcecast>> mobility_lo, std::optional<py::array_t<float, py::array::c_style | py::array::forcecast>> mobility_hi, double mobility_sigma, double mobility_slice
     ) {
         const int64_t n_lib = static_cast<int64_t>(lib_prec_mz.size());
+        if (mobility_lo.has_value() != mobility_hi.has_value() || (mobility_lo && (mobility_lo->size() != n_lib || mobility_hi->size() != n_lib)))
+            throw std::invalid_argument("mobility windows: one lower and one upper end per library entry");
+        const float* mob0 = mobility_lo ? mobility_lo->data() : nullptr;
+        const float* mob1 = mobility_hi ? mobility_hi->data() : nullptr;
         const int32_t* ppid = (lib_pair_id.size() == n_lib) ? lib_pair_id.data() : nullptr;
         const float* pprt = (lib_pred_rt.size() == n_lib) ? lib_pred_rt.data() : nullptr;
         char* sbuf_raw = nullptr; py::ssize_t sbuf_len = 0;
@@ -2711,7 +2917,7 @@ PYBIND11_MODULE(_cupella_ext, m) {
                 ms2_tol_ppm, ms2_shift_ppm, ms1_tol_ppm, ms1_shift_ppm,
                 sigma_scans, top_p, n_threads, raw_pick_mix,
                 ppid, sbuf, soff, ux, run_nnls, pprt, rt_sigma,
-                min_frag_hits, ms1_sig_ppm, ms2_sig_ppm
+                min_frag_hits, ms1_sig_ppm, ms2_sig_ppm, mob0, mob1, mobility_sigma, mobility_slice
             );
         }
         return packed_chunks_to_dict(chunks, n_threads);
@@ -2722,7 +2928,7 @@ PYBIND11_MODULE(_cupella_ext, m) {
        py::arg("sigma_scans"), py::arg("top_p"), py::arg("n_threads"), py::arg("raw_pick_mix"),
        py::arg("lib_pair_id"), py::arg("seq_buf"), py::arg("seq_off"), py::arg("lib_use_xby"),
        py::arg("run_nnls"), py::arg("lib_pred_rt"), py::arg("rt_sigma"), py::arg("min_frag_hits"),
-       py::arg("ms1_sig_ppm"), py::arg("ms2_sig_ppm"));
+       py::arg("ms1_sig_ppm"), py::arg("ms2_sig_ppm"), py::arg("mobility_lo") = py::none(), py::arg("mobility_hi") = py::none(), py::arg("mobility_sigma") = 0.0, py::arg("mobility_slice") = 0.0);
 
     m.def("predict_dia_rt", [](
         py::array_t<double, py::array::c_style | py::array::forcecast> irt,

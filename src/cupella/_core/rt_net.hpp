@@ -1,10 +1,12 @@
 #pragma once
 // Small 1D convolutional network that learns retention-time residuals directly from peptide sequences on one run.
 //
-// Architecture: residue + terminal-position embeddings (64 ch) -> 3 residual 1D convolutions (kernel 5, ReLU, no norm)
+// Architecture: residue + terminal-position embeddings (32 ch) -> 3 residual 1D convolutions (kernel 5, ReLU, no norm)
 // -> sum/10 and max pooling concatenated with standardized global features -> hidden layer (128, ReLU) -> scalar residual.
-// Trained with smooth-L1 loss (beta = 0.05 in residual SD units) and AdamW, early-stopped on held-out peptide families.
+// Trained with smooth-L1 loss (beta = 0.05 in residual SD units) and AdamW over one cycle of the step size; the pass that is
+// best on held-out peptide families is kept.
 // Batch gradients reduce across 16 fixed deterministic chunks, so 1 thread and N threads produce bit-identical weights.
+#include "one_cycle.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -27,14 +29,14 @@
 namespace cupella {
 namespace rt_net {
 
-constexpr int kDim = 64;
+constexpr int kDim = 32;
 constexpr int kKernel = 5;
 constexpr int kHalf = kKernel / 2;
 constexpr int kDepth = 3;
 constexpr int kTokens = 25;         // 0=pad, 1..20=AA, 21=M(ox), 22=pS, 23=pT, 24=pY
 constexpr int kPos = 10;            // distance from N- and C-terminus, clamped to 0..9
 constexpr int kHid = 128;
-constexpr int kBatch = 256;
+constexpr int kBatch = 128;
 constexpr int kChunks = 16;         // fixed reduction chunks -> bit-identical 1t == Nt
 
 inline uint8_t aa_token(char c) noexcept {
@@ -572,7 +574,7 @@ inline void init_weights(RtConvModel& m, uint64_t seed) {
 
 inline RtConvModel fit_rt_conv(const TokenBank& bank, const float* global_feats, int n_global,
                                const double* target, const double* start, const uint8_t* held,
-                               int max_epochs, int n_threads) {
+                               int epochs, int n_threads) {
     RtConvModel m;
     m.lay = Layout(n_global);
     const size_t n = bank.hash.size();
@@ -668,10 +670,9 @@ inline RtConvModel fit_rt_conv(const TokenBank& bank, const float* global_feats,
 
     // Weight-decay mask: decay conv/linear weights, not biases or embeddings? AdamW decays all (same as PyTorch AdamW).
     [[maybe_unused]] const int nt = std::max(1, n_threads);
-    const int cap_ep = std::max(1, max_epochs);
-    double lr = 2e-3;
-    constexpr double kWd = 1e-4, kB1 = 0.9, kB2 = 0.999, kEps = 1e-8;
-    int step = 0, stale = 0, halves = 0;
+    const int n_epochs = std::max(1, epochs);
+    constexpr double kTop = 8e-3, kWd = 1e-4, kB1 = 0.9, kB2 = 0.999, kEps = 1e-8;
+    int step = 0;
 
     std::vector<size_t> order(tr.size());
     for (size_t k = 0; k < tr.size(); ++k) order[k] = k;
@@ -699,7 +700,7 @@ inline RtConvModel fit_rt_conv(const TokenBank& bank, const float* global_feats,
         return tot / static_cast<double>(va.size());
     };
 
-    for (int ep = 0; ep < cap_ep; ++ep) {
+    for (int ep = 0; ep < n_epochs; ++ep) {
         const uint64_t salt = mix64(static_cast<uint64_t>(ep + 1) * 0xD6E8FEB86659FD93ULL);
         std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
             const uint64_t ha = mix64(bank.hash[static_cast<size_t>(tr[a])] ^ salt ^ static_cast<uint64_t>(a));
@@ -709,7 +710,7 @@ inline RtConvModel fit_rt_conv(const TokenBank& bank, const float* global_feats,
         const size_t n_batches = tr.size() / kBatch;
         for (size_t b_i = 0; b_i < n_batches; ++b_i) {
             const size_t base = b_i * kBatch;
-            const double cur_lr = (ep == 0 && n_batches > 1) ? lr * (0.25 + 0.75 * static_cast<double>(b_i + 1) / static_cast<double>(n_batches)) : lr;
+            const double cur_lr = one_cycle(kTop, step, static_cast<double>(n_epochs) * static_cast<double>(n_batches));
             ++step;
             const double bc1 = 1.0 - std::pow(kB1, step);
             const double bc2 = 1.0 - std::pow(kB2, step);
@@ -767,18 +768,9 @@ inline RtConvModel fit_rt_conv(const TokenBank& bank, const float* global_feats,
         }
         const double vl = eval_val();
         m.epochs_trained = ep + 1;
-        if (vl < m.loss_best - 1e-5 * m.loss_start) {
+        if (vl < m.loss_best) {
             m.loss_best = vl;
             best_w = m.w;
-            stale = 0;
-        } else {
-            ++stale;
-            if (stale >= 2) {
-                lr *= 0.5;
-                stale = 0;
-                ++halves;
-                if (halves >= 3) break;
-            }
         }
     }
     if (!best_w.empty()) {
